@@ -8,3 +8,5 @@ mod common;
 mod devices;
 #[path = "firmware.rs"]
 mod firmware;
+#[path = "socket.rs"]
+mod socket;

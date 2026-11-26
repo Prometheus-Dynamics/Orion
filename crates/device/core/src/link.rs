@@ -4,6 +4,7 @@
 use orion_msg_session::{RejectReason, Roles};
 use orion_wire::frame::{self, FRAME_OVERHEAD, FrameHeader};
 use orion_wire::packet::SegmenterState;
+use orion_wire::socket::LENGTH_LEN;
 use orion_wire::stream::EncoderState;
 use orion_wire::{FrameView, SegmentMtu, Segmenter, StreamEncoder, kind};
 
@@ -24,7 +25,7 @@ pub struct DeviceConfig {
     /// Its name, up to [`NAME_MAX`] bytes: for the host's log. The host knows a device by
     /// the link it is on.
     pub name: &'static str,
-    /// What it acts as, beside being a device.
+    /// What roles the hello asks for. Defaults to [`Roles::DEVICE`].
     pub roles: Roles,
     /// How long between hellos while nobody answers. It does not grow.
     pub hello_ms: u32,
@@ -44,6 +45,15 @@ impl DeviceConfig {
             hello_ms: 250,
             rejected_ms: 5_000,
             missed_heartbeats: 3,
+        }
+    }
+
+    /// A client called `name`, asking for [`Roles::CLIENT`] (for example over `orion+tcp`).
+    #[must_use]
+    pub const fn client(name: &'static str) -> Self {
+        Self {
+            roles: Roles::CLIENT,
+            ..Self::new(name)
         }
     }
 }
@@ -92,6 +102,7 @@ enum Sending {
     Fresh { own: bool },
     Stream { own: bool, at: EncoderState },
     Packet { own: bool, at: SegmenterState },
+    Socket { own: bool, at: usize },
 }
 
 /// Whether the wrapping counter `now` has reached `at`.
@@ -269,19 +280,38 @@ impl<const TX: usize> Link<TX> {
             self.emit(Event::Disconnected);
         }
         self.state = State::Connecting;
-        // What was waiting was for a session that is over.
-        self.out_len = 0;
         self.owed_pong = None;
-        if matches!(
-            self.sending,
-            Sending::Fresh { own: false }
-                | Sending::Stream { own: false, .. }
-                | Sending::Packet { own: false, .. }
-        ) {
-            // Half a frame went out. The host drops it: its end never comes whole.
-            self.sending = Sending::Nothing;
+        if !matches!(self.sending, Sending::Socket { own: false, .. }) {
+            // What was waiting was for a session that is over.
+            self.out_len = 0;
+            if matches!(
+                self.sending,
+                Sending::Fresh { own: false }
+                    | Sending::Stream { own: false, .. }
+                    | Sending::Packet { own: false, .. }
+            ) {
+                // Half a frame went out. The host drops it: its end never comes whole.
+                self.sending = Sending::Nothing;
+            }
         }
         self.next_at = now;
+    }
+
+    /// Resets session and framing state for a brand-new transport connection.
+    pub(crate) fn reset(&mut self) {
+        if matches!(self.state, State::Connected) {
+            self.emit(Event::Disconnected);
+        }
+        self.state = State::Connecting;
+        self.started = false;
+        self.heard = false;
+        self.turned_away = false;
+        self.welcomed = false;
+        self.no_session = false;
+        self.own_len = 0;
+        self.out_len = 0;
+        self.owed_pong = None;
+        self.sending = Sending::Nothing;
     }
 
     /// Timers. `now_ms` is a millisecond counter that only goes forward, and may wrap.
@@ -339,7 +369,7 @@ impl<const TX: usize> Link<TX> {
             let staged = self.stage_own(kind::HELLO, |fields| {
                 fields
                     .bytes(name)
-                    .varint(u64::from(config.roles.and(Roles::DEVICE).0))
+                    .varint(u64::from(config.roles.0))
                     .varint(u64::from(rx_max))
                     .varint(u64::from(frame::INTERFACE_REVISION));
             });
@@ -464,9 +494,10 @@ impl<const TX: usize> Link<TX> {
                 self.sending = Sending::Fresh { own };
                 Some(own)
             }
-            Sending::Fresh { own } | Sending::Stream { own, .. } | Sending::Packet { own, .. } => {
-                Some(own)
-            }
+            Sending::Fresh { own }
+            | Sending::Stream { own, .. }
+            | Sending::Packet { own, .. }
+            | Sending::Socket { own, .. } => Some(own),
         }
     }
 
@@ -531,5 +562,48 @@ impl<const TX: usize> Link<TX> {
             };
         }
         len
+    }
+
+    pub(crate) fn transmit_socket(&mut self, out: &mut [u8]) -> usize {
+        let mut written = 0;
+        while written < out.len() {
+            let Some(own) = self.current() else {
+                break;
+            };
+            let bytes = if own {
+                self.own.get(..usize::from(self.own_len))
+            } else {
+                self.out.get(..self.out_len)
+            };
+            let Some(bytes) = bytes else {
+                break;
+            };
+            let mut at = match self.sending {
+                Sending::Socket { at, .. } => at,
+                _ => 0,
+            };
+            let prefix = (bytes.len() as u32).to_le_bytes();
+            let total = LENGTH_LEN + bytes.len();
+            while written < out.len() && at < total {
+                let src = if at < LENGTH_LEN {
+                    prefix.get(at..LENGTH_LEN).unwrap_or_default()
+                } else {
+                    bytes.get(at - LENGTH_LEN..).unwrap_or_default()
+                };
+                let dst = out.get_mut(written..).unwrap_or_default();
+                let n = src.len().min(dst.len());
+                if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
+                    d.copy_from_slice(s);
+                }
+                written += n;
+                at += n;
+            }
+            if at >= total {
+                self.finished(own);
+            } else {
+                self.sending = Sending::Socket { own, at };
+            }
+        }
+        written
     }
 }

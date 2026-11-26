@@ -11,9 +11,6 @@ use orion_wire::{
     kind,
 };
 
-#[global_allocator]
-static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::system();
-
 type Device = StreamDevice<128, 96>;
 
 /// The host's end of a byte stream: what the device sent, as frames.
