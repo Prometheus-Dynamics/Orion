@@ -38,10 +38,14 @@
 #![cfg_attr(not(test), no_std)]
 
 mod spec;
+mod subscriptions;
 
 pub use orion_device_core::{RETRY_MS, Request, SendError};
-pub use orion_msg_topics::{FieldType, SampleFlags};
+pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
 pub use spec::{Field, TopicSpec};
+pub use subscriptions::{
+    Sample, SubscribeSpec, SubscriptionHeard, SubscriptionState, Subscriptions,
+};
 
 use orion_device_core::codec::{Reader, Writer};
 use orion_device_core::{Link, Requests};

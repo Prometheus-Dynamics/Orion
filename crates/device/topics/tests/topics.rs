@@ -11,9 +11,6 @@ use orion_msg_session::Refusal;
 use orion_msg_topics::{Declare, Demand, Opened, Sample};
 use orion_wire::{Bytes, FrameView};
 
-#[global_allocator]
-static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::system();
-
 const TX: usize = 320;
 type TopicRig = Rig<Topics<2>, 256, TX>;
 

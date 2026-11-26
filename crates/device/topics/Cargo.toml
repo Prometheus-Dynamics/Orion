@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "orion-device-topics"
 description = "Topics from a microcontroller: declare them, publish samples, hear whether anyone listens."
 edition.workspace = true
@@ -24,6 +25,10 @@ orion-wire = { path = "../../core/wire", default-features = false }
 orion-device-host = { path = "../../testing/device-host" }
 orion-measure = { path = "../../core/measure", features = ["alloc-counter"] }
 orion-msg-session = { path = "../../core/msg-session" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
 
 [lints]
 workspace = true
