@@ -39,6 +39,7 @@
 
 mod batch;
 mod clock;
+mod health;
 mod latest;
 mod param;
 mod spec;
@@ -47,6 +48,7 @@ mod subscriptions;
 
 pub use batch::{BatchStats, SampleBatch};
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
+pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
 pub use latest::{LatestQueue, LatestStats};
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
@@ -54,6 +56,12 @@ pub use orion_wire::batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchReco
 pub use orion_wire::clock::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
     SyncRequest, SyncSample,
+};
+pub use orion_wire::health::{
+    HEALTH_BEACON_LEN, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_LOW_MEM,
+    HEALTH_FLAG_OTA_PENDING, HEALTH_FLAG_STREAMING, HEALTH_FLAG_THERMAL_WARN, HealthBeacon,
+    HealthError, PeerHealthConfig, PeerHealthEvent, PeerHealthMonitor, PeerHealthSnapshot,
+    PeerHealthState, TEMP_UNAVAILABLE, health_reset,
 };
 pub use orion_wire::media::{
     MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,
