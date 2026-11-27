@@ -46,6 +46,7 @@ mod latest;
 pub mod motion;
 mod ota_delta;
 mod param;
+pub mod power;
 pub mod robotics;
 mod spec;
 mod stream;
@@ -110,6 +111,15 @@ pub use orion_wire::param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
 };
+pub use orion_wire::power::{
+    BUDGET_FLAG_CLOCK_LOCKED, BUDGET_FLAG_DERATE_DRIVE, BUDGET_FLAG_SHED_PREVIEW,
+    BUDGET_FLAG_SHUTDOWN_IMMINENT, BUDGET_FLAG_THERMAL_LIMIT, BUDGET_FLAGS_MASK, POWER_BUDGET_LEN,
+    POWER_BUDGET_MAGIC, POWER_BUDGET_VERSION, POWER_FLAG_BROWNOUT_WARN, POWER_FLAG_CHARGING,
+    POWER_FLAG_CLOCK_LOCKED, POWER_FLAG_OVERCURRENT, POWER_FLAG_SOC_VALID, POWER_FLAG_THERMAL_WARN,
+    POWER_FLAG_VALID, POWER_FLAGS_MASK, POWER_SOC_MAX_PERMILLE, POWER_SOC_UNKNOWN,
+    POWER_STATUS_LEN, POWER_STATUS_MAGIC, POWER_STATUS_VERSION, PowerBudgetPolicy, PowerError,
+    PowerStatusFrame, PowerTier,
+};
 pub use orion_wire::robotics::{
     FIELD_POSE_LEN, FIELD_POSE_MAGIC, FIELD_POSE_VERSION, FieldPoseFrame, MAX_ANGLE_CDEG,
     ObstacleRadarFrame, POSE_FLAG_CLOCK_LOCKED, POSE_FLAG_MULTI_CAM, POSE_FLAG_VALID,
@@ -125,6 +135,10 @@ pub use orion_wire::vision::{
 };
 pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, delta_reject};
 pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
+pub use power::{
+    BrownoutConfig, BrownoutGovernor, BrownoutStats, PowerBudgetPublisher, PowerBudgetSubscriber,
+    PowerPubStats, PowerPublisher, PowerSubStats, PowerSubscriber,
+};
 pub use robotics::{
     FieldPosePublisher, FieldPoseSubscriber, ObstacleRadarPublisher, ObstacleRadarSubscriber,
     RoboticsPubStats, RoboticsSubStats, SafetyConfig, SafetyReason, SafetyState,

@@ -22,6 +22,8 @@ mod motion;
 mod ota_delta;
 #[path = "param.rs"]
 mod param;
+#[path = "power.rs"]
+mod power;
 #[path = "robotics.rs"]
 mod robotics;
 #[path = "stream.rs"]
