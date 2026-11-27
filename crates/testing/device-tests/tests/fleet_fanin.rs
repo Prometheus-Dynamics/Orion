@@ -194,7 +194,7 @@ fn run_mcu(
     board_id: usize,
     transport: Transport,
     sync: RunSync,
-    patch_gate: Arc<AtomicU32>,
+    gate_midstream: bool,
     stall_after_warmup: bool,
 ) -> McuReport {
     let RunSync {
@@ -262,16 +262,20 @@ fn run_mcu(
 
             // Phase 2: stream `frames_to_send` 60 KiB bursts concurrently while pumping RX for
             // independent mid-stream downlink parameter patches and publishing PortStats.
+            let mid1 = (frames_to_send / 3).max(1);
+            let mid2 = ((frames_to_send * 2) / 3)
+                .max(mid1 + 1)
+                .min(frames_to_send - 1);
             for frame_id in 0..frames_to_send {
                 assert!(step_io!(), "mcu stream io");
-                let want_seq = patch_gate.load(Ordering::Acquire);
-                if want_seq > cfg.last_seq {
-                    let wait_start = Instant::now();
-                    while cfg.last_seq < want_seq && wait_start.elapsed() < Duration::from_secs(5) {
-                        assert!(step_io!(), "mcu stream io");
-                        if cfg.last_seq < want_seq {
-                            std::thread::sleep(Duration::from_micros(100));
-                        }
+                let want = 1
+                    + u32::from(gate_midstream && frame_id >= mid1)
+                    + u32::from(gate_midstream && frame_id >= mid2);
+                let wait_start = Instant::now();
+                while cfg.last_seq < want && wait_start.elapsed() < Duration::from_secs(5) {
+                    assert!(step_io!(), "mcu stream io");
+                    if cfg.last_seq < want {
+                        std::thread::sleep(Duration::from_micros(100));
                     }
                 }
 
@@ -562,7 +566,6 @@ fn run_fleet_scenario(
         done: Arc::new(AtomicBool::new(false)),
         frames: frames_per_board,
     };
-    let patch_gates: Vec<_> = (0..BOARDS).map(|_| Arc::new(AtomicU32::new(1))).collect();
     let warm_ready: Vec<_> = (0..BOARDS)
         .map(|_| Arc::new(AtomicBool::new(false)))
         .collect();
@@ -590,13 +593,13 @@ fn run_fleet_scenario(
     let mcu_handles: Vec<_> = transports
         .enumerate()
         .map(|(board_id, transport)| {
-            let (s, gate) = (sync.clone(), patch_gates[board_id].clone());
+            let s = sync.clone();
             std::thread::spawn(move || {
                 run_mcu(
                     board_id,
                     transport,
                     s,
-                    gate,
+                    gate_midstream_patch,
                     stalled_board == Some(board_id),
                 )
             })
@@ -652,9 +655,6 @@ fn run_fleet_scenario(
                 cfg_pubs[i]
                     .publish(FieldId(0), SampleTime::now(), &msg)
                     .expect("publish cfg");
-                if gate_midstream_patch {
-                    patch_gates[i].store(seq, Ordering::Release);
-                }
                 sent_stage[i] = seq;
             }
         }

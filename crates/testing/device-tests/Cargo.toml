@@ -27,7 +27,7 @@ orion-node-app = { path = "../../node/node-app" }
 orion-scratch = { path = "../scratch" }
 orion-stubs = { path = "../stubs" }
 orion-wire = { path = "../../core/wire" }
-rustix = { version = "1", default-features = false, features = ["std", "pty"] }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "termios"] }
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 
 # The integration tests, in one binary: one link for the crate, not one for each file

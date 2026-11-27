@@ -26,6 +26,13 @@ pub fn pty() -> (File, PathBuf) {
     grantpt(&master).expect("grantpt");
     unlockpt(&master).expect("unlockpt");
     let path = ptsname(&master, Vec::new()).expect("ptsname");
+    // Put the PTY line discipline into raw mode directly via `master` (never opening/closing
+    // the slave, which would latch POLLHUP/EIO on master) so bytes written before the host
+    // carrier opens the slave are never echoed back or newline-mangled as cooked-mode input.
+    if let Ok(mut tio) = rustix::termios::tcgetattr(&master) {
+        tio.make_raw();
+        let _ = rustix::termios::tcsetattr(&master, rustix::termios::OptionalActions::Now, &tio);
+    }
     rustix::io::ioctl_fionbio(&master, true).expect("non-blocking");
     (
         File::from(master),

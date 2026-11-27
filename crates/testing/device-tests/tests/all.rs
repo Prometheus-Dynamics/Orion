@@ -10,6 +10,8 @@ mod actions_burst;
 mod devices;
 #[path = "firmware.rs"]
 mod firmware;
+#[path = "fleet_backpressure.rs"]
+mod fleet_backpressure;
 #[path = "fleet_fanin.rs"]
 mod fleet_fanin;
 #[path = "fleet_hotplug.rs"]
@@ -28,3 +30,5 @@ mod stream_burst;
 mod stream_pubsub;
 #[path = "stream_resilience.rs"]
 mod stream_resilience;
+#[path = "telemetry_batch.rs"]
+mod telemetry_batch;
