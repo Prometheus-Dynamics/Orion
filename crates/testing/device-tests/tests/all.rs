@@ -24,6 +24,8 @@ mod fleet_hotplug;
 mod fleet_ota_clock_soak;
 #[path = "fleet_soak.rs"]
 mod fleet_soak;
+#[path = "fleet_usbfs_budget_soak.rs"]
+mod fleet_usbfs_budget_soak;
 #[path = "ota_ports.rs"]
 mod ota_ports;
 #[path = "socket.rs"]
