@@ -6,6 +6,8 @@ static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::syst
 
 #[path = "batch.rs"]
 mod batch;
+#[path = "clock.rs"]
+mod clock;
 #[path = "latest.rs"]
 mod latest;
 #[path = "subscriptions.rs"]
