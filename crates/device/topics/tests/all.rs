@@ -4,6 +4,8 @@
 #[global_allocator]
 static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::system();
 
+#[path = "batch.rs"]
+mod batch;
 #[path = "latest.rs"]
 mod latest;
 #[path = "subscriptions.rs"]

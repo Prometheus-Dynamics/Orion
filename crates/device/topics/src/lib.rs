@@ -37,13 +37,16 @@
 
 #![cfg_attr(not(test), no_std)]
 
+mod batch;
 mod latest;
 mod spec;
 mod subscriptions;
 
+pub use batch::{BatchStats, SampleBatch};
 pub use latest::{LatestQueue, LatestStats};
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
+pub use orion_wire::batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
 pub use spec::{Field, TopicSpec};
 pub use subscriptions::{
     Sample, SubscribeSpec, SubscriptionHeard, SubscriptionState, Subscriptions,
