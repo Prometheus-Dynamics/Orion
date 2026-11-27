@@ -346,6 +346,7 @@ fn stream_port_survives_mid_frame_noise_and_host_reconnect_with_strided_slices()
         let started = Instant::now();
         let mut last_cfg = 0_i64;
         let mut warming_up = true;
+        let mut last_warmup = Instant::now() - Duration::from_millis(50);
 
         let pump = |port: &mut StreamPort<PtyIo, DEV_BUF, DEV_BUF, 256>,
                     topics: &mut Topics<1>,
@@ -373,7 +374,9 @@ fn stream_port_survives_mid_frame_noise_and_host_reconnect_with_strided_slices()
             if warming_up
                 && topics.subscribers(0) > 0
                 && (port.stats().reconnects > 0 || last_cfg == 11)
+                && last_warmup.elapsed() >= Duration::from_millis(25)
             {
+                last_warmup = Instant::now();
                 let backing = make_strided_backing(0);
                 let mut hdr = [0_u8; HDR_LEN];
                 hdr[0..4].copy_from_slice(b"SLC1");
@@ -585,6 +588,7 @@ fn socket_port_survives_host_disconnect_and_reconnect_with_strided_slices() {
         let mut topics = Topics::new(&SLICE_TOPICS);
         let started = Instant::now();
         let mut warming_up = true;
+        let mut last_warmup = Instant::now() - Duration::from_millis(50);
 
         let pump = |port: &mut SocketPort<TcpIo, DEV_BUF, DEV_BUF>, topics: &mut Topics<1>| {
             let now = started.elapsed().as_millis() as u32;
@@ -618,7 +622,11 @@ fn socket_port_survives_host_disconnect_and_reconnect_with_strided_slices() {
 
         loop {
             let _ = pump(&mut port, &mut topics);
-            if warming_up && topics.subscribers(0) > 0 {
+            if warming_up
+                && topics.subscribers(0) > 0
+                && last_warmup.elapsed() >= Duration::from_millis(25)
+            {
+                last_warmup = Instant::now();
                 send_warmup(&mut port, &mut topics);
             }
             match cmd_rx.try_recv() {
