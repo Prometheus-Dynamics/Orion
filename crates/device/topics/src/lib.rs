@@ -479,14 +479,18 @@ impl<const N: usize> Topics<N> {
                 .checked_add(part.len())
                 .ok_or(PublishError::Link(SendError::TooLarge))?;
         }
-        self.publish_iter_len(
-            link,
-            topic,
-            field,
-            (time_ns, flags),
-            total,
-            parts.iter().copied(),
-        )
+        self.publish_bytes_flagged_with(link, topic, field, (time_ns, flags), total, |dst| {
+            let mut at = 0;
+            for part in parts {
+                let end = at + part.len();
+                // Same length by construction; zip avoids slice_len_mismatch panic formatting.
+                for (to, from) in dst.get_mut(at..end)?.iter_mut().zip(*part) {
+                    *to = *from;
+                }
+                at = end;
+            }
+            Some(())
+        })
     }
 
     /// Publishes `payload` as it is, copied directly into the link's send buffer in one pass.
