@@ -14,6 +14,8 @@ mod firmware;
 mod fleet_backpressure;
 #[path = "fleet_camera_fanout.rs"]
 mod fleet_camera_fanout;
+#[path = "fleet_directory_soak.rs"]
+mod fleet_directory_soak;
 #[path = "fleet_fanin.rs"]
 mod fleet_fanin;
 #[path = "fleet_full_mission_soak.rs"]
