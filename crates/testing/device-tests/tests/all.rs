@@ -32,6 +32,8 @@ mod fleet_ota_delta_soak;
 mod fleet_soak;
 #[path = "fleet_usbfs_budget_soak.rs"]
 mod fleet_usbfs_budget_soak;
+#[path = "fleet_vision_fusion_soak.rs"]
+mod fleet_vision_fusion_soak;
 #[path = "ota_ports.rs"]
 mod ota_ports;
 #[path = "socket.rs"]
