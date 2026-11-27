@@ -10,3 +10,5 @@ mod devices;
 mod firmware;
 #[path = "socket.rs"]
 mod socket;
+#[path = "stream_pubsub.rs"]
+mod stream_pubsub;
