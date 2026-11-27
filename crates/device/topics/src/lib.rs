@@ -48,6 +48,7 @@ mod param;
 mod spec;
 mod stream;
 mod subscriptions;
+pub mod vision;
 
 pub use batch::{BatchStats, SampleBatch};
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
@@ -95,12 +96,22 @@ pub use orion_wire::param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
 };
+pub use orion_wire::vision::{
+    MAX_TAG_HAMMING, QUAT_Q14_ONE, TAG_OBS_LEN, TagObservation, TagObservationIter, VISION_CRC_LEN,
+    VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VISION_FLAG_TRUNCATED, VISION_HEADER_LEN,
+    VISION_MAGIC, VISION_MAX_TAGS, VISION_VERSION, VisionError, VisionFrameHeader, VisionFrameView,
+    VisionFrameWriter, vision_frame_len,
+};
 pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, delta_reject};
 pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
 pub use spec::{Field, TopicSpec};
 pub use stream::{FrameStreamRx, FrameStreamTx, FrameStreamTxStats};
 pub use subscriptions::{
     Sample, SubscribeSpec, SubscriptionHeard, SubscriptionState, Subscriptions,
+};
+pub use vision::{
+    FusedSnapshot, FusionConfig, FusionReject, FusionStats, MultiCamFusionBuffer, StoredCamFrame,
+    VisionPubStats, VisionPublisher, VisionSubStats, VisionSubscriber,
 };
 
 use orion_device_core::codec::{Reader, Writer};

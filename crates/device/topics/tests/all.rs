@@ -26,3 +26,5 @@ mod stream;
 mod subscriptions;
 #[path = "topics.rs"]
 mod topics;
+#[path = "vision.rs"]
+mod vision;
