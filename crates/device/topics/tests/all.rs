@@ -16,6 +16,8 @@ mod health;
 mod identity;
 #[path = "latest.rs"]
 mod latest;
+#[path = "ota_delta.rs"]
+mod ota_delta;
 #[path = "param.rs"]
 mod param;
 #[path = "stream.rs"]

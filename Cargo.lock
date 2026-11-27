@@ -1593,6 +1593,7 @@ name = "orion-device-topics"
 version = "1.0.1-dev"
 dependencies = [
  "orion-device-core",
+ "orion-device-firmware",
  "orion-device-host",
  "orion-measure",
  "orion-msg-session",

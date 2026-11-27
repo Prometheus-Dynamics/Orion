@@ -43,6 +43,7 @@ mod events;
 mod health;
 mod identity;
 mod latest;
+mod ota_delta;
 mod param;
 mod spec;
 mod stream;
@@ -83,10 +84,18 @@ pub use orion_wire::media::{
     MEDIA_MIN_CHUNK_BYTES, MediaChunkView, MediaDropReason, MediaError, MediaFrameHeader,
     MediaReassembler, MediaRxEvent, MediaRxStats, MediaSegmenter,
 };
+pub use orion_wire::ota_delta::{
+    CopyBlock, DEFAULT_BLOCK_SIZE, DELTA_ACK_LEN, DELTA_BEGIN_LEN, DELTA_CHUNK_HEADER_LEN,
+    DELTA_COMMIT_LEN, DELTA_COPY_BLOCK_LEN, DELTA_WRITE_HEADER_LEN, DeltaAck, DeltaBegin,
+    DeltaCommit, DeltaError, DeltaFrame, DeltaPlanSummary, DeltaStatus, MAX_BLOCK_SIZE,
+    MIN_BLOCK_SIZE, OTA_DELTA_ACK_MAGIC, OTA_DELTA_MAGIC, OTA_DELTA_VERSION, PlannedOp, WriteBlock,
+    WriteChunk, block_size_shift, diff_blocks,
+};
 pub use orion_wire::param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
 };
+pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, delta_reject};
 pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
 pub use spec::{Field, TopicSpec};
 pub use stream::{FrameStreamRx, FrameStreamTx, FrameStreamTxStats};
