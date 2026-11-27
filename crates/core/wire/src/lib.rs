@@ -27,6 +27,7 @@ pub mod param;
 pub mod socket;
 mod source;
 pub mod stream;
+pub mod vision;
 
 pub use batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
 pub use body::{Body, Bytes, Decode, List, decode_body, encode_body};
@@ -76,6 +77,12 @@ pub use param::{
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
 };
 pub use stream::{StreamDecoder, StreamEncoder, encode_frame, encode_message, max_encoded_len};
+pub use vision::{
+    MAX_TAG_HAMMING, QUAT_Q14_ONE, TAG_OBS_LEN, TagObservation, TagObservationIter, VISION_CRC_LEN,
+    VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VISION_FLAG_TRUNCATED, VISION_HEADER_LEN,
+    VISION_MAGIC, VISION_MAX_TAGS, VISION_VERSION, VisionError, VisionFrameHeader, VisionFrameView,
+    VisionFrameWriter, vision_frame_len,
+};
 
 #[doc(hidden)]
 pub use serde as __serde;
