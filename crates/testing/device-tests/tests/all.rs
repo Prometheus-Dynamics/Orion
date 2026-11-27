@@ -16,6 +16,8 @@ mod fleet_backpressure;
 mod fleet_camera_fanout;
 #[path = "fleet_fanin.rs"]
 mod fleet_fanin;
+#[path = "fleet_full_mission_soak.rs"]
+mod fleet_full_mission_soak;
 #[path = "fleet_hotplug.rs"]
 mod fleet_hotplug;
 #[path = "fleet_ota_clock_soak.rs"]

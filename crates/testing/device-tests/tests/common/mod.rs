@@ -375,6 +375,44 @@ pub fn percentile(sorted: &[u64], pct: usize) -> u64 {
     }
 }
 
+/// Summary latency statistics in microseconds (min intentionally omitted).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LatSummary {
+    pub count: usize,
+    pub avg: u64,
+    pub p50: u64,
+    pub p90: u64,
+    pub p99: u64,
+    pub max: u64,
+}
+
+impl fmt::Display for LatSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(n={}) AVG={} P50={} P90={} P99={} MAX={} us",
+            self.count, self.avg, self.p50, self.p90, self.p99, self.max
+        )
+    }
+}
+
+pub fn summarize_latencies(mut samples: Vec<u64>) -> LatSummary {
+    if samples.is_empty() {
+        return LatSummary::default();
+    }
+    samples.sort_unstable();
+    let count = samples.len();
+    let sum: u128 = samples.iter().map(|&v| u128::from(v)).sum();
+    LatSummary {
+        count,
+        avg: (sum / count as u128) as u64,
+        p50: percentile(&samples, 50),
+        p90: percentile(&samples, 90),
+        p99: percentile(&samples, 99),
+        max: *samples.last().unwrap_or(&0),
+    }
+}
+
 pub fn invoke_u32_action(
     host: &orion::Orion,
     resource: &str,
@@ -416,4 +454,35 @@ pub fn invoke_u32_action(
     assert_eq!(finished.outcome, Outcome::Succeeded);
     assert_eq!(finished.output.len(), 4);
     (u32_le(&finished.output, 0), elapsed)
+}
+
+pub fn call_action_bytes(
+    host: &orion::Orion,
+    resource: &str,
+    name: &str,
+    args: &[u8],
+) -> (Vec<u8>, u64) {
+    use orion::actions::{ActionCall, Outcome, Target, Update};
+    let t0 = Instant::now();
+    let mut handle = host
+        .run(&ActionCall {
+            name,
+            target: Target::Resource(resource.parse().expect("res")),
+            args,
+            deadline_ms: 10_000,
+            detached: false,
+        })
+        .expect("run action");
+    let deadline = t0 + Duration::from_secs(15);
+    let done = loop {
+        assert!(
+            Instant::now() < deadline,
+            "RPC {name} on {resource} timed out"
+        );
+        if let Some(Update::Finished(done)) = handle.wait(Duration::from_secs(1)).expect("wait") {
+            break done;
+        }
+    };
+    assert_eq!(done.outcome, Outcome::Succeeded);
+    (done.output, t0.elapsed().as_micros() as u64)
 }
