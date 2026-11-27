@@ -425,3 +425,95 @@ fn batch_writer_and_reader_round_trip_zero_copy_and_fail_closed() {
     let items: Vec<_> = BatchReader::new(&trailing).expect("hdr ok").collect();
     assert_eq!(items.last(), Some(&Err(BatchError::Malformed)));
 }
+
+#[test]
+fn clock_sync_codec_sample_math_and_exact_ns_to_us() {
+    use orion_wire::{
+        CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
+        SyncRequest, ns_to_us_i64, ns_to_us_u64,
+    };
+
+    // Exactness of division-free ns_to_us over boundary + pseudo-random values across full u64/i64.
+    let u_cases = [
+        0_u64,
+        1,
+        999,
+        1_000,
+        1_001,
+        999_999,
+        1_000_000,
+        1_750_000_000_000_000_000,
+        (1_u64 << 61) - 1,
+        u64::MAX - 1000,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for x in u_cases {
+        assert_eq!(ns_to_us_u64(x), x / 1_000, "u64 mismatch for {x}");
+    }
+    let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+    for _ in 0..50_000 {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        assert_eq!(ns_to_us_u64(rng), rng / 1_000);
+        let s = rng as i64;
+        assert_eq!(ns_to_us_i64(s), s / 1_000);
+    }
+    for s in [
+        i64::MIN,
+        i64::MIN + 1,
+        -1001,
+        -1000,
+        -999,
+        -1,
+        0,
+        1,
+        999,
+        1000,
+        i64::MAX,
+    ] {
+        assert_eq!(ns_to_us_i64(s), s / 1_000, "i64 mismatch for {s}");
+    }
+
+    // Request/reply round-trip + append-only tolerance + truncation fail-closed.
+    let req = SyncRequest::monotonic(123_456_789);
+    let mut rbuf = [0_u8; SYNC_REQUEST_MAX_LEN];
+    let rlen = req.encode(&mut rbuf).expect("encode req");
+    assert_eq!(SyncRequest::decode(&rbuf[..rlen]), Some(req));
+    assert_eq!(SyncRequest::decode(&rbuf[..rlen - 1]), None);
+    let req_rt = SyncRequest::realtime(u64::MAX);
+    let rlen2 = req_rt.encode(&mut rbuf).expect("encode max req");
+    assert_eq!(SyncRequest::decode(&rbuf[..rlen2]), Some(req_rt));
+    assert_eq!(req_rt.clock, CLOCK_REALTIME);
+    assert_eq!(req.clock, CLOCK_MONOTONIC);
+
+    // Positive offset (host ahead of MCU by 1_000 s = 1e12 ns), 600 us RTT, 50 us host hold.
+    let rep = SyncReply {
+        sent_ns: 1_000_000,
+        received_ns: 1_000_001_300_000,
+        replied_ns: 1_000_001_350_000,
+    };
+    let mut pbuf = [0_u8; SYNC_REPLY_MAX_LEN];
+    let plen = rep.encode(&mut pbuf).expect("encode rep");
+    assert_eq!(SyncReply::decode(&pbuf[..plen]), Some(rep));
+    assert_eq!(SyncReply::decode(&pbuf[..plen - 1]), None);
+    let s = rep.sample(1_650_000).expect("sample");
+    assert_eq!(s.offset_ns, 1_000_000_000_000);
+    assert_eq!(s.offset_us(), 1_000_000_000);
+    assert_eq!(s.rtt_ns, 600_000);
+    assert_eq!(s.rtt_us(), 600);
+
+    // Negative offset (MCU ahead of host by 4 ms), 600 us RTT.
+    let neg = SyncReply {
+        sent_ns: 5_000_000,
+        received_ns: 1_300_000,
+        replied_ns: 1_350_000,
+    };
+    let sn = neg.sample(5_650_000).expect("neg sample");
+    assert_eq!(
+        (sn.offset_ns, sn.offset_us(), sn.rtt_us()),
+        (-4_000_000, -4_000, 600)
+    );
+
+    // Backwards local clock fails closed.
+    assert_eq!(neg.sample(4_999_999), None);
+}

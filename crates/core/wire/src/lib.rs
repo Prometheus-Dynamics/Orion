@@ -13,6 +13,7 @@
 
 pub mod batch;
 pub mod body;
+pub mod clock;
 mod crc;
 pub mod frame;
 pub mod kind;
@@ -23,6 +24,10 @@ pub mod stream;
 
 pub use batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
 pub use body::{Body, Bytes, Decode, List, decode_body, encode_body};
+pub use clock::{
+    CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
+    SyncRequest, SyncSample, ns_to_us_i64, ns_to_us_u64,
+};
 pub use crc::{Crc32c, crc32c};
 pub use frame::{
     CRC_LEN, FRAME_OVERHEAD, FrameError, FrameHeader, FrameView, HEADER_LEN, INTERFACE_LEVEL,
