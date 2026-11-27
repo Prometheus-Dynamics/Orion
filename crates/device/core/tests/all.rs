@@ -8,3 +8,6 @@ static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::syst
 mod session;
 #[path = "socket.rs"]
 mod socket;
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+#[path = "socket_io.rs"]
+mod socket_io;

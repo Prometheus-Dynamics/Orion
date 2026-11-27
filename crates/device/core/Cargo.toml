@@ -16,7 +16,16 @@ test = false
 [package.metadata.orion]
 no_std = true
 
+[features]
+default = []
+# Blocking `embedded-io` 0.7 pump/adapter helpers for `SocketDevice`.
+embedded-io = ["dep:embedded-io"]
+# Async `embedded-io-async` 0.7 pump/adapter helpers for `SocketDevice`.
+embedded-io-async = ["dep:embedded-io-async"]
+
 [dependencies]
+embedded-io = { version = "0.7", default-features = false, optional = true }
+embedded-io-async = { version = "0.7", default-features = false, optional = true }
 orion-msg-session = { path = "../../core/msg-session" }
 orion-wire = { path = "../../core/wire", default-features = false }
 

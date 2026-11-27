@@ -1,0 +1,373 @@
+//! Tests for `embedded-io` and `embedded-io-async` `SocketDevice` adapters (`SocketPort` and
+//! `AsyncSocketPort`), including preamble handshake, EOF (`Closed`), protocol errors,
+//! `replace_socket`, and zero steady-state allocations.
+
+use std::collections::VecDeque;
+
+use orion_device_core::{Event, PLAIN_PREAMBLE, SocketIoError};
+use orion_msg_session::Welcome;
+use orion_wire::socket::{self, Parsed};
+use orion_wire::{Body, encode_body, kind};
+
+fn encode_socket<B: Body + serde::Serialize>(body: &B, seq: u16) -> Vec<u8> {
+    let mut frame = [0_u8; 256];
+    let len = encode_body(body, seq, &mut frame).expect("encode body");
+    let mut out = Vec::with_capacity(4 + len);
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(&frame[..len]);
+    out
+}
+
+fn welcome_bytes(seq: u16) -> Vec<u8> {
+    encode_socket(
+        &Welcome {
+            node: "host".parse().expect("name"),
+            session: 5,
+            heartbeat_ms: 100,
+            max_frame: 1024,
+            revision: 1,
+            idle_ms: 0,
+            level: orion_wire::INTERFACE_LEVEL,
+        },
+        seq,
+    )
+}
+
+fn parse_all(mut wire: &[u8], max: usize) -> Vec<(u8, Vec<u8>)> {
+    let mut frames = Vec::new();
+    while !wire.is_empty() {
+        match socket::parse(wire, max).expect("valid socket frame") {
+            Parsed::Frame { frame, consumed } => {
+                frames.push((frame.kind(), frame.payload().to_vec()));
+                wire = &wire[consumed..];
+            }
+            Parsed::Incomplete { needed } => {
+                panic!(
+                    "incomplete trailing bytes: have {}, need {needed}",
+                    wire.len()
+                );
+            }
+        }
+    }
+    frames
+}
+
+/// In-memory mock socket supporting chunked reads, EOF (`closed`), and captured writes.
+#[derive(Default)]
+struct MockSocket {
+    rx: VecDeque<u8>,
+    tx: Vec<u8>,
+    #[cfg(feature = "embedded-io")]
+    closed: bool,
+    flushes: usize,
+    max_read: Option<usize>,
+}
+
+impl MockSocket {
+    fn push_rx(&mut self, bytes: &[u8]) {
+        self.rx.extend(bytes);
+    }
+
+    fn take_tx(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.tx)
+    }
+}
+
+#[cfg(feature = "embedded-io")]
+mod blocking_tests {
+    use embedded_io::{ErrorType, Read, ReadReady, Write};
+    use orion_device_core::{SocketError, SocketPort, State};
+    use orion_msg_session::{Pong, Refusal};
+
+    use super::*;
+
+    impl ErrorType for MockSocket {
+        type Error = core::convert::Infallible;
+    }
+
+    impl ReadReady for MockSocket {
+        fn read_ready(&mut self) -> Result<bool, Self::Error> {
+            Ok(!self.rx.is_empty() || self.closed)
+        }
+    }
+
+    impl Read for MockSocket {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            if self.rx.is_empty() {
+                return Ok(0);
+            }
+            let cap = self.max_read.unwrap_or(buf.len()).min(buf.len());
+            let mut n = 0;
+            while n < cap {
+                let Some(byte) = self.rx.pop_front() else {
+                    break;
+                };
+                buf[n] = byte;
+                n += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for MockSocket {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            self.tx.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn socket_port_handshakes_exchanges_frames_and_recovers_on_replace() {
+        let mut sock = MockSocket {
+            max_read: Some(5),
+            ..MockSocket::default()
+        };
+        let mut port = SocketPort::<MockSocket, 256, 128, 16>::client(sock, "net-a");
+
+        // Pass 1: sends plain preamble only.
+        port.pump_read(|_, _| panic!("no frames yet")).expect("ok");
+        port.poll_and_write(0, |_, _| {}).expect("ok");
+        assert_eq!(port.socket_mut().take_tx(), PLAIN_PREAMBLE);
+        assert_eq!(port.socket_mut().flushes, 1);
+
+        // Pass 2: server accepts preamble; port immediately sends HELLO.
+        port.socket_mut().push_rx(&[0x00]);
+        port.pump_read(|_, _| {}).expect("ok");
+        port.poll_and_write(1, |_, _| {}).expect("ok");
+        let sent = parse_all(&port.socket_mut().take_tx(), 256);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, kind::HELLO);
+
+        // Pass 3: Welcome + upper-layer frame arrive; reply sent in the same pass.
+        port.socket_mut().push_rx(&welcome_bytes(1));
+        port.socket_mut().push_rx(&encode_socket(
+            &Refusal {
+                request_seq: 1,
+                code: 3,
+                detail: "hi",
+            },
+            2,
+        ));
+        let mut seen = Vec::new();
+        port.pump_read(|link, frame| {
+            seen.push(frame.kind());
+            link.send_with(kind::PONG, |out| {
+                orion_wire::body::encode_fields(&Pong { now_ms: 9 }, out).ok()
+            })
+            .expect("room");
+        })
+        .expect("ok");
+        port.poll_and_write(2, |_, _| {}).expect("ok");
+        assert_eq!(port.next_event(), Some(Event::Connected { session: 5 }));
+        assert_eq!(seen, [kind::REFUSAL]);
+        let replies = parse_all(&port.socket_mut().take_tx(), 256);
+        // Session sends immediate PING plus our PONG reply.
+        assert!(replies.iter().any(|(k, _)| *k == kind::PONG));
+
+        // Peer closes socket: pump_read reports `SocketIoError::Closed`.
+        port.socket_mut().closed = true;
+        assert_eq!(port.pump_read(|_, _| {}), Err(SocketIoError::Closed));
+
+        // Replace socket: resets state and sends preamble again.
+        sock = MockSocket::default();
+        let _old = port.replace_socket(sock);
+        assert_eq!(port.next_event(), Some(Event::Disconnected));
+        assert_eq!(port.device().link.state(), State::Connecting);
+        port.poll_and_write(4, |_, _| {}).expect("ok");
+        assert_eq!(port.socket_mut().take_tx(), PLAIN_PREAMBLE);
+    }
+
+    #[test]
+    fn socket_port_surfaces_protocol_errors() {
+        let mut sock = MockSocket::default();
+        sock.push_rx(&[1]); // STATUS_NEEDS_SIGNED
+        let mut port = SocketPort::<MockSocket, 64, 64, 16>::client(sock, "net-b");
+        assert_eq!(
+            port.pump_read(|_, _| {}),
+            Err(SocketIoError::Protocol(SocketError::PreambleRefused(1)))
+        );
+
+        // Oversized length prefix on fresh socket.
+        let mut fresh = MockSocket::default();
+        fresh.push_rx(&[0x00]);
+        fresh.push_rx(&65_u32.to_le_bytes());
+        let _ = port.replace_socket(fresh);
+        assert_eq!(
+            port.pump_read(|_, _| {}),
+            Err(SocketIoError::Protocol(SocketError::TooLarge {
+                len: 65,
+                max: 64,
+            }))
+        );
+    }
+
+    #[test]
+    fn socket_port_steady_state_allocates_nothing() {
+        /// Fixed-buffer mock socket that never touches the heap.
+        struct StaticSocket {
+            rx: [u8; 128],
+            rx_len: usize,
+            rx_pos: usize,
+            tx_bytes: usize,
+        }
+        impl ErrorType for StaticSocket {
+            type Error = core::convert::Infallible;
+        }
+        impl ReadReady for StaticSocket {
+            fn read_ready(&mut self) -> Result<bool, Self::Error> {
+                Ok(self.rx_pos < self.rx_len)
+            }
+        }
+        impl Read for StaticSocket {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+                let avail = &self.rx[self.rx_pos..self.rx_len];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.rx_pos += n;
+                Ok(n)
+            }
+        }
+        impl Write for StaticSocket {
+            fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+                self.tx_bytes += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let mut sock = StaticSocket {
+            rx: [0; 128],
+            rx_len: 0,
+            rx_pos: 0,
+            tx_bytes: 0,
+        };
+        let welcome = welcome_bytes(1);
+        sock.rx[0] = 0x00;
+        sock.rx[1..1 + welcome.len()].copy_from_slice(&welcome);
+        sock.rx_len = 1 + welcome.len();
+
+        let mut port = SocketPort::<StaticSocket, 128, 128, 32>::client(sock, "net-c");
+        port.pump_read(|_, _| {}).expect("connected");
+        port.poll_and_write(0, |_, _| {}).expect("flushed");
+        assert_eq!(port.device().link.state(), State::Connected);
+
+        let pong = encode_socket(&Pong { now_ms: 0 }, 2);
+        port.socket_mut().rx[..pong.len()].copy_from_slice(&pong);
+        let mut now = 1_u32;
+        orion_measure::harness::assert_steady_no_allocs("socket port steady", 64, 2_048, || {
+            now += 7;
+            port.socket_mut().rx_pos = 0;
+            port.socket_mut().rx_len = pong.len();
+            port.pump_read(|_, _| {}).expect("ok");
+            port.poll_and_write(now, |_, _| {}).expect("ok");
+            while port.next_event().is_some() {}
+        });
+        assert_eq!(port.device().link.state(), State::Connected);
+        assert!(port.socket_mut().tx_bytes > 0);
+    }
+}
+
+#[cfg(feature = "embedded-io-async")]
+mod async_tests {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    use embedded_io_async::{ErrorType, Read, Write};
+    use orion_device_core::AsyncSocketPort;
+
+    use super::*;
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+    }
+
+    struct AsyncMock(MockSocket);
+
+    impl ErrorType for AsyncMock {
+        type Error = core::convert::Infallible;
+    }
+
+    impl Read for AsyncMock {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            if self.0.rx.is_empty() {
+                return Ok(0);
+            }
+            let cap = self.0.max_read.unwrap_or(buf.len()).min(buf.len());
+            let mut n = 0;
+            while n < cap {
+                let Some(byte) = self.0.rx.pop_front() else {
+                    break;
+                };
+                buf[n] = byte;
+                n += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for AsyncMock {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            self.0.tx.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        async fn flush(&mut self) -> Result<(), Self::Error> {
+            self.0.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn async_socket_port_handshakes_reads_and_flushes() {
+        let mut port = AsyncSocketPort::<AsyncMock, 256, 128, 16>::client(
+            AsyncMock(MockSocket {
+                max_read: Some(7),
+                ..MockSocket::default()
+            }),
+            "net-async",
+        );
+
+        // Initial poll stages HELLO and flushes the 6-byte preamble.
+        let wrote = block_on(port.poll_and_flush(0, |_, _| {})).expect("ok");
+        assert_eq!(wrote, PLAIN_PREAMBLE.len());
+        assert_eq!(port.socket_mut().0.take_tx(), PLAIN_PREAMBLE);
+
+        // Server accepts preamble; flush_tx sends HELLO immediately.
+        port.socket_mut().0.push_rx(&[0x00]);
+        assert_eq!(block_on(port.read_once(|_, _| {})), Ok(1));
+        assert!(port.device().is_ready());
+        let wrote = block_on(port.flush_tx()).expect("ok");
+        assert!(wrote > 4);
+        assert_eq!(
+            parse_all(&port.socket_mut().0.take_tx(), 256)[0].0,
+            kind::HELLO
+        );
+
+        // Welcome arrives across multiple chunked reads.
+        port.socket_mut().0.push_rx(&welcome_bytes(1));
+        while !port.socket_mut().0.rx.is_empty() {
+            block_on(port.read_once(|_, _| panic!("session frame"))).expect("ok");
+        }
+        assert_eq!(port.next_event(), Some(Event::Connected { session: 5 }));
+
+        // EOF surfaces as `SocketIoError::Closed`.
+        assert_eq!(
+            block_on(port.read_once(|_, _| {})),
+            Err(SocketIoError::Closed)
+        );
+    }
+}

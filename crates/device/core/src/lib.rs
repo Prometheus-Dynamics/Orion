@@ -41,12 +41,20 @@ pub mod codec;
 mod link;
 mod requests;
 mod socket;
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+mod socket_io;
 
 pub use link::{DeviceConfig, Event, Link, NAME_MAX, SendError, State};
 pub use orion_msg_session::{RejectReason, Roles};
 pub use orion_wire::{FrameView, INTERFACE_REVISION, SegmentMtu};
 pub use requests::{RETRY_MS, Request, Requests};
 pub use socket::{PLAIN_PREAMBLE, SocketDevice, SocketError};
+#[cfg(feature = "embedded-io-async")]
+pub use socket_io::AsyncSocketPort;
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+pub use socket_io::SocketIoError;
+#[cfg(feature = "embedded-io")]
+pub use socket_io::SocketPort;
 
 use orion_wire::{Reassembler, StreamDecoder};
 
