@@ -209,4 +209,117 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
             Preamble::None | Preamble::Ready => self.link.transmit_socket(out),
         }
     }
+
+    /// Returns the next uncopied destination slice inside this device for direct socket reads.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn next_rx_target(&mut self) -> Result<RxTarget<'_>, SocketError> {
+        if let Preamble::Failed(error) = self.preamble {
+            return Err(error);
+        }
+        if matches!(self.preamble, Preamble::Pending { .. }) {
+            return Ok(RxTarget::Preamble);
+        }
+        if self.prefix_len < LENGTH_LEN {
+            return Ok(RxTarget::Prefix(
+                self.prefix
+                    .get_mut(self.prefix_len..LENGTH_LEN)
+                    .unwrap_or_default(),
+            ));
+        }
+        Ok(RxTarget::Body(
+            self.rx
+                .get_mut(self.rx_len..self.expected)
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// Completes a 1-byte preamble status read.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn finish_rx_preamble(&mut self, status: u8) -> Result<(), SocketError> {
+        if status != STATUS_OK {
+            let error = SocketError::PreambleRefused(status);
+            self.preamble = Preamble::Failed(error);
+            return Err(error);
+        }
+        self.preamble = Preamble::Ready;
+        Ok(())
+    }
+
+    /// Advances prefix assembly after `n` bytes were read directly into `self.prefix`.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn finish_rx_prefix(&mut self, n: usize) -> Result<(), SocketError> {
+        self.prefix_len += n;
+        if self.prefix_len == LENGTH_LEN {
+            let len = u32::from_le_bytes(self.prefix) as usize;
+            if len > RX {
+                let error = SocketError::TooLarge { len, max: RX };
+                self.preamble = Preamble::Failed(error);
+                return Err(error);
+            }
+            if len == 0 {
+                // Skip zero-length frame without issuing a zero-byte body read.
+                self.prefix_len = 0;
+            } else {
+                self.expected = len;
+                self.rx_len = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Advances frame-body assembly after `n` bytes were read directly into `self.rx`,
+    /// decoding and dispatching the frame in place once complete.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn finish_rx_body(
+        &mut self,
+        n: usize,
+        up: &mut impl FnMut(&mut Link<TX>, &FrameView<'_>),
+    ) {
+        self.rx_len += n;
+        if self.rx_len == self.expected {
+            let len = self.expected;
+            self.prefix_len = 0;
+            self.expected = 0;
+            self.rx_len = 0;
+            if let Some(raw) = self.rx.get(..len)
+                && let Ok(frame) = frame::decode(raw)
+                && !self.link.handle(&frame)
+            {
+                up(&mut self.link, &frame);
+            }
+        }
+    }
+
+    /// Returns the direct preamble slice still to send, or whether frames may now be sent.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn tx_phase(&self) -> TxPhase {
+        match self.preamble {
+            Preamble::Failed(_) => TxPhase::Blocked,
+            Preamble::Pending { sent } if sent < PLAIN_PREAMBLE.len() => TxPhase::Preamble(sent),
+            Preamble::Pending { .. } => TxPhase::Blocked,
+            Preamble::None | Preamble::Ready => TxPhase::Frames,
+        }
+    }
+
+    /// Marks the plain `orion+tcp` preamble fully transmitted.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn mark_preamble_sent(&mut self) {
+        if let Preamble::Pending { ref mut sent } = self.preamble {
+            *sent = PLAIN_PREAMBLE.len();
+        }
+    }
+}
+
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+pub(crate) enum RxTarget<'a> {
+    Preamble,
+    Prefix(&'a mut [u8]),
+    Body(&'a mut [u8]),
+}
+
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+pub(crate) enum TxPhase {
+    Blocked,
+    Preamble(usize),
+    Frames,
 }

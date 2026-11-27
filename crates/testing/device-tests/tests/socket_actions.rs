@@ -142,7 +142,7 @@ impl Drop for NetDevice {
 
 fn run(addr: SocketAddr, stop: &AtomicBool) {
     let mut port =
-        SocketPort::<TcpAdapter, 1024, 1024, 128>::client(TcpAdapter::connect(addr), "net-mcu");
+        SocketPort::<TcpAdapter, 1024, 1024>::client(TcpAdapter::connect(addr), "net-mcu");
     let mut topics = Topics::new(&MCU_TOPICS);
     let mut subs = Subscriptions::new(&MCU_SUBS);
     let mut actions = Actions::new(&MCU_ACTIONS);

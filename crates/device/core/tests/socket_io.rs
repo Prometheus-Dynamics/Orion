@@ -127,7 +127,7 @@ mod blocking_tests {
             max_read: Some(5),
             ..MockSocket::default()
         };
-        let mut port = SocketPort::<MockSocket, 256, 128, 16>::client(sock, "net-a");
+        let mut port = SocketPort::<MockSocket, 256, 128>::client(sock, "net-a");
 
         // Pass 1: sends plain preamble only.
         port.pump_read(|_, _| panic!("no frames yet")).expect("ok");
@@ -186,7 +186,7 @@ mod blocking_tests {
     fn socket_port_surfaces_protocol_errors() {
         let mut sock = MockSocket::default();
         sock.push_rx(&[1]); // STATUS_NEEDS_SIGNED
-        let mut port = SocketPort::<MockSocket, 64, 64, 16>::client(sock, "net-b");
+        let mut port = SocketPort::<MockSocket, 64, 64>::client(sock, "net-b");
         assert_eq!(
             port.pump_read(|_, _| {}),
             Err(SocketIoError::Protocol(SocketError::PreambleRefused(1)))
@@ -253,7 +253,7 @@ mod blocking_tests {
         sock.rx[1..1 + welcome.len()].copy_from_slice(&welcome);
         sock.rx_len = 1 + welcome.len();
 
-        let mut port = SocketPort::<StaticSocket, 128, 128, 32>::client(sock, "net-c");
+        let mut port = SocketPort::<StaticSocket, 128, 128>::client(sock, "net-c");
         port.pump_read(|_, _| {}).expect("connected");
         port.poll_and_write(0, |_, _| {}).expect("flushed");
         assert_eq!(port.device().link.state(), State::Connected);
@@ -271,6 +271,141 @@ mod blocking_tests {
         });
         assert_eq!(port.device().link.state(), State::Connected);
         assert!(port.socket_mut().tx_bytes > 0);
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with --release --features embedded-io,crc-slice4 -- --ignored --nocapture"]
+    fn bench_socket_port_8k() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        struct BenchSocket {
+            rx: Vec<u8>,
+            rx_pos: usize,
+            tx_sink: [u8; 8_300],
+            tx_len: usize,
+            read_calls: u64,
+            write_calls: u64,
+        }
+        impl ErrorType for BenchSocket {
+            type Error = core::convert::Infallible;
+        }
+        impl ReadReady for BenchSocket {
+            fn read_ready(&mut self) -> Result<bool, Self::Error> {
+                Ok(self.rx_pos < self.rx.len())
+            }
+        }
+        impl Read for BenchSocket {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+                self.read_calls += 1;
+                let avail = &self.rx[self.rx_pos..];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.rx_pos += n;
+                Ok(n)
+            }
+        }
+        impl Write for BenchSocket {
+            fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+                self.write_calls += 1;
+                let end = (self.tx_len + buf.len()).min(self.tx_sink.len());
+                let n = end - self.tx_len;
+                self.tx_sink[self.tx_len..end].copy_from_slice(&buf[..n]);
+                self.tx_len = end;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        const FRAME_PAYLOAD: usize = 8_160;
+        const BUF_CAP: usize = 8_256;
+        let payload: Vec<u8> = (0..FRAME_PAYLOAD)
+            .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
+            .collect();
+        let mut raw = vec![0_u8; BUF_CAP];
+        let flen = orion_wire::frame::encode(
+            orion_wire::FrameHeader::new(kind::TOPIC_SAMPLE, 1),
+            &payload,
+            &mut raw,
+        )
+        .expect("encode");
+        let mut rx_frame = Vec::with_capacity(4 + flen);
+        rx_frame.extend_from_slice(&(flen as u32).to_le_bytes());
+        rx_frame.extend_from_slice(&raw[..flen]);
+
+        let mut init = vec![0x00];
+        init.extend_from_slice(&encode_socket(
+            &Welcome {
+                node: "host".parse().expect("name"),
+                session: 5,
+                heartbeat_ms: 100,
+                max_frame: 16_384,
+                revision: 1,
+                idle_ms: 0,
+                level: orion_wire::INTERFACE_LEVEL,
+            },
+            1,
+        ));
+        let sock = BenchSocket {
+            rx: init,
+            rx_pos: 0,
+            tx_sink: [0; 8_300],
+            tx_len: 0,
+            read_calls: 0,
+            write_calls: 0,
+        };
+        let mut port = SocketPort::<BenchSocket, BUF_CAP, BUF_CAP>::client(sock, "bench");
+        port.pump_read(|_, _| {}).expect("connected");
+        port.poll_and_write(0, |_, _| {}).expect("flushed");
+        assert_eq!(port.device().link.state(), State::Connected);
+
+        let iters = 20_000_usize;
+        port.socket_mut().rx = rx_frame;
+        port.socket_mut().read_calls = 0;
+        port.socket_mut().write_calls = 0;
+
+        let t0 = Instant::now();
+        let mut rx_seen = 0_usize;
+        for _ in 0..iters {
+            port.socket_mut().rx_pos = 0;
+            port.pump_read(|_, frame| {
+                rx_seen = rx_seen.wrapping_add(frame.payload().len());
+            })
+            .expect("rx");
+        }
+        let rx_s = t0.elapsed().as_secs_f64();
+        let rx_calls_per_frame = port.socket_mut().read_calls as f64 / iters as f64;
+        black_box(rx_seen);
+
+        let t1 = Instant::now();
+        let mut tx_bytes = 0_usize;
+        for _ in 0..iters {
+            port.socket_mut().tx_len = 0;
+            port.link()
+                .send_with(kind::TOPIC_SAMPLE, |out| {
+                    let dst = out.get_mut(..payload.len())?;
+                    dst.copy_from_slice(black_box(&payload));
+                    Some(payload.len())
+                })
+                .expect("send");
+            tx_bytes = tx_bytes.wrapping_add(port.pump_write().expect("tx"));
+        }
+        let tx_s = t1.elapsed().as_secs_f64();
+        let tx_calls_per_frame = port.socket_mut().write_calls as f64 / iters as f64;
+        black_box(tx_bytes);
+
+        let total_mb = (flen * iters) as f64 / (1024.0 * 1024.0);
+        println!(
+            "SocketPort 8K: RX {:7.1} MiB/s ({:5.2} us/frame, {:.1} read()/frame) | TX {:7.1} MiB/s ({:5.2} us/frame, {:.1} write()/frame)",
+            total_mb / rx_s,
+            rx_s * 1e6 / iters as f64,
+            rx_calls_per_frame,
+            total_mb / tx_s,
+            tx_s * 1e6 / iters as f64,
+            tx_calls_per_frame,
+        );
     }
 }
 
@@ -333,7 +468,7 @@ mod async_tests {
 
     #[test]
     fn async_socket_port_handshakes_reads_and_flushes() {
-        let mut port = AsyncSocketPort::<AsyncMock, 256, 128, 16>::client(
+        let mut port = AsyncSocketPort::<AsyncMock, 256, 128>::client(
             AsyncMock(MockSocket {
                 max_read: Some(7),
                 ..MockSocket::default()

@@ -606,4 +606,27 @@ impl<const TX: usize> Link<TX> {
         }
         written
     }
+
+    /// Borrows the next queued socket frame (`(own, len_prefix, body, already_sent)`) directly
+    /// out of `self.own` or `self.out` with zero bounce copy.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn socket_tx_slices(&mut self) -> Option<(bool, [u8; LENGTH_LEN], &[u8], usize)> {
+        let own = self.current()?;
+        let bytes = if own {
+            self.own.get(..usize::from(self.own_len))?
+        } else {
+            self.out.get(..self.out_len)?
+        };
+        let at = match self.sending {
+            Sending::Socket { at, .. } => at,
+            _ => 0,
+        };
+        Some((own, (bytes.len() as u32).to_le_bytes(), bytes, at))
+    }
+
+    /// Marks the active socket frame finished after its bytes have been written directly.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn socket_tx_done(&mut self, own: bool) {
+        self.finished(own);
+    }
 }
