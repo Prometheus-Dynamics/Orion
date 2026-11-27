@@ -24,6 +24,7 @@ pub mod media;
 pub mod ota_delta;
 pub mod packet;
 pub mod param;
+pub mod robotics;
 pub mod socket;
 mod source;
 pub mod stream;
@@ -75,6 +76,13 @@ pub use packet::{CanLinkIds, Reassembler, Segment, SegmentMtu, Segmenter};
 pub use param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
+};
+pub use robotics::{
+    FIELD_POSE_LEN, FIELD_POSE_MAGIC, FIELD_POSE_VERSION, FieldPoseFrame, MAX_ANGLE_CDEG,
+    ObstacleRadarFrame, POSE_FLAG_CLOCK_LOCKED, POSE_FLAG_MULTI_CAM, POSE_FLAG_VALID,
+    POSE_FLAG_VEL_VALID, RADAR_CRC_LEN, RADAR_HEADER_LEN, RADAR_INVALID_MM, RADAR_MAGIC,
+    RADAR_MAX_FOV_CDEG, RADAR_MAX_SECTORS, RADAR_NO_RETURN_MM, RADAR_VERSION, RoboticsError,
+    radar_frame_len,
 };
 pub use stream::{StreamDecoder, StreamEncoder, encode_frame, encode_message, max_encoded_len};
 pub use vision::{
