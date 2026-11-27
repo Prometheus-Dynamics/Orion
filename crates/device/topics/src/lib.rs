@@ -38,6 +38,7 @@
 #![cfg_attr(not(test), no_std)]
 
 mod batch;
+pub mod calib;
 mod clock;
 mod events;
 mod health;
@@ -54,6 +55,10 @@ mod subscriptions;
 pub mod vision;
 
 pub use batch::{BatchStats, SampleBatch};
+pub use calib::{
+    CalibPubStats, CalibPublisher, CalibReceiver, CalibRxStats, CalibSyncManager, CalibSyncState,
+    CalibSyncStats,
+};
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
 pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
 pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
@@ -67,6 +72,14 @@ pub use motion::{
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
 pub use orion_wire::batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
+pub use orion_wire::calib::{
+    CALIB_ACCEL_BIAS_MAX_MG, CALIB_ACK_LEN, CALIB_ACK_MAGIC, CALIB_ACK_VERSION,
+    CALIB_FLAG_CLOCK_LOCKED, CALIB_FLAG_FACTORY, CALIB_FLAG_FIELD, CALIB_FLAG_FORCE_APPLY,
+    CALIB_FLAGS_MASK, CALIB_GYRO_BIAS_MAX_MDPS, CALIB_IMU_SCALE_MAX_Q14, CALIB_IMU_SCALE_MIN_Q14,
+    CALIB_KIND_UNKNOWN, CALIB_Q14_ONE, CalibAck, CalibAckStatus, CalibError, CalibPayload,
+    CalibSensorKind, CameraExtrinsicsCalib, CameraIntrinsicsCalib, ImuBiasCalib, SENSOR_CALIB_LEN,
+    SENSOR_CALIB_MAGIC, SENSOR_CALIB_VERSION, SensorCalibRecord,
+};
 pub use orion_wire::clock::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
     SyncRequest, SyncSample,
