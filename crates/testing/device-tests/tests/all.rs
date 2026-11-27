@@ -16,6 +16,8 @@ mod fleet_backpressure;
 mod fleet_camera_fanout;
 #[path = "fleet_directory_soak.rs"]
 mod fleet_directory_soak;
+#[path = "fleet_event_replay_soak.rs"]
+mod fleet_event_replay_soak;
 #[path = "fleet_fanin.rs"]
 mod fleet_fanin;
 #[path = "fleet_full_mission_soak.rs"]
