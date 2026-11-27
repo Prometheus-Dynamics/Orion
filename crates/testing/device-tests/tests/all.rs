@@ -26,6 +26,8 @@ mod fleet_full_mission_soak;
 mod fleet_hotplug;
 #[path = "fleet_ota_clock_soak.rs"]
 mod fleet_ota_clock_soak;
+#[path = "fleet_ota_delta_soak.rs"]
+mod fleet_ota_delta_soak;
 #[path = "fleet_soak.rs"]
 mod fleet_soak;
 #[path = "fleet_usbfs_budget_soak.rs"]

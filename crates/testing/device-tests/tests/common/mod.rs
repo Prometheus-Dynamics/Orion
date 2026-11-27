@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod delta;
+
 use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
