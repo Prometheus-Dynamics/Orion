@@ -41,6 +41,7 @@ mod batch;
 mod clock;
 mod latest;
 mod spec;
+mod stream;
 mod subscriptions;
 
 pub use batch::{BatchStats, SampleBatch};
@@ -53,7 +54,13 @@ pub use orion_wire::clock::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
     SyncRequest, SyncSample,
 };
+pub use orion_wire::media::{
+    MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,
+    MEDIA_MIN_CHUNK_BYTES, MediaChunkView, MediaDropReason, MediaError, MediaFrameHeader,
+    MediaReassembler, MediaRxEvent, MediaRxStats, MediaSegmenter,
+};
 pub use spec::{Field, TopicSpec};
+pub use stream::{FrameStreamRx, FrameStreamTx, FrameStreamTxStats};
 pub use subscriptions::{
     Sample, SubscribeSpec, SubscriptionHeard, SubscriptionState, Subscriptions,
 };
