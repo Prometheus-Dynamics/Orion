@@ -42,7 +42,9 @@ fn refused(why: &'static str) -> io::Error {
 
 /// Whether `frame` asks for a signed session.
 pub(crate) fn asks(frame: &[u8]) -> bool {
-    frame::decode(frame).is_ok_and(|view| view.kind() == kind::LINK_SIGN_HELLO)
+    frame.len() >= frame::FRAME_OVERHEAD
+        && frame[1] == kind::LINK_SIGN_HELLO
+        && frame::decode(frame).is_ok()
 }
 
 /// `body` as a frame in `out`.

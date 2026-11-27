@@ -23,7 +23,7 @@ use crate::signed::{self, Frames, Signed};
 /// The largest frame a link carries.
 pub const MAX_FRAME: usize = 8192;
 /// How many bytes are read from, or written to, the stream at a time.
-const CHUNK: usize = 1024;
+const CHUNK: usize = 8192;
 
 /// Bytes in order, both ways. Hang-up is a read of 0.
 pub trait ByteStream {
@@ -80,7 +80,10 @@ struct Reading {
 /// ends and the hello begins the next, rather than being taken as out of turn and lost, which
 /// would leave the other end waiting for a welcome that never comes.
 fn starts_over(frame: &[u8]) -> bool {
-    frame::decode(frame).is_ok_and(|view| view.kind() == kind::HELLO) || signed::asks(frame)
+    (frame.len() >= frame::FRAME_OVERHEAD
+        && frame[1] == kind::HELLO
+        && frame::decode(frame).is_ok())
+        || signed::asks(frame)
 }
 
 /// Keeps `frame`, which starts over, to begin the next connection.
@@ -144,17 +147,19 @@ async fn next_frame<S: ByteStream>(
         }
         let (used, pushed) = reading
             .decoder
-            .push_slice(&reading.chunk[reading.at..reading.len]);
+            .push_slice_raw(&reading.chunk[reading.at..reading.len]);
         reading.at += used;
         match pushed {
-            Ok(Some(view)) => {
+            Ok(Some(raw)) => {
                 shared.count(|stats| stats.frames_rx += 1);
-                // The decoder gives the frame in parts; put it back together for the server.
-                return frame::encode(view.header(), view.payload(), out)
-                    .map(Some)
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "a frame longer than the buffer")
-                    });
+                let Some(to) = out.get_mut(..raw.len()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a frame longer than the buffer",
+                    ));
+                };
+                to.copy_from_slice(raw);
+                return Ok(Some(raw.len()));
             }
             Ok(None) => {}
             // Noise, a damaged frame, one too long: dropped, and the stream goes on at the
@@ -168,7 +173,7 @@ async fn next_frame<S: ByteStream>(
 async fn write_frame<S: ByteStream>(
     shared: &Shared<S>,
     stream: &S,
-    out: &mut [u8; CHUNK],
+    out: &mut [u8],
     frame: &[u8],
 ) -> io::Result<()> {
     // The leading delimiter ends any noise since the last frame, so it cannot spoil this one.
@@ -204,7 +209,7 @@ struct Handshake<'a, S> {
     stream: &'a S,
     reading: &'a mut Reading,
     frame: Vec<u8>,
-    out: [u8; CHUNK],
+    out: Box<[u8]>,
 }
 
 impl<S: ByteStream> Frames for Handshake<'_, S> {
@@ -367,7 +372,7 @@ impl<O: Open> Carrier for StreamCarrier<O> {
                         stream: &stream,
                         reading: &mut reading,
                         frame: vec![0; MAX_FRAME],
-                        out: [0; CHUNK],
+                        out: vec![0; CHUNK].into_boxed_slice(),
                     };
                     let welcomed = tokio::time::timeout(
                         signed::HANDSHAKE,
@@ -488,7 +493,7 @@ impl<S: ByteStream + 'static> Connection for StreamConnection<S> {
                 number: self.number,
                 shared: self.shared,
                 stream: self.stream,
-                out: [0; CHUNK],
+                out: vec![0; CHUNK].into_boxed_slice(),
                 sealed: room(&writing),
                 seal: writing,
             },
@@ -588,7 +593,7 @@ pub struct StreamWrite<S: ByteStream> {
     number: u64,
     shared: Rc<Shared<S>>,
     stream: Rc<S>,
-    out: [u8; CHUNK],
+    out: Box<[u8]>,
     seal: Option<Seal>,
     sealed: Vec<u8>,
 }
