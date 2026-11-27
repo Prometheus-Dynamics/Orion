@@ -496,3 +496,153 @@ fn bench_ota_throughput_socket_and_stream() {
         );
     }
 }
+
+fn make_guarded_image(
+    target: &str,
+    rev_min: u16,
+    rev_max: u16,
+    version: u32,
+    body: usize,
+) -> Vec<u8> {
+    use orion_device_firmware::{HEADER_LEN, ImageHeader, TargetId};
+    let mut img = make_image(body, version ^ 0x55);
+    let total = (body + HEADER_LEN) as u32;
+    let hdr = ImageHeader::new(
+        TargetId::from_name(target).expect("target"),
+        rev_min,
+        rev_max,
+        version,
+        total,
+    )
+    .encode();
+    img.extend_from_slice(&hdr);
+    img
+}
+
+#[test]
+fn guarded_ota_rejects_downgrade_and_wrong_target_then_commits_valid_upgrade() {
+    use orion_device_firmware::{
+        CheckedHeard, GuardRefused, GuardedFirmware, HeaderLocation, ImagePolicy, TargetId,
+        VersionCheck, boot_checked,
+    };
+
+    let dir = dir("ota-guarded");
+    let (port, link) = pty();
+    let board = Board::start_for_node_with_links(&dir, &[link]);
+    let _logic = Logic::start(settings(&dir));
+    let prefix = "devices/guarded-mcu/firmware/";
+    let target = TargetId::from_name("sensor-v2").expect("target");
+    let policy = ImagePolicy::new(
+        HeaderLocation::Trailer,
+        target,
+        2,
+        VersionCheck::GreaterThan(3),
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let committed = Arc::new(Mutex::new(None::<(u8, MemoryFlash, PortStats)>));
+    let (s, r, c) = (stop.clone(), ready.clone(), committed.clone());
+    let thread = std::thread::spawn(move || {
+        let mut dev =
+            StreamPort::<PollPty, 8192, 512, 2048>::new(PollPty::new(port), "guarded-mcu");
+        let mut fw = GuardedFirmware::new(prefix, MemoryFlash::new(), policy);
+        let started = Instant::now();
+        while !s.load(Ordering::Relaxed) {
+            let now = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let mut just_committed = None;
+            let (rx, tx_r) = match dev.pump_until_idle(|link, frame| {
+                if let CheckedHeard::Core(Heard::Committed { slot }) = fw.handle(frame) {
+                    just_committed = Some(slot);
+                }
+                fw.poll(link, now);
+            }) {
+                Ok(n) => n,
+                Err(_) if s.load(Ordering::Relaxed) => break,
+                Err(e) => panic!("guarded ota pump: {e:?}"),
+            };
+            while dev.next_event().is_some() {}
+            let tx_p = match dev.poll_and_write(now, |link, t| fw.poll(link, t)) {
+                Ok(n) => n,
+                Err(_) if s.load(Ordering::Relaxed) => break,
+                Err(e) => panic!("guarded ota poll: {e:?}"),
+            };
+            if fw.ready() {
+                r.store(true, Ordering::Release);
+            }
+            if let Some(slot) = just_committed {
+                *c.lock().expect("lock") = Some((slot, fw.slots().flash().clone(), dev.stats()));
+            }
+            if rx == 0 && tx_r == 0 && tx_p == 0 {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+    });
+
+    let host = Orion::connect(&Address::Local(board.socket().to_owned()), "guarded-host")
+        .expect("connect");
+    until("guarded device registers FileSink", || {
+        ready.load(Ordering::Acquire).then_some(())
+    });
+
+    // 1. Wrong target board -> rejected fail-closed over wire.
+    let wrong_target = make_guarded_image("sensor-v1", 1, 3, 4, 32 * 1024);
+    let r1 = host
+        .files()
+        .push(
+            "devices/guarded-mcu/firmware/wrong.bin",
+            &mut Cursor::new(&wrong_target),
+            |_, _| {},
+        )
+        .expect("push wrong target");
+    assert_eq!(r1.state, FileState::Rejected);
+    assert_eq!(r1.detail, GuardRefused::IncompatibleTarget.detail());
+    assert!(committed.lock().expect("lock").is_none());
+
+    // 2. Downgrade / equal version (v3 under GreaterThan(3)) -> rejected fail-closed over wire.
+    let downgrade = make_guarded_image("sensor-v2", 1, 3, 3, 32 * 1024);
+    let r2 = host
+        .files()
+        .push(
+            "devices/guarded-mcu/firmware/old.bin",
+            &mut Cursor::new(&downgrade),
+            |_, _| {},
+        )
+        .expect("push downgrade");
+    assert_eq!(r2.state, FileState::Rejected);
+    assert_eq!(r2.detail, GuardRefused::Downgrade.detail());
+    assert!(committed.lock().expect("lock").is_none());
+
+    // 3. Valid upgraded image (v4, matching target & rev 1..=3) -> committed cleanly!
+    let upgrade = make_guarded_image("sensor-v2", 1, 3, 4, 64 * 1024);
+    let r3 = host
+        .files()
+        .push(
+            "devices/guarded-mcu/firmware/v4.bin",
+            &mut Cursor::new(&upgrade),
+            |_, _| {},
+        )
+        .expect("push upgrade");
+    assert_eq!(r3.state, FileState::Committed, "{}", r3.detail);
+    assert_eq!(r3.received, upgrade.len() as u64);
+
+    let (slot, mut flash, stats) = until("device commits valid upgrade", || {
+        committed.lock().expect("lock").take()
+    });
+    assert_eq!(slot, 1);
+    assert_eq!(
+        (stats.rx_errors, stats.tx_errors, stats.busy_drops),
+        (0, 0, 0)
+    );
+
+    assert_eq!(
+        boot_checked(&mut flash, ResetReason::Normal, &policy),
+        Some(1)
+    );
+    let mut booted = GuardedFirmware::new(prefix, flash, policy);
+    booted.confirm().expect("confirm");
+    assert_eq!(load(booted.slots().flash()).1.trial, NO_SLOT);
+
+    stop.store(true, Ordering::Relaxed);
+    thread.join().expect("mcu thread");
+}
