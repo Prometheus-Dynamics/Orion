@@ -324,3 +324,38 @@ fn push_slice_raw_returns_exact_validated_frame_bytes() {
     assert_eq!(used3, wlen);
     assert_eq!(ok, Ok(Some(&raw[..flen])));
 }
+
+#[test]
+fn reassembler_push_raw_returns_exact_validated_frame_bytes() {
+    use orion_wire::{Reassembler, SegmentMtu, Segmenter};
+
+    let mut raw = [0_u8; 256];
+    let payload: [u8; 100] = core::array::from_fn(|i| (i as u8).wrapping_mul(13));
+    let flen = frame::encode(FrameHeader::new(kind::TOPIC_SAMPLE, 99), &payload, &mut raw).unwrap();
+
+    let mut rx = Reassembler::<256>::new();
+    let mut segs = Segmenter::for_frame(&raw[..flen], SegmentMtu::CLASSIC);
+    let mut seg = [0_u8; 8];
+    let mut got = None;
+    while let Some(n) = segs.next_into(&mut seg).unwrap() {
+        if let Some(frame_bytes) = rx.push_raw(&seg[..n]).unwrap() {
+            got = Some(frame_bytes.to_vec());
+        }
+    }
+    assert_eq!(got.as_deref(), Some(&raw[..flen]));
+    assert_eq!(rx.stats().frames, 1);
+
+    // Corrupt a payload byte in a segmented frame: reports Frame error and recovers cleanly.
+    let mut bad = raw;
+    bad[10] ^= 0x40;
+    let mut bad_segs = Segmenter::for_frame(&bad[..flen], SegmentMtu::FD);
+    let mut fd_seg = [0_u8; 64];
+    let mut saw_err = false;
+    while let Some(n) = bad_segs.next_into(&mut fd_seg).unwrap() {
+        if rx.push_raw(&fd_seg[..n]).is_err() {
+            saw_err = true;
+        }
+    }
+    assert!(saw_err);
+    assert_eq!(rx.stats().crc_errors, 1);
+}

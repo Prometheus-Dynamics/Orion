@@ -140,6 +140,20 @@ impl<const N: usize> Reassembler<N> {
         }
     }
 
+    /// Feeds one CAN segment and returns the validated raw wire frame bytes (`header..crc`) on
+    /// completion without re-encoding or recomputing the CRC.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Reassembler::push`].
+    pub fn push_raw(&mut self, segment: &[u8]) -> Result<Option<&[u8]>, PacketError> {
+        match self.push_status(segment) {
+            Err(err) => Err(err),
+            Ok(false) => Ok(None),
+            Ok(true) => Ok(self.buf.get(..self.len)),
+        }
+    }
+
     /// Like [`Reassembler::push`] without borrowing the result; `Ok(true)` means a frame is ready.
     fn push_status(&mut self, segment: &[u8]) -> Result<bool, PacketError> {
         if self.finished {
