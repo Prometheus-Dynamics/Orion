@@ -4,6 +4,8 @@
 // What several test files share, once for the binary.
 mod common;
 
+#[path = "actions_burst.rs"]
+mod actions_burst;
 #[path = "devices.rs"]
 mod devices;
 #[path = "firmware.rs"]
