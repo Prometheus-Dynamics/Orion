@@ -321,19 +321,15 @@ impl Server {
                 return Flow::Continue;
             }
         };
-        let Some(principal) = self
-            .sessions
-            .get(session)
-            .map(|info| info.principal.clone())
-        else {
+        let Some(principal) = self.sessions.get(session).map(|info| &info.principal) else {
             return Flow::Close;
         };
         let incoming = Incoming::new(frame, what, fds);
         let decided = match &self.grants {
             Some(grants) => {
-                Check::with_grants(self.security, &**grants).decide(&principal, incoming, &policy)
+                Check::with_grants(self.security, &**grants).decide(principal, incoming, &policy)
             }
-            None => Check::new(self.security).decide(&principal, incoming, &policy),
+            None => Check::new(self.security).decide(principal, incoming, &policy),
         };
         let checked = match decided {
             Ok(checked) => checked,
