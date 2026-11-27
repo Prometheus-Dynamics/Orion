@@ -322,7 +322,7 @@ impl Board {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            tokio::task::LocalSet::new().block_on(&runtime, async move {
+            let weak_comm = tokio::task::LocalSet::new().block_on(&runtime, async move {
                 let node: orion_types::NodeName = name.parse().expect("name");
                 let limits = Limits {
                     outbox_bytes: 8 << 20,
@@ -337,6 +337,7 @@ impl Board {
                     Some(Rc::new(board_keys.clone())),
                     limits,
                 );
+                let weak_comm = comm.downgrade();
                 // Devices on links, as resources.
                 let devices = DeviceGateway::start(&comm, node.clone());
                 let anyone = Policy::new(Admits::ANYONE).without_grant();
@@ -453,7 +454,13 @@ impl Board {
                 tokio::task::spawn_local(async move { on_network.serve(tcp).await });
                 tokio::task::spawn_local(async move { on_pages.serve(ws).await });
                 let _ = stopped.await;
+                weak_comm
             });
+            drop(runtime);
+            assert!(
+                weak_comm.upgrade().is_none(),
+                "comm core leaked an Rc reference cycle after Board shutdown"
+            );
         });
         let (network, websocket) = started.recv().expect("the board starts");
         Self {
@@ -544,7 +551,10 @@ impl Board {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let result = thread.join();
+            if !std::thread::panicking() {
+                result.expect("board thread panicked during shutdown");
+            }
         }
     }
 }
