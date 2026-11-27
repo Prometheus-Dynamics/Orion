@@ -593,7 +593,9 @@ impl<const TX: usize> Link<TX> {
                 let dst = out.get_mut(written..).unwrap_or_default();
                 let n = src.len().min(dst.len());
                 if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
-                    d.copy_from_slice(s);
+                    for (to, from) in d.iter_mut().zip(s) {
+                        *to = *from;
+                    }
                 }
                 written += n;
                 at += n;
@@ -627,6 +629,34 @@ impl<const TX: usize> Link<TX> {
     /// Marks the active socket frame finished after its bytes have been written directly.
     #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
     pub(crate) fn socket_tx_done(&mut self, own: bool) {
+        self.finished(own);
+    }
+
+    /// Borrows the next whole queued stream frame directly out of `self.own` or `self.out`
+    /// when no partial byte-stream transmission is already in flight.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn stream_tx_whole(&mut self) -> Option<(bool, &[u8])> {
+        if matches!(self.sending, Sending::Stream { .. }) {
+            return None;
+        }
+        let own = self.current()?;
+        let bytes = if own {
+            self.own.get(..usize::from(self.own_len))?
+        } else {
+            self.out.get(..self.out_len)?
+        };
+        Some((own, bytes))
+    }
+
+    /// Whether a partial `StreamDevice::transmit` call is currently mid-frame.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) const fn stream_tx_in_flight(&self) -> bool {
+        matches!(self.sending, Sending::Stream { .. })
+    }
+
+    /// Marks the active stream frame finished after its COBS bytes have been written directly.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn stream_tx_done(&mut self, own: bool) {
         self.finished(own);
     }
 }

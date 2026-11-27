@@ -138,6 +138,29 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
             bytes = rest;
         }
         while !bytes.is_empty() {
+            // Fast path: when no partial frame is buffered and a whole `[u32 LE len][frame]`
+            // is already contiguous in `bytes`, decode straight from `bytes` with zero copy.
+            if self.prefix_len == 0
+                && let Some(prefix) = bytes.first_chunk::<LENGTH_LEN>()
+            {
+                let len = u32::from_le_bytes(*prefix) as usize;
+                if len > RX {
+                    let error = SocketError::TooLarge { len, max: RX };
+                    self.preamble = Preamble::Failed(error);
+                    return Err(error);
+                }
+                let consumed = LENGTH_LEN.saturating_add(len);
+                if let Some(raw) = bytes.get(LENGTH_LEN..consumed) {
+                    bytes = bytes.get(consumed..).unwrap_or_default();
+                    if len > 0
+                        && let Ok(frame) = frame::decode(raw)
+                        && !self.link.handle(&frame)
+                    {
+                        up(&mut self.link, &frame);
+                    }
+                    continue;
+                }
+            }
             if self.prefix_len < LENGTH_LEN {
                 let need = LENGTH_LEN - self.prefix_len;
                 let n = need.min(bytes.len());
@@ -145,7 +168,9 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                     self.prefix.get_mut(self.prefix_len..self.prefix_len + n),
                     bytes.get(..n),
                 ) {
-                    dst.copy_from_slice(src);
+                    for (to, from) in dst.iter_mut().zip(src) {
+                        *to = *from;
+                    }
                 }
                 self.prefix_len += n;
                 bytes = bytes.get(n..).unwrap_or_default();
@@ -167,7 +192,9 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                 self.rx.get_mut(self.rx_len..self.rx_len + n),
                 bytes.get(..n),
             ) {
-                dst.copy_from_slice(src);
+                for (to, from) in dst.iter_mut().zip(src) {
+                    *to = *from;
+                }
             }
             self.rx_len += n;
             bytes = bytes.get(n..).unwrap_or_default();
@@ -201,7 +228,9 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                 if let (Some(dst), Some(src)) =
                     (out.get_mut(..n), PLAIN_PREAMBLE.get(*sent..*sent + n))
                 {
-                    dst.copy_from_slice(src);
+                    for (to, from) in dst.iter_mut().zip(src) {
+                        *to = *from;
+                    }
                 }
                 *sent += n;
                 n

@@ -43,6 +43,8 @@ mod requests;
 mod socket;
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
 mod socket_io;
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+mod stream_io;
 
 pub use link::{DeviceConfig, Event, Link, NAME_MAX, SendError, State};
 pub use orion_msg_session::{RejectReason, Roles};
@@ -55,6 +57,12 @@ pub use socket_io::AsyncSocketPort;
 pub use socket_io::SocketIoError;
 #[cfg(feature = "embedded-io")]
 pub use socket_io::SocketPort;
+#[cfg(feature = "embedded-io-async")]
+pub use stream_io::AsyncStreamPort;
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+pub use stream_io::StreamIoError;
+#[cfg(feature = "embedded-io")]
+pub use stream_io::StreamPort;
 
 use orion_wire::{Reassembler, StreamDecoder};
 
@@ -96,6 +104,13 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
     /// has room: a frame carries on where it stopped.
     pub fn transmit(&mut self, out: &mut [u8]) -> usize {
         self.link.transmit(out)
+    }
+
+    /// Resets the COBS decoder and session state (for example after reopening a serial port).
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub fn reset(&mut self) {
+        self.rx.reset();
+        self.link.reset();
     }
 }
 
