@@ -28,7 +28,11 @@ pub(crate) fn start(comm: &Comm, node: NodeName, gateway: DeviceGateway) {
     let (server, client) = mem::pair(principal, Roles::PROVIDER, 4 * MAX_FRAME);
     comm.attach(server);
     tokio::task::spawn_local(async move {
-        if let Err(error) = run(client, node, gateway).await {
+        let result = run(client, node, &gateway).await;
+        gateway.started.set(false);
+        if let Err(error) = result
+            && gateway.comm.upgrade().is_some()
+        {
             tracing::warn!(%error, "the device gateway's session ended; devices are not listed");
         }
     });
@@ -38,6 +42,11 @@ struct Session {
     connection: mem::MemConnection,
     seq: u16,
     out: Vec<u8>,
+}
+
+struct Scratch {
+    attributes: Vec<u8>,
+    value: Vec<u8>,
 }
 
 impl Session {
@@ -50,15 +59,26 @@ impl Session {
     }
 }
 
+enum WriteError {
+    /// Permanent encoding failure for this device's current name/offers.
+    Encode(&'static str),
+    /// Transport failure on the provider session itself.
+    Io(std::io::Error),
+}
+
 async fn run(
     connection: mem::MemConnection,
     node: NodeName,
-    gateway: DeviceGateway,
+    gateway: &DeviceGateway,
 ) -> std::io::Result<()> {
     let mut session = Session {
         connection,
         seq: 0,
         out: vec![0; MAX_FRAME],
+    };
+    let mut scratch = Scratch {
+        attributes: vec![0; MAX_FRAME / 2],
+        value: vec![0; MAX_FRAME / 2],
     };
     let mut buf = vec![0_u8; MAX_FRAME];
     let mut fds = FdSet::default();
@@ -75,6 +95,7 @@ async fn run(
         let Some(len) = session.connection.recv(&mut buf, &mut fds).await? else {
             return Err(std::io::Error::other("closed before welcome"));
         };
+        fds = FdSet::default();
         let view = frame::decode(&buf[..len]).map_err(|_| std::io::Error::other("a bad frame"))?;
         if view.kind() == kind::WELCOME {
             let welcome = Welcome::decode(view.payload())
@@ -95,17 +116,22 @@ async fn run(
     let mut waiting: Vec<(u16, String, Offers, ResourceState)> = Vec::new();
     let mut retry_at: Option<Instant> = None;
     loop {
-        let changed = gateway.state.borrow().changed();
         let due = retry_at.is_none_or(|at| Instant::now() >= at);
         if due {
             retry_at = None;
+            let changed = gateway
+                .state
+                .borrow()
+                .changed(|name| waiting.iter().any(|(_, w, ..)| w == name));
             for (name, offers, state) in changed {
-                if waiting.iter().any(|(_, waiting, ..)| *waiting == name) {
-                    continue;
-                }
-                match write(&mut session, &node, &name, &offers, state).await {
+                match write(&mut session, &mut scratch, &node, &name, &offers, state).await {
                     Ok(seq) => waiting.push((seq, name, offers, state)),
-                    Err(error) => tracing::warn!(device = %name, %error, "a device's record"),
+                    Err(WriteError::Encode(error)) => {
+                        tracing::warn!(device = %name, error, "a device's record");
+                        // Do not spin-retry an unencodable record until its offers change.
+                        gateway.state.borrow_mut().written(&name, offers, state);
+                    }
+                    Err(WriteError::Io(error)) => return Err(error),
                 }
             }
         }
@@ -123,7 +149,16 @@ async fn run(
                 let Some(len) = received? else {
                     return Err(std::io::Error::other("the comm core closed the session"));
                 };
+                fds = FdSet::default();
                 let Ok(view) = frame::decode(&buf[..len]) else { continue };
+                if view.kind() == kind::NODE_BACK {
+                    // Node logic restarted: forget what was previously written and re-publish
+                    // every device record immediately.
+                    waiting.clear();
+                    retry_at = None;
+                    gateway.state.borrow_mut().clear_written();
+                    continue;
+                }
                 let answered = match view.kind() {
                     kind::CHANGED => Some((answer_seq(view.payload()), true)),
                     kind::REFUSAL => Some((answer_seq(view.payload()), false)),
@@ -155,14 +190,15 @@ fn answer_seq(payload: &[u8]) -> Option<u16> {
 /// Writes device `name`'s resource record and returns the frame's `seq`.
 async fn write(
     session: &mut Session,
+    scratch: &mut Scratch,
     node: &NodeName,
     name: &str,
     offers: &Offers,
     state: ResourceState,
-) -> std::io::Result<u16> {
-    let invalid = |_| std::io::Error::other("not a resource name");
-    let too_large = |_| std::io::Error::other("too much for a record");
-    let resource: ResourceName = name.parse().map_err(invalid)?;
+) -> Result<u16, WriteError> {
+    let resource: ResourceName = name
+        .parse()
+        .map_err(|_| WriteError::Encode("not a resource name"))?;
     let topics: Vec<Offered<'_>> = offers.topics.iter().map(|name| Offered { name }).collect();
     let actions: Vec<Offered<'_>> = offers.actions.iter().map(|name| Offered { name }).collect();
     let description = ResourceDescription {
@@ -170,27 +206,28 @@ async fn write(
         actions: List::new(&actions),
         labels: List::default(),
     };
-    let mut attributes = vec![0_u8; MAX_FRAME / 2];
-    let len = encode_fields(&description, &mut attributes).map_err(too_large)?;
+    let len = encode_fields(&description, &mut scratch.attributes)
+        .map_err(|_| WriteError::Encode("too much for a record"))?;
     let record = ResourceRecord {
         name: resource,
         kind: "device",
         node: node.clone(),
         state,
-        attributes: Bytes(&attributes[..len]),
+        attributes: Bytes(&scratch.attributes[..len]),
     };
-    let mut value = vec![0_u8; MAX_FRAME / 2];
-    let len = encode_fields(&record, &mut value).map_err(too_large)?;
+    let len = encode_fields(&record, &mut scratch.value)
+        .map_err(|_| WriteError::Encode("too much for a record"))?;
     let entries = [RecordEntry {
         class: RecordClass::Resource,
         key: name,
         stamp: HlcTimestamp::ZERO,
         deleted: false,
-        value: Bytes(&value[..len]),
+        value: Bytes(&scratch.value[..len]),
     }];
     session
         .send(&Put {
             records: List::new(&entries),
         })
         .await
+        .map_err(WriteError::Io)
 }

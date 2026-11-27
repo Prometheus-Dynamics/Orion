@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use orion_msg_records::ResourceState;
-use orion_server::{Comm, SessionId};
+use orion_server::{Comm, SessionId, WeakComm};
 use orion_types::NodeName;
 use tokio::sync::Notify;
 
@@ -56,17 +56,23 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// `session`, a device named `name`, offers `offer`.
-    fn offered(&mut self, session: SessionId, name: &str, offer: Offer) {
-        let device = self
-            .devices
-            .entry(name.to_owned())
-            .or_insert_with(|| Device {
-                offers: Offers::default(),
-                state: ResourceState::Ready,
-                session: None,
-                written: None,
-            });
+    /// `session`, a device named `name`, offers `offer`. Returns whether state changed.
+    fn offered(&mut self, session: SessionId, name: &str, offer: Offer) -> bool {
+        let mut changed = false;
+        let device = match self.devices.get_mut(name) {
+            Some(device) => device,
+            None => {
+                changed = true;
+                self.devices
+                    .entry(name.to_owned())
+                    .or_insert_with(|| Device {
+                        offers: Offers::default(),
+                        state: ResourceState::Ready,
+                        session: None,
+                        written: None,
+                    })
+            }
+        };
         if device.session != Some(session) {
             // A new session declares everything again: what it offered before is forgotten.
             if let Some(old) = device.session {
@@ -76,11 +82,13 @@ impl State {
             device.offers = Offers::default();
             device.state = ResourceState::Ready;
             self.sessions.insert(session, name.to_owned());
+            changed = true;
         }
-        match offer {
+        changed |= match offer {
             Offer::Topic(topic) => device.offers.topics.insert(topic),
             Offer::Action(action) => device.offers.actions.insert(action),
         };
+        changed
     }
 
     fn gone(&mut self, session: SessionId) -> bool {
@@ -94,11 +102,16 @@ impl State {
         true
     }
 
-    /// Devices whose record is not what was last written.
-    fn changed(&self) -> Vec<(String, Offers, ResourceState)> {
+    /// Devices whose record is not what was last written, skipping any for which `skip` is true.
+    fn changed(&self, skip: impl Fn(&str) -> bool) -> Vec<(String, Offers, ResourceState)> {
         self.devices
             .iter()
-            .filter(|(_, d)| d.written.as_ref() != Some(&(d.offers.clone(), d.state)))
+            .filter(|(name, d)| {
+                !skip(name)
+                    && d.written
+                        .as_ref()
+                        .is_none_or(|(offers, state)| offers != &d.offers || *state != d.state)
+            })
             .map(|(name, d)| (name.clone(), d.offers.clone(), d.state))
             .collect()
     }
@@ -106,6 +119,14 @@ impl State {
     fn written(&mut self, name: &str, offers: Offers, state: ResourceState) {
         if let Some(device) = self.devices.get_mut(name) {
             device.written = Some((offers, state));
+        }
+    }
+
+    /// Forgets what was last written so every device record is published again (e.g., after
+    /// `NodeBack` when node logic restarts).
+    fn clear_written(&mut self) {
+        for device in self.devices.values_mut() {
+            device.written = None;
         }
     }
 }
@@ -118,15 +139,25 @@ pub(crate) enum Offer {
 }
 
 /// The gateway. Cheap to clone: clones share one table.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DeviceGateway {
     state: Rc<RefCell<State>>,
     changed: Rc<Notify>,
-    comm: Comm,
+    comm: WeakComm,
     node: NodeName,
     /// Whether the provider session is up. It starts with the first device: a board with
     /// none has no session for them and nothing that pings.
     started: Rc<Cell<bool>>,
+}
+
+impl std::fmt::Debug for DeviceGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceGateway")
+            .field("node", &self.node)
+            .field("started", &self.started.get())
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 impl DeviceGateway {
@@ -137,7 +168,7 @@ impl DeviceGateway {
         Self {
             state: Rc::default(),
             changed: Rc::new(Notify::new()),
-            comm: comm.clone(),
+            comm: comm.downgrade(),
             node,
             started: Rc::new(Cell::new(false)),
         }
@@ -158,11 +189,15 @@ impl DeviceGateway {
     }
 
     pub(crate) fn offered(&self, session: SessionId, name: &str, offer: Offer) {
-        self.state.borrow_mut().offered(session, name, offer);
-        if !self.started.replace(true) {
-            provider::start(&self.comm, self.node.clone(), self.clone());
+        let changed = self.state.borrow_mut().offered(session, name, offer);
+        if !self.started.replace(true)
+            && let Some(comm) = self.comm.upgrade()
+        {
+            provider::start(&comm, self.node.clone(), self.clone());
         }
-        self.changed.notify_one();
+        if changed {
+            self.changed.notify_one();
+        }
     }
 
     pub(crate) fn gone(&self, session: SessionId) {
