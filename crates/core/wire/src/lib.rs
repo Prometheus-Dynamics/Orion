@@ -17,6 +17,7 @@ pub mod clock;
 mod crc;
 pub mod frame;
 pub mod health;
+pub mod identity;
 pub mod kind;
 pub mod media;
 pub mod packet;
@@ -41,6 +42,12 @@ pub use health::{
     HEALTH_FLAG_OTA_PENDING, HEALTH_FLAG_STREAMING, HEALTH_FLAG_THERMAL_WARN, HealthBeacon,
     HealthError, PeerHealthConfig, PeerHealthEvent, PeerHealthMonitor, PeerHealthSnapshot,
     PeerHealthState, TEMP_UNAVAILABLE, health_reset,
+};
+pub use identity::{
+    CAP_CAMERA, CAP_CLOCKSYNC, CAP_DISPLAY, CAP_HEALTH, CAP_OTA, CAP_PARAMS, CAP_TELEMETRY,
+    CAP_TOUCH, CAP_VISION, CAP_WEB, DESCRIPTOR_LEN, DescriptorError, FleetDirectory,
+    FleetDirectoryConfig, FleetEntry, FleetEvent, FleetNodeState, NodeDescriptor, SERIAL_MAX_LEN,
+    chip_arch,
 };
 pub use media::{
     MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,
