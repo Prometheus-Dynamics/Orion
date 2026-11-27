@@ -16,3 +16,5 @@ mod socket_actions;
 mod stream_burst;
 #[path = "stream_pubsub.rs"]
 mod stream_pubsub;
+#[path = "stream_resilience.rs"]
+mod stream_resilience;
