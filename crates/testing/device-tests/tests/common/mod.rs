@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod autonomy;
 pub mod delta;
 
 use std::fmt;
