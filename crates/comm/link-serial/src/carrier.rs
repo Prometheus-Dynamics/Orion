@@ -22,8 +22,11 @@ use crate::signed::{self, Frames, Signed};
 
 /// The largest frame a link carries.
 pub const MAX_FRAME: usize = 8192;
-/// How many bytes are read from, or written to, the stream at a time.
+/// How many bytes are read from the stream at a time.
 const CHUNK: usize = 8192;
+/// Room for one maximum-size COBS-encoded frame with leading and trailing delimiters so every
+/// valid frame flushes in a single `ByteStream::write` call (one USB bulk OUT / serial write).
+const TX_BUF: usize = MAX_FRAME + MAX_FRAME.div_ceil(254) + 2;
 
 /// Bytes in order, both ways. Hang-up is a read of 0.
 pub trait ByteStream {
@@ -372,7 +375,7 @@ impl<O: Open> Carrier for StreamCarrier<O> {
                         stream: &stream,
                         reading: &mut reading,
                         frame: vec![0; MAX_FRAME],
-                        out: vec![0; CHUNK].into_boxed_slice(),
+                        out: vec![0; TX_BUF].into_boxed_slice(),
                     };
                     let welcomed = tokio::time::timeout(
                         signed::HANDSHAKE,
@@ -493,7 +496,7 @@ impl<S: ByteStream + 'static> Connection for StreamConnection<S> {
                 number: self.number,
                 shared: self.shared,
                 stream: self.stream,
-                out: vec![0; CHUNK].into_boxed_slice(),
+                out: vec![0; TX_BUF].into_boxed_slice(),
                 sealed: room(&writing),
                 seal: writing,
             },
@@ -623,5 +626,75 @@ impl<S: ByteStream> FrameWrite for StreamWrite<S> {
             }
             None => write_frame(&self.shared, &self.stream, &mut self.out, frame).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CountingStream {
+        writes: Cell<usize>,
+        bytes: Cell<usize>,
+    }
+
+    impl ByteStream for CountingStream {
+        async fn read(&self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+
+        async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes.set(self.writes.get() + 1);
+            self.bytes.set(self.bytes.get() + bytes.len());
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn max_frame_cobs_write_flushes_in_one_stream_write() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let shared = Rc::new(Shared {
+                stream: RefCell::new(None),
+                reading: RefCell::new(None),
+                home: Notify::new(),
+                failed: Cell::new(false),
+                serving: Cell::new(1),
+                stats: Cell::new(LinkStats::default()),
+            });
+            let stream = Rc::new(CountingStream {
+                writes: Cell::new(0),
+                bytes: Cell::new(0),
+            });
+            let conn = StreamConnection {
+                name: "usb0".parse().expect("name"),
+                number: 1,
+                shared,
+                stream: stream.clone(),
+                reading: Box::new(Reading {
+                    decoder: StreamDecoder::new(),
+                    chunk: [0; CHUNK],
+                    at: 0,
+                    len: 0,
+                    first: Vec::new(),
+                    pending: 0,
+                }),
+                first: 0,
+                signed: None,
+            };
+            let (_reader, mut writer) = conn.split();
+            // Worst-case MAX_FRAME (all non-zero -> maximum COBS overhead = 8225 + 2 delimiters).
+            let frame = vec![0x55_u8; MAX_FRAME];
+            writer.send(&frame, &[]).await.expect("send");
+            assert_eq!(
+                stream.writes.get(),
+                1,
+                "max-size frame split across {} stream writes",
+                stream.writes.get()
+            );
+            assert!(stream.bytes.get() > MAX_FRAME);
+        });
     }
 }
