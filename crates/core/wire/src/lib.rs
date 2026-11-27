@@ -17,6 +17,7 @@ pub mod clock;
 mod crc;
 pub mod frame;
 pub mod kind;
+pub mod media;
 pub mod packet;
 pub mod socket;
 mod source;
@@ -32,6 +33,12 @@ pub use crc::{Crc32c, crc32c};
 pub use frame::{
     CRC_LEN, FRAME_OVERHEAD, FrameError, FrameHeader, FrameView, HEADER_LEN, INTERFACE_LEVEL,
     INTERFACE_REVISION, OUTBOX_BYTES, PROTOCOL_VERSION, frame_len, seq_newer,
+};
+pub use media::{
+    MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,
+    MEDIA_MIN_CHUNK_BYTES, MediaChunkView, MediaDropReason, MediaError, MediaFrameHeader,
+    MediaReassembler, MediaRxEvent, MediaRxStats, MediaSegmenter, compute_chunk_count,
+    decode_chunk, frame_id_newer,
 };
 pub use orion_types as types;
 pub use packet::{CanLinkIds, Reassembler, Segment, SegmentMtu, Segmenter};

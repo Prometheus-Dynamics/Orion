@@ -517,3 +517,141 @@ fn clock_sync_codec_sample_math_and_exact_ns_to_us() {
     // Backwards local clock fails closed.
     assert_eq!(neg.sample(4_999_999), None);
 }
+
+#[test]
+fn media_segmenter_reassembler_drop_stale_and_keyframe_resync() {
+    use orion_wire::{
+        MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN, MEDIA_MIN_CHUNK_BYTES,
+        MediaDropReason, MediaError, MediaFrameHeader, MediaReassembler, MediaRxEvent,
+        MediaSegmenter, compute_chunk_count, decode_chunk,
+    };
+
+    // Header validation & fail-closed round-trip.
+    let bad_flags = MediaFrameHeader {
+        flags: MEDIA_FLAG_KEYFRAME | MEDIA_FLAG_DELTA,
+        ..MediaFrameHeader::default()
+    };
+    assert_eq!(bad_flags.validate(), Err(MediaError::Malformed));
+    let mut hdr_buf = [0_u8; MEDIA_HEADER_LEN];
+    assert_eq!(bad_flags.encode(&mut hdr_buf), None);
+
+    let kf_hdr = MediaFrameHeader::keyframe(1, 320, 240, *b"BTC4", 123_456, 19_200);
+    assert_eq!(kf_hdr.encode(&mut hdr_buf), Some(MEDIA_HEADER_LEN));
+    assert_eq!(MediaFrameHeader::decode(&hdr_buf), Ok(kf_hdr));
+    hdr_buf[0] = b'X';
+    assert_eq!(
+        MediaFrameHeader::decode(&hdr_buf),
+        Err(MediaError::Malformed)
+    );
+
+    // Chunk counts for 19.2 KiB keyframe and 5 KiB delta under 4096 B chunks.
+    assert_eq!(compute_chunk_count(19_200, 4096), Ok(5));
+    assert_eq!(compute_chunk_count(5_120, 4096), Ok(2));
+    assert_eq!(compute_chunk_count(0, MEDIA_MIN_CHUNK_BYTES), Ok(1));
+    assert_eq!(
+        compute_chunk_count(100, MEDIA_MIN_CHUNK_BYTES - 1),
+        Err(MediaError::InvalidChunkSize)
+    );
+
+    let kf_payload: Vec<u8> = (0..19_200_usize)
+        .map(|i| (i.wrapping_mul(13) & 0xFF) as u8)
+        .collect();
+    let d_payload: Vec<u8> = (0..5_120_usize)
+        .map(|i| (i.wrapping_mul(7) ^ 0x5A) as u8)
+        .collect();
+    let mut rx = MediaReassembler::<20_480>::new();
+    assert!(rx.need_keyframe());
+
+    // Delta arriving before initial keyframe is skipped.
+    let d0_hdr = MediaFrameHeader::delta(0, 0, 320, 240, *b"BTC4", 100, d_payload.len() as u32);
+    let mut seg = MediaSegmenter::new(d0_hdr, &d_payload, 4096).expect("seg d0");
+    let mut cbuf = [0_u8; 4096];
+    let n = seg.write_next_into(&mut cbuf).expect("c0");
+    assert_eq!(
+        rx.push_chunk(&cbuf[..n]),
+        MediaRxEvent::Dropped(MediaDropReason::AwaitingKeyframe)
+    );
+    assert_eq!(rx.stats().deltas_skipped_awaiting_keyframe, 1);
+
+    // Keyframe 1 assembles cleanly across 5 chunks.
+    let mut seg = MediaSegmenter::new(kf_hdr, &kf_payload, 4096).expect("seg kf1");
+    assert_eq!(seg.chunk_count(), 5);
+    assert!(seg.is_next_keyframe_start());
+    let mut got_kf = false;
+    while let Some(need) = seg.next_chunk_len() {
+        let n = seg.write_next_into(&mut cbuf).expect("write chunk");
+        assert_eq!(n, need);
+        let view = decode_chunk(&cbuf[..n]).expect("decode chunk");
+        assert_eq!(view.frame_id, 1);
+        match rx.push_chunk(&cbuf[..n]) {
+            MediaRxEvent::Pending => {}
+            MediaRxEvent::Frame { header, payload } => {
+                assert_eq!(header, kf_hdr);
+                assert_eq!(payload, kf_payload.as_slice());
+                got_kf = true;
+            }
+            MediaRxEvent::Dropped(why) => panic!("unexpected drop: {why:?}"),
+        }
+    }
+    assert!(got_kf && !rx.need_keyframe() && rx.last_keyframe_id() == Some(1));
+
+    // Delta 2 referencing keyframe 1 delivers cleanly.
+    let d2_hdr = MediaFrameHeader::delta(2, 1, 320, 240, *b"BTC4", 140_123, d_payload.len() as u32);
+    let mut seg = MediaSegmenter::new(d2_hdr, &d_payload, 4096).expect("seg d2");
+    let mut got_d2 = false;
+    while let Some(n) = seg.write_next_into(&mut cbuf) {
+        if let MediaRxEvent::Frame { header, payload } = rx.push_chunk(&cbuf[..n]) {
+            assert_eq!(header, d2_hdr);
+            assert_eq!(payload, d_payload.as_slice());
+            got_d2 = true;
+        }
+    }
+    assert!(got_d2);
+
+    // Partial delta 3 preempted by delta 4 -> stale dropped, enters need_keyframe, skips delta 4 & 5.
+    let d3_hdr = MediaFrameHeader::delta(3, 1, 320, 240, *b"BTC4", 156_790, d_payload.len() as u32);
+    let mut seg3 = MediaSegmenter::new(d3_hdr, &d_payload, 4096).expect("seg d3");
+    let n3 = seg3.write_next_into(&mut cbuf).expect("d3 c0");
+    assert_eq!(rx.push_chunk(&cbuf[..n3]), MediaRxEvent::Pending);
+    assert!(rx.is_in_progress());
+
+    let d4_hdr = MediaFrameHeader::delta(4, 1, 320, 240, *b"BTC4", 173_456, d_payload.len() as u32);
+    let mut seg4 = MediaSegmenter::new(d4_hdr, &d_payload, 4096).expect("seg d4");
+    let n4 = seg4.write_next_into(&mut cbuf).expect("d4 c0");
+    assert_eq!(
+        rx.push_chunk(&cbuf[..n4]),
+        MediaRxEvent::Dropped(MediaDropReason::AwaitingKeyframe)
+    );
+    assert!(rx.need_keyframe());
+    assert_eq!(rx.stats().gap_resyncs, 1);
+    assert_eq!(rx.stats().stale_frames_dropped, 1);
+
+    // Keyframe 31 immediately resyncs and clears need_keyframe!
+    let kf31_hdr =
+        MediaFrameHeader::keyframe(31, 320, 240, *b"BTC4", 600_000, kf_payload.len() as u32);
+    let mut seg31 = MediaSegmenter::new(kf31_hdr, &kf_payload, 4096).expect("seg kf31");
+    let mut got_kf31 = false;
+    while let Some(n) = seg31.write_next_into(&mut cbuf) {
+        if let MediaRxEvent::Frame { header, payload } = rx.push_chunk(&cbuf[..n]) {
+            assert_eq!(header, kf31_hdr);
+            assert_eq!(payload, kf_payload.as_slice());
+            got_kf31 = true;
+        }
+    }
+    assert!(got_kf31 && !rx.need_keyframe() && rx.last_keyframe_id() == Some(31));
+
+    // Malformed & oversized frames fail closed.
+    assert_eq!(
+        rx.push_chunk(&[0_u8; 4]),
+        MediaRxEvent::Dropped(MediaDropReason::Malformed)
+    );
+    let big_hdr = MediaFrameHeader::keyframe(32, 640, 480, *b"BTC4", 616_666, 25_000);
+    let big = vec![0xAA_u8; 25_000];
+    let mut seg_big = MediaSegmenter::new(big_hdr, &big, 4096).expect("seg big");
+    let nb = seg_big.write_next_into(&mut cbuf).expect("big c0");
+    assert_eq!(
+        rx.push_chunk(&cbuf[..nb]),
+        MediaRxEvent::Dropped(MediaDropReason::Oversized)
+    );
+    assert_eq!(rx.stats().oversized_frames, 1);
+}
