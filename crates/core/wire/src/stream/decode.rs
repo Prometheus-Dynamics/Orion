@@ -142,30 +142,51 @@ impl<const N: usize> StreamDecoder<N> {
 
     pub(crate) fn push_slice_status(&mut self, bytes: &[u8]) -> (usize, Status) {
         let mut index = 0;
-        while let Some(&byte) = bytes.get(index) {
-            // Inside a block, its data bytes up to the next zero are copied as one run when
-            // `stream-fast` (or `std`) is enabled; minimal flash builds keep the byte path.
-            #[cfg(feature = "stream-fast")]
-            if self.block_left > 0 && !self.finished && !self.discarding {
-                let rest = bytes.get(index..).unwrap_or_default();
-                let want = rest.len().min(usize::from(self.block_left));
-                let run = rest.get(..want).unwrap_or_default();
-                let run = run
-                    .get(..super::find_zero(run).unwrap_or(want))
-                    .unwrap_or_default();
-                if !run.is_empty()
-                    && let Some(to) = self.buf.get_mut(self.len..self.len + run.len())
-                {
-                    for (d, s) in to.iter_mut().zip(run) {
-                        *d = *s;
+        #[cfg(feature = "stream-fast")]
+        if self.finished && !bytes.is_empty() {
+            self.reset();
+        }
+        #[cfg(feature = "stream-fast")]
+        if !self.discarding {
+            while let Some(&byte) = bytes.get(index) {
+                if self.block_left == 0 {
+                    if byte == 0 {
+                        // Delimiter: let the byte path validate and complete the packet.
+                        break;
                     }
-                    self.len += run.len();
-                    // run.len() <= block_left, a u8.
-                    self.block_left -= run.len() as u8;
-                    index += run.len();
+                    if self.code != 0 && self.code != 0xFF {
+                        if let Some(slot) = self.buf.get_mut(self.len) {
+                            *slot = 0;
+                            self.len += 1;
+                        } else {
+                            self.discarding = true;
+                            index += 1;
+                            break;
+                        }
+                    }
+                    self.code = byte;
+                    self.block_left = byte - 1;
+                    index += 1;
                     continue;
                 }
+                let rest = bytes.get(index..).unwrap_or_default();
+                let want = rest.len().min(usize::from(self.block_left));
+                let Some(to) = self.buf.get_mut(self.len..self.len + want) else {
+                    break;
+                };
+                let src = rest.get(..want).unwrap_or_default();
+                let copied = super::copy_until_zero(src, to);
+                self.len += copied;
+                // copied <= want <= block_left, a u8.
+                self.block_left -= copied as u8;
+                index += copied;
+                if copied < want {
+                    // Encountered a 0x00 delimiter mid-block; hand it to `push_status`.
+                    break;
+                }
             }
+        }
+        while let Some(&byte) = bytes.get(index) {
             index += 1;
             let status = self.push_status(byte);
             if status != Status::Pending {

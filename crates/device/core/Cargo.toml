@@ -24,6 +24,8 @@ embedded-io = ["dep:embedded-io"]
 embedded-io-async = ["dep:embedded-io-async"]
 # Word-at-a-time COBS zero-run scan and run copies for high-throughput byte streams.
 stream-fast = ["orion-wire/stream-fast"]
+# Slicing-by-4 CRC-32C table (4 KiB flash, zero RAM) for fast software CRC on 32-bit MCUs.
+crc-slice4 = ["orion-wire/crc-slice4"]
 
 [dependencies]
 embedded-io = { version = "0.7", default-features = false, optional = true }

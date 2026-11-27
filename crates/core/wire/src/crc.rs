@@ -23,7 +23,7 @@ const fn step_bits(mut crc: u32, bits: u32) -> u32 {
     crc
 }
 
-#[cfg(not(feature = "crc-table"))]
+#[cfg(all(not(feature = "crc-table"), not(feature = "crc-slice4")))]
 const NIBBLE_TABLE: [u32; 16] = {
     let mut table = [0u32; 16];
     let mut i = 0;
@@ -34,7 +34,7 @@ const NIBBLE_TABLE: [u32; 16] = {
     table
 };
 
-#[cfg(feature = "crc-table")]
+#[cfg(all(feature = "crc-table", not(feature = "crc-slice4")))]
 const BYTE_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
@@ -45,7 +45,28 @@ const BYTE_TABLE: [u32; 256] = {
     table
 };
 
-#[cfg(not(feature = "crc-table"))]
+#[cfg(feature = "crc-slice4")]
+const SLICE4_TABLE: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        tables[0][i] = step_bits(i as u32, 8);
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 4 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+#[cfg(all(not(feature = "crc-table"), not(feature = "crc-slice4")))]
 #[inline]
 fn update_byte(crc: u32, byte: u8) -> u32 {
     let crc = crc ^ u32::from(byte);
@@ -54,18 +75,42 @@ fn update_byte(crc: u32, byte: u8) -> u32 {
     (crc >> 4) ^ NIBBLE_TABLE[(crc & 0xF) as usize]
 }
 
-#[cfg(feature = "crc-table")]
+#[cfg(all(feature = "crc-table", not(feature = "crc-slice4")))]
 #[inline]
 fn update_byte(crc: u32, byte: u8) -> u32 {
     (crc >> 8) ^ BYTE_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize]
 }
 
+#[cfg(feature = "crc-slice4")]
+#[inline]
+fn update_byte(crc: u32, byte: u8) -> u32 {
+    (crc >> 8) ^ SLICE4_TABLE[0][((crc ^ u32::from(byte)) & 0xFF) as usize]
+}
+
 /// Software CRC-32C of `bytes`, continuing from the reflected register `state`.
 fn update_software(mut state: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        state = update_byte(state, byte);
+    #[cfg(feature = "crc-slice4")]
+    {
+        let (words, tail) = bytes.as_chunks::<4>();
+        for &word in words {
+            let w = state ^ u32::from_le_bytes(word);
+            state = SLICE4_TABLE[3][(w & 0xFF) as usize]
+                ^ SLICE4_TABLE[2][((w >> 8) & 0xFF) as usize]
+                ^ SLICE4_TABLE[1][((w >> 16) & 0xFF) as usize]
+                ^ SLICE4_TABLE[0][(w >> 24) as usize];
+        }
+        for &byte in tail {
+            state = update_byte(state, byte);
+        }
+        state
     }
-    state
+    #[cfg(not(feature = "crc-slice4"))]
+    {
+        for &byte in bytes {
+            state = update_byte(state, byte);
+        }
+        state
+    }
 }
 
 #[cfg(all(feature = "crc-extern", target_os = "none"))]

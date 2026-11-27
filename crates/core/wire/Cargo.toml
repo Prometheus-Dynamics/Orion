@@ -16,6 +16,9 @@ default = ["std"]
 std = ["stream-fast"]
 # 256-entry CRC-32C table (1 KiB of flash) instead of the 16-entry nibble table (64 bytes).
 crc-table = []
+# Slicing-by-4 CRC-32C table (4 KiB of flash, zero RAM) for ~3-4x faster software CRC on 32-bit
+# targets without CRC-32C instructions.
+crc-slice4 = []
 # A bare-metal firmware supplies the CRC-32C routine (`orion_wire_crc32c_update`). Only on
 # `target_os = "none"`; on hosted targets it does nothing, so `--all-features` builds link.
 crc-extern = []

@@ -49,6 +49,45 @@ pub(crate) fn find_zero(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Copies non-zero bytes from `src` into `dst` (equal length) one machine word at a time until
+/// either all bytes are copied or a `0x00` byte is encountered. Returns how many non-zero bytes
+/// were copied (single pass, zero extra RAM, no `unsafe`).
+#[cfg(feature = "stream-fast")]
+#[inline]
+pub(crate) fn copy_until_zero(src: &[u8], dst: &mut [u8]) -> usize {
+    const W: usize = core::mem::size_of::<usize>();
+    const LO: usize = usize::from_ne_bytes([0x01; W]);
+    const HI: usize = usize::from_ne_bytes([0x80; W]);
+
+    let (src_chunks, src_rem) = src.as_chunks::<W>();
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<W>();
+    let mut copied = 0;
+    for (&arr, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let word = usize::from_ne_bytes(arr);
+        let mask = word.wrapping_sub(LO) & !word & HI;
+        if mask != 0 {
+            for (&b, d) in arr.iter().zip(out.iter_mut()) {
+                if b == 0 {
+                    return copied;
+                }
+                *d = b;
+                copied += 1;
+            }
+            return copied;
+        }
+        *out = arr;
+        copied += W;
+    }
+    for (&b, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        if b == 0 {
+            return copied;
+        }
+        *d = b;
+        copied += 1;
+    }
+    copied
+}
+
 use crate::frame::FrameError;
 
 /// Byte-stream encode/decode failures. Each corrupt packet is reported once, at its delimiter.
