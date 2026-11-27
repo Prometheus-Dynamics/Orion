@@ -4,7 +4,9 @@ use orion_wire::socket::LENGTH_LEN;
 
 use super::{MAX_IDLE_ROUNDS, SocketIoError};
 use crate::socket::{RxOutcome, RxTarget, TxPhase};
-use crate::{BurstError, DeviceConfig, Event, Link, PLAIN_PREAMBLE, PortStats, SocketDevice};
+use crate::{
+    BurstError, BurstSlice, DeviceConfig, Event, Link, PLAIN_PREAMBLE, PortStats, SocketDevice,
+};
 
 impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
     fn read_one_ready<R>(
@@ -152,30 +154,60 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
     pub fn pump_burst<W, U>(
         &mut self,
         writer: &mut W,
-        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
     ) -> Result<usize, BurstError<W::Error, U>>
     where
         W: Write,
     {
-        let mut total = self.write_pending(writer).map_err(BurstError::Io)?;
-        loop {
+        self.pump_burst_n(writer, usize::MAX, produce)
+            .map(|slice| slice.bytes)
+    }
+
+    /// Pipelines up to `max_frames` outbound frames over `writer` with a single `flush()` at
+    /// the end so large bursts can yield to RX and session timers between slices.
+    ///
+    /// # Errors
+    ///
+    /// [`BurstError::Io`] on write/flush failure, or [`BurstError::Produce`] if `produce` fails.
+    pub fn pump_burst_n<W, U>(
+        &mut self,
+        writer: &mut W,
+        max_frames: usize,
+        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+    ) -> Result<BurstSlice, BurstError<W::Error, U>>
+    where
+        W: Write,
+    {
+        let mut bytes = self.write_pending(writer).map_err(BurstError::Io)?;
+        let mut frames = 0_usize;
+        let mut more = false;
+        while frames < max_frames {
             match produce(&mut self.link) {
                 Ok(true) => {
-                    total += self.write_pending(writer).map_err(BurstError::Io)?;
+                    bytes += self.write_pending(writer).map_err(BurstError::Io)?;
+                    frames += 1;
+                    if frames == max_frames {
+                        more = true;
+                        break;
+                    }
                 }
                 Ok(false) => break,
                 Err(err) => {
-                    if total > 0 {
+                    if bytes > 0 {
                         writer.flush().map_err(BurstError::Io)?;
                     }
                     return Err(BurstError::Produce(err));
                 }
             }
         }
-        if total > 0 {
+        if bytes > 0 {
             writer.flush().map_err(BurstError::Io)?;
         }
-        Ok(total)
+        Ok(BurstSlice {
+            bytes,
+            frames,
+            more,
+        })
     }
 
     /// Drains queued TX, then pumps ready RX and any replies queued by `up` until idle
@@ -430,17 +462,40 @@ impl<S: Write, const RX: usize, const TX: usize> SocketPort<S, RX, TX> {
     /// [`BurstError::Io`] or [`BurstError::Produce`].
     pub fn pump_burst<U>(
         &mut self,
-        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
     ) -> Result<usize, BurstError<S::Error, U>> {
-        let mut total = self.write_pending().map_err(BurstError::Io)?;
-        loop {
+        self.pump_burst_n(usize::MAX, produce)
+            .map(|slice| slice.bytes)
+    }
+
+    /// Pipelines up to `max_frames` frames produced by `produce` over the socket with a single
+    /// `flush()` at the end so callers can interleave [`SocketPort::pump_until_idle`] and
+    /// [`SocketPort::poll_and_write`] between slices.
+    ///
+    /// # Errors
+    ///
+    /// [`BurstError::Io`] or [`BurstError::Produce`].
+    pub fn pump_burst_n<U>(
+        &mut self,
+        max_frames: usize,
+        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+    ) -> Result<BurstSlice, BurstError<S::Error, U>> {
+        let mut bytes = self.write_pending().map_err(BurstError::Io)?;
+        let mut frames = 0_usize;
+        let mut more = false;
+        while frames < max_frames {
             match produce(&mut self.device.link) {
                 Ok(true) => {
-                    total += self.write_pending().map_err(BurstError::Io)?;
+                    bytes += self.write_pending().map_err(BurstError::Io)?;
+                    frames += 1;
+                    if frames == max_frames {
+                        more = true;
+                        break;
+                    }
                 }
                 Ok(false) => break,
                 Err(err) => {
-                    if total > 0
+                    if bytes > 0
                         && let Err(io) = self.socket.flush()
                     {
                         self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
@@ -450,13 +505,17 @@ impl<S: Write, const RX: usize, const TX: usize> SocketPort<S, RX, TX> {
                 }
             }
         }
-        if total > 0
+        if bytes > 0
             && let Err(io) = self.socket.flush()
         {
             self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
             return Err(BurstError::Io(io));
         }
-        Ok(total)
+        Ok(BurstSlice {
+            bytes,
+            frames,
+            more,
+        })
     }
 
     /// Polls the session and `on_poll` at `now_ms`, then flushes all queued outbound bytes.

@@ -4,6 +4,8 @@
 #[global_allocator]
 static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::system();
 
+#[path = "pacer.rs"]
+mod pacer;
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
 #[path = "port_stats.rs"]
 mod port_stats;

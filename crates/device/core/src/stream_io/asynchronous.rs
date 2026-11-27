@@ -2,7 +2,7 @@ use embedded_io_async::{Read, Write};
 use orion_wire::FrameView;
 
 use super::{COALESCE_BUF, CobsBlocks, DEFAULT_RX_BUF, DIRECT_MIN, StreamIoError};
-use crate::{BurstError, DeviceConfig, Event, Link, PortStats, StreamDevice};
+use crate::{BurstError, BurstSlice, DeviceConfig, Event, Link, PortStats, StreamDevice};
 
 async fn write_cobs_direct_async<W: Write>(
     writer: &mut W,
@@ -166,36 +166,67 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
     pub async fn send_burst_async<W, U>(
         &mut self,
         writer: &mut W,
-        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
     ) -> Result<usize, BurstError<W::Error, U>>
     where
         W: Write,
     {
-        let mut total = self
+        self.send_burst_async_n(writer, usize::MAX, produce)
+            .await
+            .map(|slice| slice.bytes)
+    }
+
+    /// Pipelines up to `max_frames` outbound frames over an async `writer` with a single
+    /// `writer.flush().await` at the end, yielding cleanly between slices.
+    ///
+    /// # Errors
+    ///
+    /// [`BurstError::Io`] or [`BurstError::Produce`].
+    pub async fn send_burst_async_n<W, U>(
+        &mut self,
+        writer: &mut W,
+        max_frames: usize,
+        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+    ) -> Result<BurstSlice, BurstError<W::Error, U>>
+    where
+        W: Write,
+    {
+        let mut bytes = self
             .write_pending_async(writer)
             .await
             .map_err(BurstError::Io)?;
-        loop {
+        let mut frames = 0_usize;
+        let mut more = false;
+        while frames < max_frames {
             match produce(&mut self.link) {
                 Ok(true) => {
-                    total += self
+                    bytes += self
                         .write_pending_async(writer)
                         .await
                         .map_err(BurstError::Io)?;
+                    frames += 1;
+                    if frames == max_frames {
+                        more = true;
+                        break;
+                    }
                 }
                 Ok(false) => break,
                 Err(err) => {
-                    if total > 0 {
+                    if bytes > 0 {
                         writer.flush().await.map_err(BurstError::Io)?;
                     }
                     return Err(BurstError::Produce(err));
                 }
             }
         }
-        if total > 0 {
+        if bytes > 0 {
             writer.flush().await.map_err(BurstError::Io)?;
         }
-        Ok(total)
+        Ok(BurstSlice {
+            bytes,
+            frames,
+            more,
+        })
     }
 }
 
@@ -373,17 +404,40 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
     /// [`BurstError::Io`] or [`BurstError::Produce`].
     pub async fn send_burst<U>(
         &mut self,
-        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
     ) -> Result<usize, BurstError<S::Error, U>> {
-        let mut total = self.write_pending().await.map_err(BurstError::Io)?;
-        loop {
+        self.send_burst_n(usize::MAX, produce)
+            .await
+            .map(|slice| slice.bytes)
+    }
+
+    /// Pipelines up to `max_frames` frames produced by `produce` over the async port with a
+    /// single `flush().await` at the end so async tasks can service RX cleanly between slices.
+    ///
+    /// # Errors
+    ///
+    /// [`BurstError::Io`] or [`BurstError::Produce`].
+    pub async fn send_burst_n<U>(
+        &mut self,
+        max_frames: usize,
+        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+    ) -> Result<BurstSlice, BurstError<S::Error, U>> {
+        let mut bytes = self.write_pending().await.map_err(BurstError::Io)?;
+        let mut frames = 0_usize;
+        let mut more = false;
+        while frames < max_frames {
             match produce(&mut self.device.link) {
                 Ok(true) => {
-                    total += self.write_pending().await.map_err(BurstError::Io)?;
+                    bytes += self.write_pending().await.map_err(BurstError::Io)?;
+                    frames += 1;
+                    if frames == max_frames {
+                        more = true;
+                        break;
+                    }
                 }
                 Ok(false) => break,
                 Err(err) => {
-                    if total > 0
+                    if bytes > 0
                         && let Err(io) = self.port.flush().await
                     {
                         self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
@@ -393,13 +447,17 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
                 }
             }
         }
-        if total > 0
+        if bytes > 0
             && let Err(io) = self.port.flush().await
         {
             self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
             return Err(BurstError::Io(io));
         }
-        Ok(total)
+        Ok(BurstSlice {
+            bytes,
+            frames,
+            more,
+        })
     }
 
     /// Polls the session and `on_poll` at `now_ms`, then flushes all queued outbound frames.

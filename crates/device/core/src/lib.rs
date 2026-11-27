@@ -39,12 +39,25 @@
 
 pub mod codec;
 mod link;
+mod pacer;
 mod requests;
 mod socket;
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
 mod socket_io;
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
 mod stream_io;
+
+/// Summary of one bounded burst slice returned by `pump_burst_n` / `send_burst_n`.
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BurstSlice {
+    /// Total wire bytes written in this slice (including any frame already queued on entry).
+    pub bytes: usize,
+    /// Number of frames produced and written in this slice.
+    pub frames: usize,
+    /// `true` when `max_frames` was reached before `produce` returned `Ok(false)`.
+    pub more: bool,
+}
 
 /// Error returned by multi-frame burst helpers (`pump_burst`, `send_burst`).
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
@@ -118,6 +131,7 @@ pub use orion_msg_session::{RejectReason, Roles};
 pub use orion_wire::packet::PacketStats;
 pub use orion_wire::stream::StreamStats;
 pub use orion_wire::{FrameView, INTERFACE_REVISION, SegmentMtu};
+pub use pacer::{Lane, TxPacer};
 pub use requests::{RETRY_MS, Request, Requests};
 pub use socket::{PLAIN_PREAMBLE, SocketDevice, SocketError};
 #[cfg(feature = "embedded-io-async")]
