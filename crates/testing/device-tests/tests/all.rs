@@ -16,6 +16,8 @@ mod fleet_backpressure;
 mod fleet_fanin;
 #[path = "fleet_hotplug.rs"]
 mod fleet_hotplug;
+#[path = "fleet_ota_clock_soak.rs"]
+mod fleet_ota_clock_soak;
 #[path = "fleet_soak.rs"]
 mod fleet_soak;
 #[path = "ota_ports.rs"]
