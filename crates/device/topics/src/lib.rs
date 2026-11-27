@@ -40,6 +40,7 @@
 mod batch;
 mod clock;
 mod latest;
+mod param;
 mod spec;
 mod stream;
 mod subscriptions;
@@ -59,6 +60,11 @@ pub use orion_wire::media::{
     MEDIA_MIN_CHUNK_BYTES, MediaChunkView, MediaDropReason, MediaError, MediaFrameHeader,
     MediaReassembler, MediaRxEvent, MediaRxStats, MediaSegmenter,
 };
+pub use orion_wire::param::{
+    PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
+    ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
+};
+pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
 pub use spec::{Field, TopicSpec};
 pub use stream::{FrameStreamRx, FrameStreamTx, FrameStreamTxStats};
 pub use subscriptions::{

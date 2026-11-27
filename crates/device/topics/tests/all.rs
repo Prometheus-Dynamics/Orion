@@ -10,6 +10,8 @@ mod batch;
 mod clock;
 #[path = "latest.rs"]
 mod latest;
+#[path = "param.rs"]
+mod param;
 #[path = "stream.rs"]
 mod stream;
 #[path = "subscriptions.rs"]
