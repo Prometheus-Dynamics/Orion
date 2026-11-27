@@ -84,13 +84,16 @@ impl CanIo for SocketCan {
             )
         };
         let id = id(frame.id, frame.extended)?;
+        let out = if self.fd {
+            CanAnyFrame::Fd(CanFdFrame::new(id, frame.bytes()).ok_or_else(too_long)?)
+        } else {
+            CanAnyFrame::Normal(CanDataFrame::new(id, frame.bytes()).ok_or_else(too_long)?)
+        };
         loop {
-            let sent = if self.fd {
-                let out = CanFdFrame::new(id, frame.bytes()).ok_or_else(too_long)?;
-                self.socket.write_frame(&out).await
-            } else {
-                let out = CanDataFrame::new(id, frame.bytes()).ok_or_else(too_long)?;
-                self.socket.write_frame(&out).await
+            let sent = match &out {
+                CanAnyFrame::Fd(fd) => self.socket.write_frame(fd).await,
+                CanAnyFrame::Normal(data) => self.socket.write_frame(data).await,
+                _ => unreachable!(),
             };
             match sent {
                 // The interface's queue is full, which a CAN socket does not report as

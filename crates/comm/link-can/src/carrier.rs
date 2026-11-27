@@ -1,19 +1,19 @@
 //! The carrier over a CAN bus: one socket, many devices, a session each.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion_server::{Carrier, Connection, FdSet, FrameRead, FrameWrite, Principal, Roles};
 use orion_supervise::{Decision, Path, Report, Status, Supervisor};
 use orion_types::DeviceName;
-use orion_wire::frame;
-use orion_wire::{CanLinkIds, Reassembler, SegmentMtu, Segmenter};
+use orion_wire::{CanLinkIds, Reassembler, SegmentMtu, Segmenter, frame, kind};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 /// The largest frame of the wire a CAN link carries.
@@ -163,8 +163,9 @@ struct Slot {
     reassembler: Box<Reassembler<MAX_FRAME>>,
     /// Whether a session has this device.
     connected: bool,
-    /// The bus went away under the session.
-    lost: bool,
+    /// Session generation for this device; bumped on bus loss or device restart (`HELLO`) so a
+    /// stale reader/writer ends cleanly without interfering with the next session.
+    generation: u64,
     /// Whole frames waiting to be read, each as a length and its bytes.
     queue: VecDeque<u8>,
     arrived: Rc<Notify>,
@@ -198,8 +199,6 @@ pub struct CanCarrier<O: OpenCan> {
     supervisor: Supervisor,
     started: Instant,
     report: Option<Box<dyn Report>>,
-    /// Where a completed frame is put back together.
-    scratch: Vec<u8>,
 }
 
 impl<O: OpenCan> std::fmt::Debug for CanCarrier<O> {
@@ -217,7 +216,7 @@ impl<O: OpenCan> CanCarrier<O> {
     /// that is not one.
     pub fn new(bus: &CanBus, open: O) -> Result<Self, String> {
         let mut slots = Vec::with_capacity(bus.addresses.len());
-        let mut taken: Vec<u32> = Vec::new();
+        let mut taken: BTreeSet<u32> = BTreeSet::new();
         for &address in &bus.addresses {
             let ids = CanLinkIds::for_address(bus.base, address).ok_or_else(|| {
                 format!("address {address} has no valid identifiers on {}", bus.name)
@@ -228,7 +227,8 @@ impl<O: OpenCan> CanCarrier<O> {
                     bus.name
                 ));
             }
-            taken.extend([ids.device_to_host, ids.host_to_device]);
+            taken.insert(ids.device_to_host);
+            taken.insert(ids.host_to_device);
             slots.push(Slot {
                 name: format!("{}.{address}", bus.name)
                     .parse()
@@ -236,7 +236,7 @@ impl<O: OpenCan> CanCarrier<O> {
                 ids,
                 reassembler: Box::new(Reassembler::new()),
                 connected: false,
-                lost: false,
+                generation: 0,
                 queue: VecDeque::with_capacity(QUEUE),
                 arrived: Rc::new(Notify::new()),
             });
@@ -260,7 +260,6 @@ impl<O: OpenCan> CanCarrier<O> {
             supervisor: Supervisor::new(Path::Access),
             started: Instant::now(),
             report: None,
-            scratch: vec![0; MAX_FRAME],
         })
     }
 
@@ -322,17 +321,19 @@ impl<O: OpenCan> CanCarrier<O> {
         *self.shared.io.borrow_mut() = None;
         for slot in self.shared.slots.borrow_mut().iter_mut() {
             slot.reassembler.reset();
+            slot.queue.clear();
             if slot.connected {
-                slot.lost = true;
-                slot.arrived.notify_one();
+                slot.connected = false;
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.arrived.notify_waiters();
             }
         }
         self.failed("socket", error).await;
     }
 
-    /// Takes one CAN frame. Returns the device whose first whole frame this completed, if it
-    /// has no session yet.
-    fn take(&mut self, received: &CanFrame) -> Option<usize> {
+    /// Takes one CAN frame. Returns the device whose first whole frame this completed, or whose
+    /// device restarted mid-session with a fresh `Hello`.
+    fn take(&mut self, received: &CanFrame) -> Option<(usize, u64)> {
         let mut slots = self.shared.slots.borrow_mut();
         let Some((index, slot)) = slots.iter_mut().enumerate().find(|(_, slot)| {
             slot.ids.device_to_host == received.id && slot.ids.extended == received.extended
@@ -341,30 +342,39 @@ impl<O: OpenCan> CanCarrier<O> {
             return None;
         };
         self.shared.count(|stats| stats.segments_rx += 1);
-        let len = match slot.reassembler.push(received.bytes()) {
-            Ok(Some(view)) => {
-                frame::encode(view.header(), view.payload(), &mut self.scratch).ok()?
-            }
+        let raw = match slot.reassembler.push_raw(received.bytes()) {
+            Ok(Some(raw)) => raw,
             Ok(None) => return None,
             Err(_) => {
                 self.shared.count(|stats| stats.broken += 1);
                 return None;
             }
         };
+        let len = raw.len();
         self.shared.count(|stats| stats.frames_rx += 1);
+        let starts_over = slot.connected && len >= frame::FRAME_OVERHEAD && raw[1] == kind::HELLO;
+        if starts_over {
+            // Device restarted mid-session: retire the old reader/writer immediately via a new
+            // generation and hand the fresh Hello straight to a new session.
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.queue.clear();
+            slot.arrived.notify_waiters();
+        }
         if slot.queue.len() + 2 + len > QUEUE {
             self.shared.count(|stats| stats.overrun += 1);
             return None;
         }
         slot.queue.extend((len as u16).to_le_bytes());
-        slot.queue.extend(&self.scratch[..len]);
-        if slot.connected {
-            slot.arrived.notify_one();
+        slot.queue.extend(raw);
+        if slot.connected && !starts_over {
+            slot.arrived.notify_waiters();
             return None;
         }
-        slot.connected = true;
-        slot.lost = false;
-        Some(index)
+        if !starts_over {
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.connected = true;
+        }
+        Some((index, slot.generation))
     }
 }
 
@@ -383,13 +393,14 @@ impl<O: OpenCan> Carrier for CanCarrier<O> {
             };
             match received {
                 Ok(received) => {
-                    if let Some(index) = self.take(&received) {
+                    if let Some((index, generation)) = self.take(&received) {
                         self.shared.count(|stats| stats.connections += 1);
                         let slots = self.shared.slots.borrow();
                         return Ok(CanConnection {
                             shared: self.shared.clone(),
                             io,
                             index,
+                            generation,
                             name: slots[index].name.clone(),
                             ids: slots[index].ids,
                             arrived: slots[index].arrived.clone(),
@@ -407,6 +418,7 @@ pub struct CanConnection<I: CanIo> {
     shared: Rc<Shared<I>>,
     io: Rc<I>,
     index: usize,
+    generation: u64,
     name: DeviceName,
     ids: CanLinkIds,
     arrived: Rc<Notify>,
@@ -442,11 +454,14 @@ impl<I: CanIo + 'static> Connection for CanConnection<I> {
             CanRead {
                 shared: self.shared.clone(),
                 index: self.index,
+                generation: self.generation,
                 arrived: self.arrived,
             },
             CanWrite {
                 shared: self.shared,
                 io: self.io,
+                index: self.index,
+                generation: self.generation,
                 ids: self.ids,
             },
         )
@@ -468,6 +483,7 @@ impl<I: CanIo + 'static> Connection for CanConnection<I> {
 pub struct CanRead<I> {
     shared: Rc<Shared<I>>,
     index: usize,
+    generation: u64,
     arrived: Rc<Notify>,
 }
 
@@ -483,6 +499,9 @@ impl<I> FrameRead for CanRead<I> {
             {
                 let mut slots = self.shared.slots.borrow_mut();
                 let slot = &mut slots[self.index];
+                if slot.generation != self.generation {
+                    return Ok(None);
+                }
                 if slot.queue.len() >= 2 {
                     let len = usize::from(u16::from_le_bytes([slot.queue[0], slot.queue[1]]));
                     slot.queue.drain(..2);
@@ -493,13 +512,15 @@ impl<I> FrameRead for CanRead<I> {
                             "a frame longer than the buffer",
                         ));
                     };
-                    for (to, from) in to.iter_mut().zip(slot.queue.drain(..len)) {
-                        *to = from;
+                    let (front, back) = slot.queue.as_slices();
+                    let first = front.len().min(len);
+                    to[..first].copy_from_slice(&front[..first]);
+                    let second = len - first;
+                    if second > 0 {
+                        to[first..len].copy_from_slice(&back[..second]);
                     }
+                    slot.queue.drain(..len);
                     return Ok(Some(len));
-                }
-                if slot.lost {
-                    return Ok(None);
                 }
             }
             self.arrived.notified().await;
@@ -509,13 +530,14 @@ impl<I> FrameRead for CanRead<I> {
 
 impl<I> Drop for CanRead<I> {
     fn drop(&mut self) {
-        // The device is free for its next session, which starts clean.
+        // Only reset the slot if no newer session has already taken it over.
         let mut slots = self.shared.slots.borrow_mut();
         let slot = &mut slots[self.index];
-        slot.connected = false;
-        slot.lost = false;
-        slot.queue.clear();
-        slot.reassembler.reset();
+        if slot.generation == self.generation {
+            slot.connected = false;
+            slot.queue.clear();
+            slot.reassembler.reset();
+        }
     }
 }
 
@@ -523,6 +545,8 @@ impl<I> Drop for CanRead<I> {
 pub struct CanWrite<I> {
     shared: Rc<Shared<I>>,
     io: Rc<I>,
+    index: usize,
+    generation: u64,
     ids: CanLinkIds,
 }
 
@@ -548,6 +572,10 @@ impl<I: CanIo> FrameWrite for CanWrite<I> {
             data: [0; 64],
         };
         loop {
+            if self.shared.slots.borrow()[self.index].generation != self.generation {
+                // A newer session owns this device now: never interleave stale segments.
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             let len = match segments.next_into(&mut out.data) {
                 Ok(Some(len)) => len,
                 Ok(None) => return Ok(()),
@@ -560,8 +588,17 @@ impl<I: CanIo> FrameWrite for CanWrite<I> {
             };
             out.len = len as u8;
             if let Err(error) = self.io.send(&out).await {
-                self.shared.failed.set(true);
-                self.shared.broke.notify_one();
+                if error.kind() != io::ErrorKind::InvalidInput
+                    && self
+                        .shared
+                        .io
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|cur| Rc::ptr_eq(cur, &self.io))
+                {
+                    self.shared.failed.set(true);
+                    self.shared.broke.notify_one();
+                }
                 return Err(error);
             }
             self.shared.count(|stats| stats.segments_tx += 1);

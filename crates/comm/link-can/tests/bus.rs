@@ -422,3 +422,23 @@ fn a_bus_is_written_as_one_setting() {
         assert!(wrong.parse::<CanBus>().is_err(), "{wrong}");
     }
 }
+
+#[test]
+fn a_device_that_restarts_mid_session_is_welcomed_immediately() {
+    run(async {
+        let board = board(true);
+        let mut arm = Device::new(&board.wires, BASE, 1, true);
+        arm.hello("arm").await;
+        arm.ping(1).await;
+
+        // The device reboots before idle timeout and sends a fresh Hello on the same CAN IDs.
+        // Without starts_over handling, the server drops the old session AND discards the new
+        // Hello so Welcome never arrives.
+        tokio::time::timeout(Duration::from_secs(2), arm.hello("arm"))
+            .await
+            .expect("rebooted device must receive a fresh Welcome immediately");
+        arm.ping(2).await;
+        assert_eq!(devices(&board), ["can0.1=arm"]);
+        assert_eq!((board.stats)().connections, 2);
+    });
+}
