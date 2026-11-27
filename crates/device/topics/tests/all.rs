@@ -24,6 +24,8 @@ mod motion;
 mod ota_delta;
 #[path = "param.rs"]
 mod param;
+#[path = "perception.rs"]
+mod perception;
 #[path = "power.rs"]
 mod power;
 #[path = "robotics.rs"]

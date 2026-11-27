@@ -47,6 +47,7 @@ mod latest;
 pub mod motion;
 mod ota_delta;
 mod param;
+pub mod perception;
 pub mod power;
 pub mod robotics;
 mod spec;
@@ -124,6 +125,15 @@ pub use orion_wire::param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
 };
+pub use orion_wire::perception::{
+    BLOB_FLAG_CLOCK_LOCKED, BLOB_FLAG_EXPOSURE_VALID, BLOB_FLAG_TRUNCATED, BLOB_FLAGS_MASK,
+    BLOB_OBS_LEN, BlobObservation, BlobObservationIter, COLOR_BLOB_HEADER_LEN, COLOR_BLOB_MAGIC,
+    COLOR_BLOB_MAX_BLOBS, COLOR_BLOB_VERSION, ColorBlobHeader, ColorBlobView, ColorBlobWriter,
+    PERCEPTION_CRC_LEN, PERCEPTION_MAX_ANGLE_CDEG, PerceptionError, VISUAL_ODOM_LEN,
+    VISUAL_ODOM_MAGIC, VISUAL_ODOM_VERSION, VO_FLAG_CLOCK_LOCKED, VO_FLAG_KEYFRAME,
+    VO_FLAG_LOW_TEXTURE, VO_FLAG_SCALE_VALID, VO_FLAG_VALID, VO_FLAGS_MASK, VO_Q12_ONE,
+    VisualOdometryFrame, color_blob_frame_len,
+};
 pub use orion_wire::power::{
     BUDGET_FLAG_CLOCK_LOCKED, BUDGET_FLAG_DERATE_DRIVE, BUDGET_FLAG_SHED_PREVIEW,
     BUDGET_FLAG_SHUTDOWN_IMMINENT, BUDGET_FLAG_THERMAL_LIMIT, BUDGET_FLAGS_MASK, POWER_BUDGET_LEN,
@@ -148,6 +158,11 @@ pub use orion_wire::vision::{
 };
 pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, delta_reject};
 pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
+pub use perception::{
+    ColorBlobPublisher, ColorBlobSubscriber, DeadReckoningConfig, DeadReckoningIntegrator,
+    DeadReckoningMode, DeadReckoningStats, PerceptionPubStats, PerceptionSubStats,
+    VisualOdometryPublisher, VisualOdometrySubscriber,
+};
 pub use power::{
     BrownoutConfig, BrownoutGovernor, BrownoutStats, PowerBudgetPublisher, PowerBudgetSubscriber,
     PowerPubStats, PowerPublisher, PowerSubStats, PowerSubscriber,
