@@ -39,6 +39,7 @@
 
 mod batch;
 mod clock;
+mod events;
 mod health;
 mod identity;
 mod latest;
@@ -49,6 +50,7 @@ mod subscriptions;
 
 pub use batch::{BatchStats, SampleBatch};
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
+pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
 pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
 pub use identity::{IdentityAnnounceConfig, IdentityAnnouncer, IdentityAnnouncerStats};
 pub use latest::{LatestQueue, LatestStats};
@@ -58,6 +60,11 @@ pub use orion_wire::batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchReco
 pub use orion_wire::clock::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
     SyncRequest, SyncSample,
+};
+pub use orion_wire::events::{
+    EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,
+    EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
+    event_severity, event_subsystem,
 };
 pub use orion_wire::health::{
     HEALTH_BEACON_LEN, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_LOW_MEM,
