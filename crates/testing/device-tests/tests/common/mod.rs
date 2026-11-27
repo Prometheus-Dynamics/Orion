@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod autonomy;
+pub mod calib_soak;
 pub mod delta;
 pub mod motion_soak;
 pub mod power_soak;
