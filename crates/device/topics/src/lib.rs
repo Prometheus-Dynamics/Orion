@@ -37,9 +37,11 @@
 
 #![cfg_attr(not(test), no_std)]
 
+mod latest;
 mod spec;
 mod subscriptions;
 
+pub use latest::{LatestQueue, LatestStats};
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
 pub use spec::{Field, TopicSpec};
@@ -217,6 +219,12 @@ impl<const N: usize> Topics<N> {
             }
             _ => Heard::Other,
         }
+    }
+
+    /// Whether topic `topic` has been accepted by the host in this session.
+    #[must_use]
+    pub fn is_open(&self, topic: usize) -> bool {
+        matches!(self.open.get(topic), Some(Some(_)))
     }
 
     /// How many listen to topic `topic`. Zero before the host takes it.
