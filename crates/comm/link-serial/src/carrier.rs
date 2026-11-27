@@ -172,25 +172,55 @@ async fn next_frame<S: ByteStream>(
     }
 }
 
+/// Marks `shared.failed` if `write_frame` is cancelled mid-await (for example by a write
+/// deadline or session abort), guarded by `Rc::ptr_eq` so a stale writer never poisons a
+/// newly reopened stream.
+struct FailOnDrop<'a, S> {
+    shared: &'a Shared<S>,
+    stream: &'a Rc<S>,
+    armed: bool,
+}
+
+impl<S> Drop for FailOnDrop<'_, S> {
+    fn drop(&mut self) {
+        if self.armed
+            && self
+                .shared
+                .stream
+                .borrow()
+                .as_ref()
+                .is_some_and(|cur| Rc::ptr_eq(cur, self.stream))
+        {
+            self.shared.failed.set(true);
+        }
+    }
+}
+
 /// Writes `frame` to the stream, encoded, through `out`.
 async fn write_frame<S: ByteStream>(
     shared: &Shared<S>,
-    stream: &S,
+    stream: &Rc<S>,
     out: &mut [u8],
     frame: &[u8],
 ) -> io::Result<()> {
     // The leading delimiter ends any noise since the last frame, so it cannot spoil this one.
     let mut encoder = StreamEncoder::for_frame(frame).with_leading_delimiter();
+    let mut guard = FailOnDrop {
+        shared,
+        stream,
+        armed: false,
+    };
     loop {
         let len = encoder.fill(out);
         if len == 0 {
+            guard.armed = false;
             return Ok(());
         }
         let mut sent = 0;
         while sent < len {
+            guard.armed = true;
             match stream.write(&out[sent..len]).await {
                 Ok(0) => {
-                    shared.failed.set(true);
                     return Err(io::ErrorKind::WriteZero.into());
                 }
                 Ok(wrote) => {
@@ -198,7 +228,6 @@ async fn write_frame<S: ByteStream>(
                     shared.count(|stats| stats.bytes_tx += wrote as u64);
                 }
                 Err(error) => {
-                    shared.failed.set(true);
                     return Err(error);
                 }
             }
@@ -209,7 +238,7 @@ async fn write_frame<S: ByteStream>(
 /// The handshake's frames, on the stream itself, before any connection has it.
 struct Handshake<'a, S> {
     shared: &'a Shared<S>,
-    stream: &'a S,
+    stream: &'a Rc<S>,
     reading: &'a mut Reading,
     frame: Vec<u8>,
     out: Box<[u8]>,
@@ -221,8 +250,17 @@ impl<S: ByteStream> Frames for Handshake<'_, S> {
     }
 
     async fn next(&mut self) -> io::Result<Option<&[u8]>> {
-        let found = next_frame(self.shared, self.stream, self.reading, &mut self.frame).await?;
-        Ok(found.map(|len| &self.frame[..len]))
+        match next_frame(self.shared, self.stream, self.reading, &mut self.frame).await {
+            Ok(Some(len)) => Ok(Some(&self.frame[..len])),
+            Ok(None) => {
+                self.shared.failed.set(true);
+                Ok(None)
+            }
+            Err(error) => {
+                self.shared.failed.set(true);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -391,7 +429,7 @@ impl<O: Open> Carrier for StreamCarrier<O> {
                                 number: self.shared.next_connection(),
                                 shared: self.shared.clone(),
                                 stream,
-                                reading,
+                                reading: Some(reading),
                                 first: 0,
                                 signed: Some(signed),
                             });
@@ -409,7 +447,7 @@ impl<O: Open> Carrier for StreamCarrier<O> {
                         number: self.shared.next_connection(),
                         shared: self.shared.clone(),
                         stream,
-                        reading,
+                        reading: Some(reading),
                         first: len,
                         signed: None,
                     });
@@ -432,10 +470,19 @@ pub struct StreamConnection<S: ByteStream> {
     number: u64,
     shared: Rc<Shared<S>>,
     stream: Rc<S>,
-    reading: Box<Reading>,
+    reading: Option<Box<Reading>>,
     first: usize,
     /// The key the session proved, and its seals; `None` for a device.
     signed: Option<Signed>,
+}
+
+impl<S: ByteStream> Drop for StreamConnection<S> {
+    fn drop(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            *self.shared.reading.borrow_mut() = Some(reading);
+            self.shared.home.notify_one();
+        }
+    }
 }
 
 impl<S: ByteStream> std::fmt::Debug for StreamConnection<S> {
@@ -470,8 +517,8 @@ impl<S: ByteStream + 'static> Connection for StreamConnection<S> {
         false
     }
 
-    fn split(self) -> (Self::Read, Self::Write) {
-        let (reading, writing) = match self.signed {
+    fn split(mut self) -> (Self::Read, Self::Write) {
+        let (reading, writing) = match self.signed.take() {
             Some(signed) => (Some(signed.reading), Some(signed.writing)),
             None => (None, None),
         };
@@ -487,15 +534,15 @@ impl<S: ByteStream + 'static> Connection for StreamConnection<S> {
             StreamRead {
                 shared: self.shared.clone(),
                 stream: self.stream.clone(),
-                reading: Some(self.reading),
+                reading: self.reading.take(),
                 first: self.first,
                 sealed: room(&reading),
                 seal: reading,
             },
             StreamWrite {
                 number: self.number,
-                shared: self.shared,
-                stream: self.stream,
+                shared: self.shared.clone(),
+                stream: self.stream.clone(),
                 out: vec![0; TX_BUF].into_boxed_slice(),
                 sealed: room(&writing),
                 seal: writing,
@@ -557,6 +604,9 @@ impl<S: ByteStream> FrameRead for StreamRead<S> {
                 Ok(Some(len))
                     if starts_over(&buf[..len]) && keep_for_next(reading, &buf[..len]) =>
                 {
+                    // Advance serving immediately so the old session's writer stops draining
+                    // pre-reboot frames onto the freshly restarted device.
+                    self.shared.next_connection();
                     return Ok(None);
                 }
                 Ok(Some(_)) => {}
@@ -569,6 +619,7 @@ impl<S: ByteStream> FrameRead for StreamRead<S> {
                 if starts_over(&self.sealed[..len])
                     && keep_for_next(reading, &self.sealed[..len]) =>
             {
+                self.shared.next_connection();
                 Ok(None)
             }
             // A frame that fails its check ends the session, not the link: the next frame on
@@ -673,14 +724,14 @@ mod tests {
                 number: 1,
                 shared,
                 stream: stream.clone(),
-                reading: Box::new(Reading {
+                reading: Some(Box::new(Reading {
                     decoder: StreamDecoder::new(),
                     chunk: [0; CHUNK],
                     at: 0,
                     len: 0,
                     first: Vec::new(),
                     pending: 0,
-                }),
+                })),
                 first: 0,
                 signed: None,
             };

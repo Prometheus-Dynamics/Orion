@@ -493,3 +493,145 @@ fn frame<B: Body>(body: &B, seq: u16) -> Vec<u8> {
     frame.truncate(len);
     frame
 }
+
+#[test]
+fn starts_over_stops_stale_writes_immediately_before_accept() {
+    run(async {
+        let (mut device, path) = Device::pty();
+        let mut carrier = StreamCarrier::new(
+            "uart0".parse().expect("name"),
+            Serial {
+                path,
+                baud: 115_200,
+            },
+        );
+        let (mut buf, mut fds) = ([0_u8; 512], FdSet::default());
+        let stats = carrier.stats();
+        let accepting = tokio::task::spawn_local(async move {
+            let first = carrier.accept().await.expect("first");
+            (carrier, first)
+        });
+        until("the port opens", || stats().opens == 1).await;
+        device.send(&HELLO).await;
+        let (mut carrier, first) = accepting.await.expect("accept");
+        let (mut read, mut write) = first.split();
+        assert!(read.recv(&mut buf, &mut fds).await.expect("read").is_some());
+
+        // Device reboots in place and sends a fresh Hello while `Comm::run` is still holding
+        // `read` and draining queued frames on `write` BEFORE `carrier.accept()` runs!
+        device.send(&HELLO).await;
+        assert_eq!(read.recv(&mut buf, &mut fds).await.expect("read"), None);
+
+        let stale = write.send(&frame(&Pong { now_ms: 99 }, 1), &[]).await;
+        assert_eq!(
+            stale.expect_err("stale write must fail immediately").kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+
+        drop(read);
+        let (mut read2, mut write2) = carrier.accept().await.expect("next").split();
+        assert!(
+            read2
+                .recv(&mut buf, &mut fds)
+                .await
+                .expect("read2")
+                .is_some()
+        );
+        write2
+            .send(&frame(&Pong { now_ms: 42 }, 1), &[])
+            .await
+            .expect("send2");
+        assert_eq!(device.next().await, kind::PONG);
+        assert_eq!(device.body::<Pong>().now_ms, 42);
+    });
+}
+
+#[test]
+fn cancelled_write_marks_stream_failed_and_reopens() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use orion_link_serial::{ByteStream, Open};
+    use orion_wire::encode_frame;
+
+    struct MockStream {
+        hello_wire: Vec<u8>,
+        read_once: Cell<bool>,
+        stall_writes: bool,
+    }
+
+    impl ByteStream for MockStream {
+        async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.read_once.replace(true) {
+                let n = self.hello_wire.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.hello_wire[..n]);
+                return Ok(n);
+            }
+            std::future::pending().await
+        }
+
+        async fn write(&self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.stall_writes {
+                std::future::pending().await
+            }
+            Ok(bytes.len())
+        }
+    }
+
+    struct MockOpen {
+        opens: Rc<Cell<usize>>,
+        hello_wire: Vec<u8>,
+    }
+
+    impl Open for MockOpen {
+        type Stream = MockStream;
+
+        async fn open(&mut self) -> std::io::Result<Self::Stream> {
+            let n = self.opens.get() + 1;
+            self.opens.set(n);
+            Ok(MockStream {
+                hello_wire: self.hello_wire.clone(),
+                read_once: Cell::new(false),
+                stall_writes: n == 1,
+            })
+        }
+
+        fn describe(&self) -> String {
+            "mock".to_owned()
+        }
+    }
+
+    run(async {
+        let raw = frame(&HELLO, 1);
+        let mut wire = vec![0_u8; raw.len() + 16];
+        let wlen = encode_frame(&raw, &mut wire).expect("cobs");
+        wire.truncate(wlen);
+
+        let opens = Rc::new(Cell::new(0_usize));
+        let mut carrier = StreamCarrier::new(
+            "usb0".parse().expect("name"),
+            MockOpen {
+                opens: opens.clone(),
+                hello_wire: wire,
+            },
+        );
+        let first = carrier.accept().await.expect("first");
+        assert_eq!(opens.get(), 1);
+        let (read, mut write) = first.split();
+
+        // Simulate `Comm::write` WriteStalled timeout cancelling `write.send(...)` mid-await.
+        let stalled = tokio::time::timeout(
+            Duration::from_millis(20),
+            write.send(&frame(&Pong { now_ms: 1 }, 1), &[]),
+        )
+        .await;
+        assert!(stalled.is_err(), "write should stall and be cancelled");
+        drop(write);
+        drop(read);
+
+        // Next `accept()` MUST close the wedged stream and call `Open::open()` again!
+        let second = carrier.accept().await.expect("second");
+        assert_eq!(opens.get(), 2, "cancelled write must force stream reopen");
+        drop(second);
+    });
+}

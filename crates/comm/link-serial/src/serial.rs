@@ -70,14 +70,13 @@ impl SerialPort {
             )
         })?;
         tcsetattr(&file, OptionalActions::Now, &tio)?;
-        // Exclusive mode keeps other processes from opening the port meanwhile; best effort.
+        let rx = pipe::Receiver::from_file_unchecked(file.try_clone()?)?;
+        let tx = pipe::Sender::from_file_unchecked(file.try_clone()?)?;
+        // Exclusive mode keeps other processes from opening the port meanwhile; applied after
+        // cloning/wrapping so `SerialPort::drop` always runs `ioctl_tiocnxcl` on cleanup.
         let _ = ioctl_tiocexcl(&file);
         let _ = tcflush(&file, QueueSelector::IOFlush);
-        Ok(Self {
-            rx: pipe::Receiver::from_file_unchecked(file.try_clone()?)?,
-            tx: pipe::Sender::from_file_unchecked(file.try_clone()?)?,
-            port: file,
-        })
+        Ok(Self { rx, tx, port: file })
     }
 }
 
@@ -94,7 +93,11 @@ impl ByteStream for SerialPort {
         loop {
             self.rx.readable().await?;
             match self.rx.try_read(buf) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
                 // A terminal whose other end is gone reads as an error, not as the end.
                 Err(error)
                     if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) =>
@@ -110,7 +113,11 @@ impl ByteStream for SerialPort {
         loop {
             self.tx.writable().await?;
             match self.tx.try_write(bytes) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
                 result => return result,
             }
         }
