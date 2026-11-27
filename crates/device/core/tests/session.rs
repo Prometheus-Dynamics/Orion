@@ -475,6 +475,19 @@ fn the_same_session_over_can_classic_and_fd() {
         .expect("encode");
         to_device(&mut device, &frame[..len], &mut seen);
         assert_eq!(seen, [kind::REFUSAL]);
+        assert_eq!(device.mtu(), mtu);
+        assert_eq!(device.rx_stats().frames, 2);
+        assert_eq!(device.rx_stats().dropped(), 0);
+        // Corrupt segment is counted and reset_rx_stats clears counters.
+        device.receive_segment(&[0xC0, 1, 2, 3], |_, _| {});
+        assert_eq!(device.rx_stats().dropped(), 1);
+        device.reset_rx_stats();
+        assert_eq!(device.rx_stats().frames, 0);
+        assert_eq!(device.rx_stats().dropped(), 0);
+        // Reset tears down the session cleanly (e.g. after bus-off recovery).
+        device.reset();
+        assert_eq!(device.link.state(), State::Connecting);
+        assert_eq!(device.link.next_event(), Some(Event::Disconnected));
     }
 }
 

@@ -41,6 +41,7 @@ struct FalliblePort {
     rx: VecDeque<u8>,
     tx: Vec<u8>,
     fail_write: bool,
+    fail_read_ready: bool,
 }
 
 #[cfg(feature = "embedded-io")]
@@ -57,6 +58,9 @@ mod blocking_stats {
 
     impl ReadReady for FalliblePort {
         fn read_ready(&mut self) -> Result<bool, Self::Error> {
+            if self.fail_read_ready {
+                return Err(ErrorKind::BrokenPipe);
+            }
             Ok(!self.rx.is_empty())
         }
     }
@@ -157,6 +161,17 @@ mod blocking_stats {
         port.socket_mut().fail_write = true;
         assert_eq!(port.pump_write(), Err(ErrorKind::BrokenPipe));
         assert_eq!(port.stats().tx_errors, 1);
+
+        // `read_ready` I/O failure must increment `rx_errors` on both `pump_read` and
+        // `pump_until_idle`.
+        port.socket_mut().fail_write = false;
+        port.socket_mut().fail_read_ready = true;
+        let rx_err_before = port.stats().rx_errors;
+        assert!(port.pump_read(|_, _| {}).is_err());
+        assert_eq!(port.stats().rx_errors, rx_err_before + 1);
+        assert!(port.pump_until_idle(|_, _| {}).is_err());
+        assert_eq!(port.stats().rx_errors, rx_err_before + 2);
+        port.socket_mut().fail_read_ready = false;
 
         // `replace_socket` increments `reconnects` while preserving cumulative counters.
         port.replace_socket(FalliblePort::default());

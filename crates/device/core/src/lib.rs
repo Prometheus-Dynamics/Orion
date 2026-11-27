@@ -115,6 +115,7 @@ impl PortStats {
 
 pub use link::{DeviceConfig, Event, Link, NAME_MAX, SendError, State};
 pub use orion_msg_session::{RejectReason, Roles};
+pub use orion_wire::packet::PacketStats;
 pub use orion_wire::stream::StreamStats;
 pub use orion_wire::{FrameView, INTERFACE_REVISION, SegmentMtu};
 pub use requests::{RETRY_MS, Request, Requests};
@@ -175,7 +176,6 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
     }
 
     /// Resets the COBS decoder and session state (for example after reopening a serial port).
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
     pub fn reset(&mut self) {
         self.rx.reset();
         self.link.reset();
@@ -232,5 +232,28 @@ impl<const RX: usize, const TX: usize> CanDevice<RX, TX> {
     /// CAN frame's data, and says how long it is. `None` when there is nothing to send.
     pub fn next_segment(&mut self, out: &mut [u8]) -> Option<usize> {
         self.link.next_segment(self.mtu, out)
+    }
+
+    /// Resets the segment reassembler and session state (for example after bus-off recovery).
+    pub fn reset(&mut self) {
+        self.rx.reset();
+        self.link.reset();
+    }
+
+    /// The segment MTU configured for this CAN bus.
+    #[must_use]
+    pub const fn mtu(&self) -> SegmentMtu {
+        self.mtu
+    }
+
+    /// Receive framing, sequence, and checksum counters kept by the CAN segment reassembler.
+    #[must_use]
+    pub const fn rx_stats(&self) -> PacketStats {
+        self.rx.stats()
+    }
+
+    /// Clears the CAN segment reassembler's receive counters.
+    pub fn reset_rx_stats(&mut self) {
+        self.rx.reset_stats();
     }
 }

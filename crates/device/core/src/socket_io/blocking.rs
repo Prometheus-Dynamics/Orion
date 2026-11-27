@@ -359,7 +359,17 @@ impl<S: Read + ReadReady, const RX: usize, const TX: usize> SocketPort<S, RX, TX
         mut on_frame: impl FnMut(&mut Link<TX>, &FrameView<'_>),
     ) -> Result<usize, SocketIoError<S::Error>> {
         let mut total = 0;
-        while self.socket.read_ready().map_err(SocketIoError::Io)? {
+        loop {
+            let ready = match self.socket.read_ready() {
+                Ok(ready) => ready,
+                Err(err) => {
+                    self.stats.rx_errors = self.stats.rx_errors.wrapping_add(1);
+                    return Err(SocketIoError::Io(err));
+                }
+            };
+            if !ready {
+                break;
+            }
             match self.device.read_one_ready(&mut self.socket, &mut on_frame) {
                 Ok((n, outcome)) => {
                     total += n;
@@ -479,7 +489,14 @@ impl<S: Read + ReadReady + Write, const RX: usize, const TX: usize> SocketPort<S
         let mut rx_total = 0;
         let mut tx_total = self.write_pending().map_err(SocketIoError::Io)?;
         for _ in 0..MAX_IDLE_ROUNDS {
-            if !self.socket.read_ready().map_err(SocketIoError::Io)? {
+            let ready = match self.socket.read_ready() {
+                Ok(ready) => ready,
+                Err(err) => {
+                    self.stats.rx_errors = self.stats.rx_errors.wrapping_add(1);
+                    return Err(SocketIoError::Io(err));
+                }
+            };
+            if !ready {
                 break;
             }
             match self.device.read_one_ready(&mut self.socket, &mut on_frame) {
