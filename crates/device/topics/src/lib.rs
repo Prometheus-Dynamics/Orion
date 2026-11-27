@@ -43,6 +43,7 @@ mod events;
 mod health;
 mod identity;
 mod latest;
+pub mod motion;
 mod ota_delta;
 mod param;
 pub mod robotics;
@@ -57,6 +58,11 @@ pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
 pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
 pub use identity::{IdentityAnnounceConfig, IdentityAnnouncer, IdentityAnnouncerStats};
 pub use latest::{LatestQueue, LatestStats};
+pub use motion::{
+    EffectiveTwist, ImuPublisher, ImuSubscriber, MotionPubStats, MotionSubStats, SCALE_Q8_FULL,
+    SafetyGatedTwistMux, TwistGateReason, TwistMuxConfig, TwistMuxStats, TwistPublisher,
+    TwistSubscriber,
+};
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
 pub use orion_wire::batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
@@ -85,6 +91,13 @@ pub use orion_wire::media::{
     MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,
     MEDIA_MIN_CHUNK_BYTES, MediaChunkView, MediaDropReason, MediaError, MediaFrameHeader,
     MediaReassembler, MediaRxEvent, MediaRxStats, MediaSegmenter,
+};
+pub use orion_wire::motion::{
+    DRIVE_TWIST_LEN, DRIVE_TWIST_MAGIC, DRIVE_TWIST_VERSION, DriveTwistCommand,
+    IMU_FLAG_ACCEL_VALID, IMU_FLAG_ATTITUDE_VALID, IMU_FLAG_CALIBRATED, IMU_FLAG_CLOCK_LOCKED,
+    IMU_FLAG_GYRO_VALID, IMU_FLAG_TEMP_VALID, IMU_FLAG_VALID, IMU_FLAGS_MASK, IMU_ODOM_LEN,
+    IMU_ODOM_MAGIC, IMU_ODOM_VERSION, ImuOdometryFrame, MOTION_MAX_ANGLE_CDEG, MotionError,
+    TWIST_FLAG_ACTIVE, TWIST_FLAG_BRAKE, TWIST_FLAG_CLOCK_LOCKED, TWIST_FLAGS_MASK,
 };
 pub use orion_wire::ota_delta::{
     CopyBlock, DEFAULT_BLOCK_SIZE, DELTA_ACK_LEN, DELTA_BEGIN_LEN, DELTA_CHUNK_HEADER_LEN,
