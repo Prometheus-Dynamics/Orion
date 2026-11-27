@@ -272,6 +272,102 @@ fn demand_says_who_listens_and_what_they_ask() {
 }
 
 #[test]
+fn scatter_gather_parts_and_in_place_bytes_match_wire_format_with_zero_allocs() {
+    static FRAME_SPECS: [TopicSpec; 1] = [TopicSpec {
+        name: "frames",
+        fields: &[Field::new("chunk", FieldType::Bytes, "")],
+        history: 2,
+        expiry_ms: 0,
+        max_payload: 4_160,
+    }];
+
+    const BIG_TX: usize = 1_024;
+    let mut rig: Rig<Topics<1>, 256, BIG_TX> = Rig::new(
+        Topics::new(&FRAME_SPECS),
+        Drive {
+            poll: |t, l, now| t.poll(l, now),
+            handle: |t, _, f| format!("{:?}", t.handle(f)),
+        },
+    );
+    let declares = rig.drain();
+    assert_eq!(declares.len(), 1);
+    rig.send(&Opened {
+        request_seq: declares[0].seq(),
+        handle: 77,
+        shared_memory: false,
+        ring_bytes: 8192,
+    });
+
+    let header = [0xA5_u8; 40];
+    let body: Vec<u8> = (0..896_usize).map(|i| (i & 0xFF) as u8).collect();
+    let mut expected = Vec::with_capacity(header.len() + body.len());
+    expected.extend_from_slice(&header);
+    expected.extend_from_slice(&body);
+
+    // 1. Scatter-gather `publish_parts_flagged` across `[header, &[], body]` -> one exact Sample.
+    rig.layer
+        .publish_parts_flagged(
+            &mut rig.device.link,
+            0,
+            0,
+            9_999,
+            SampleFlags::OTHERS_DEPEND,
+            &[&header, &[], &body],
+        )
+        .expect("taken");
+    let sent = rig.drain();
+    assert_eq!(sent.len(), 1);
+    let got: Sample<'_> = sent[0].body();
+    assert_eq!((got.handle, got.field, got.time.as_nanos()), (77, 0, 9_999));
+    assert_eq!(got.flags, SampleFlags::OTHERS_DEPEND);
+    assert_eq!(got.payload.0, expected.as_slice());
+
+    // 2. Direct in-place `publish_bytes_with` into TX buffer.
+    rig.layer
+        .publish_bytes_with(
+            &mut rig.device.link,
+            0,
+            0,
+            10_000,
+            header.len() + body.len(),
+            |dst| {
+                dst[..header.len()].copy_from_slice(&header);
+                dst[header.len()..].copy_from_slice(&body);
+                Some(())
+            },
+        )
+        .expect("taken");
+    let sent = rig.drain();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body::<Sample<'_>>().payload.0, expected.as_slice());
+
+    // 3. Aborting (`None`) or overflowing `TX` sends nothing and leaves the link free.
+    assert_eq!(
+        rig.layer
+            .publish_bytes_with(&mut rig.device.link, 0, 0, 10_001, 16, |_| None),
+        Err(PublishError::Link(SendError::TooLarge))
+    );
+    assert_eq!(
+        rig.layer
+            .publish_parts(&mut rig.device.link, 0, 0, 10_002, &[&body, &body]),
+        Err(PublishError::Link(SendError::TooLarge))
+    );
+    assert!(rig.drain().is_empty());
+
+    // 4. Zero heap allocations during steady-state scatter-gather publishing.
+    let before = orion_measure::thread_counts().allocs;
+    let mut out = [0_u8; 256];
+    for n in 0..32_u64 {
+        rig.layer
+            .publish_parts(&mut rig.device.link, 0, 0, n, &[&header, &body])
+            .expect("taken");
+        while rig.device.transmit(&mut out) != 0 {}
+        rig.layer.poll(&mut rig.device.link, rig.now);
+    }
+    assert_eq!(orion_measure::thread_counts().allocs, before);
+}
+
+#[test]
 fn publishing_allocates_nothing() {
     let mut rig = open();
     let before = orion_measure::thread_counts().allocs;

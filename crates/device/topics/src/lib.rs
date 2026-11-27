@@ -269,16 +269,132 @@ impl<const N: usize> Topics<N> {
                 .varint(len as u64)
                 .finish()?;
             let start = head + len_len;
-            for i in 0..len {
-                let byte = *out.get(at + i)?;
-                *out.get_mut(start + i)? = byte;
+            if start != at {
+                for i in 0..len {
+                    let byte = *out.get(at + i)?;
+                    *out.get_mut(start + i)? = byte;
+                }
             }
             Some(start + len)
         })
         .map_err(PublishError::Link)
     }
 
-    /// Publishes `payload` as it is.
+    /// Publishes a sample of known byte length `len`, letting `write` fill the exact `len`-byte
+    /// payload slice straight inside the link's send buffer with no scratch buffer and no
+    /// second copy.
+    ///
+    /// Return `Some(())` once the payload has been written, or `None` to abort without sending.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_bytes_with<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<()>,
+    ) -> Result<u16, PublishError> {
+        self.publish_bytes_flagged_with(
+            link,
+            topic,
+            field,
+            (time_ns, SampleFlags::NONE),
+            len,
+            write,
+        )
+    }
+
+    /// As [`Topics::publish_bytes_with`], with [`SampleFlags`].
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_bytes_flagged_with<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        (time_ns, flags): (u64, SampleFlags),
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<()>,
+    ) -> Result<u16, PublishError> {
+        let handle = match self.open.get(topic) {
+            None => return Err(PublishError::NoSuchTopic),
+            Some(Some((handle, _))) => *handle,
+            Some(None) => return Err(PublishError::NotOpen),
+        };
+        link.send_with(kind::TOPIC_SAMPLE, |out| {
+            let head = Writer::new(out)
+                .varint(u64::from(handle))
+                .varint(u64::from(field))
+                .varint(time_ns)
+                .u8(flags.0)
+                .varint(len as u64)
+                .finish()?;
+            let end = head.checked_add(len)?;
+            let payload = out.get_mut(head..end)?;
+            write(payload)?;
+            Some(end)
+        })
+        .map_err(PublishError::Link)
+    }
+
+    /// Publishes a sample whose payload is the concatenation of `parts`, copied directly into
+    /// the link's send buffer in one pass with no scratch buffer and no bounce copy.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_parts<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        parts: &[&[u8]],
+    ) -> Result<u16, PublishError> {
+        self.publish_parts_flagged(link, topic, field, time_ns, SampleFlags::NONE, parts)
+    }
+
+    /// As [`Topics::publish_parts`], with [`SampleFlags`].
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_parts_flagged<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        flags: SampleFlags,
+        parts: &[&[u8]],
+    ) -> Result<u16, PublishError> {
+        let mut total = 0_usize;
+        for part in parts {
+            total = total
+                .checked_add(part.len())
+                .ok_or(PublishError::Link(SendError::TooLarge))?;
+        }
+        self.publish_bytes_flagged_with(link, topic, field, (time_ns, flags), total, |dst| {
+            let mut at = 0;
+            for part in parts {
+                let end = at + part.len();
+                // Same length by construction; zip avoids slice_len_mismatch panic formatting.
+                for (to, from) in dst.get_mut(at..end)?.iter_mut().zip(*part) {
+                    *to = *from;
+                }
+                at = end;
+            }
+            Some(())
+        })
+    }
+
+    /// Publishes `payload` as it is, copied directly into the link's send buffer in one pass.
     ///
     /// # Errors
     ///
@@ -291,9 +407,7 @@ impl<const N: usize> Topics<N> {
         time_ns: u64,
         payload: &[u8],
     ) -> Result<u16, PublishError> {
-        self.publish_with(link, topic, field, time_ns, SampleFlags::NONE, |w| {
-            w.raw(payload);
-        })
+        self.publish_parts(link, topic, field, time_ns, &[payload])
     }
 
     /// Publishes a `Float` field.
