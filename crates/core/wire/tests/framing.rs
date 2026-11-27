@@ -655,3 +655,81 @@ fn media_segmenter_reassembler_drop_stale_and_keyframe_resync() {
     );
     assert_eq!(rx.stats().oversized_frames, 1);
 }
+
+#[test]
+fn param_set_and_ack_codec_round_trip_and_fail_closed() {
+    use orion_wire::{
+        PARAM_ACK_LEN, PARAM_FLAG_SNAPSHOT, ParamAck, ParamEntry, ParamError, ParamSetReader,
+        ParamSetWriter, ParamStatus, ParamValue,
+    };
+
+    let mut buf = [0_u8; 64];
+    let mut w = ParamSetWriter::new_with_flags(&mut buf, 7, PARAM_FLAG_SNAPSHOT).expect("writer");
+    w.push_i32(1, -42).expect("i32");
+    w.push_u32(2, 60_000).expect("u32");
+    w.push_bool(3, true).expect("bool");
+    let wire = w.finish();
+    assert_eq!(wire.len(), 10 + 7 + 7 + 4);
+
+    let reader = ParamSetReader::new(wire).expect("reader");
+    assert_eq!(reader.revision(), 7);
+    assert!(reader.is_snapshot());
+    assert_eq!(reader.declared(), 3);
+    let entries: Vec<ParamEntry> = reader.map(|r| r.expect("entry")).collect();
+    assert_eq!(
+        entries,
+        vec![
+            ParamEntry {
+                id: 1,
+                value: ParamValue::I32(-42)
+            },
+            ParamEntry {
+                id: 2,
+                value: ParamValue::U32(60_000)
+            },
+            ParamEntry {
+                id: 3,
+                value: ParamValue::Bool(true)
+            },
+        ]
+    );
+
+    // Trailing byte & invalid bool fail closed.
+    let mut with_tail = wire.to_vec();
+    with_tail.push(0);
+    let mut r_tail = ParamSetReader::new(&with_tail).expect("hdr");
+    assert!(r_tail.next().unwrap().is_ok());
+    assert!(r_tail.next().unwrap().is_ok());
+    assert_eq!(r_tail.next(), Some(Err(ParamError::Malformed)));
+
+    let mut bad_bool = wire.to_vec();
+    *bad_bool.last_mut().unwrap() = 2;
+    let mut r_bool = ParamSetReader::new(&bad_bool).expect("hdr");
+    assert!(r_bool.next().unwrap().is_ok());
+    assert!(r_bool.next().unwrap().is_ok());
+    assert_eq!(r_bool.next(), Some(Err(ParamError::Malformed)));
+
+    // Truncated set fails closed.
+    assert_eq!(
+        ParamSetReader::new(&wire[..wire.len() - 1]).unwrap().last(),
+        Some(Err(ParamError::Malformed))
+    );
+
+    // ParamAck round-trip & fail-closed checks.
+    let ack = ParamAck {
+        status: ParamStatus::OutOfRange,
+        request_revision: 9,
+        current_revision: 7,
+        rejected_id: 2,
+        applied_count: 0,
+    };
+    let mut abuf = [0_u8; PARAM_ACK_LEN];
+    assert_eq!(ack.encode(&mut abuf), Some(PARAM_ACK_LEN));
+    assert_eq!(ParamAck::decode(&abuf), Ok(ack));
+    assert_eq!(
+        ParamAck::decode(&abuf[..PARAM_ACK_LEN - 1]),
+        Err(ParamError::Malformed)
+    );
+    abuf[3] = 99; // invalid status
+    assert_eq!(ParamAck::decode(&abuf), Err(ParamError::Malformed));
+}

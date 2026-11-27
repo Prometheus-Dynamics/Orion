@@ -19,6 +19,7 @@ pub mod frame;
 pub mod kind;
 pub mod media;
 pub mod packet;
+pub mod param;
 pub mod socket;
 mod source;
 pub mod stream;
@@ -42,6 +43,10 @@ pub use media::{
 };
 pub use orion_types as types;
 pub use packet::{CanLinkIds, Reassembler, Segment, SegmentMtu, Segmenter};
+pub use param::{
+    PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
+    ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
+};
 pub use stream::{StreamDecoder, StreamEncoder, encode_frame, encode_message, max_encoded_len};
 
 #[doc(hidden)]
