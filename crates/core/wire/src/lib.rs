@@ -26,6 +26,7 @@ pub mod motion;
 pub mod ota_delta;
 pub mod packet;
 pub mod param;
+pub mod perception;
 pub mod power;
 pub mod robotics;
 pub mod socket;
@@ -94,6 +95,15 @@ pub use packet::{CanLinkIds, Reassembler, Segment, SegmentMtu, Segmenter};
 pub use param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
+};
+pub use perception::{
+    BLOB_FLAG_CLOCK_LOCKED, BLOB_FLAG_EXPOSURE_VALID, BLOB_FLAG_TRUNCATED, BLOB_FLAGS_MASK,
+    BLOB_OBS_LEN, BlobObservation, BlobObservationIter, COLOR_BLOB_HEADER_LEN, COLOR_BLOB_MAGIC,
+    COLOR_BLOB_MAX_BLOBS, COLOR_BLOB_VERSION, ColorBlobHeader, ColorBlobView, ColorBlobWriter,
+    PERCEPTION_CRC_LEN, PERCEPTION_MAX_ANGLE_CDEG, PerceptionError, VISUAL_ODOM_LEN,
+    VISUAL_ODOM_MAGIC, VISUAL_ODOM_VERSION, VO_FLAG_CLOCK_LOCKED, VO_FLAG_KEYFRAME,
+    VO_FLAG_LOW_TEXTURE, VO_FLAG_SCALE_VALID, VO_FLAG_VALID, VO_FLAGS_MASK, VO_Q12_ONE,
+    VisualOdometryFrame, color_blob_frame_len,
 };
 pub use power::{
     BUDGET_FLAG_CLOCK_LOCKED, BUDGET_FLAG_DERATE_DRIVE, BUDGET_FLAG_SHED_PREVIEW,
