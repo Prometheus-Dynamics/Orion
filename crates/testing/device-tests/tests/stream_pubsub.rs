@@ -3,6 +3,7 @@
 //! bidirectional `Bytes` publish and subscribe carrying binary frame payloads uplink and
 //! parameter updates downlink, with zero host-side changes.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,9 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use embedded_io::{
+    Error as EmbeddedIoError, ErrorKind as IoErrorKind, ErrorType, Read as ERead, ReadReady,
+    Write as EWrite,
+};
 use orion::topics::{Field as ClientField, FieldId, Next, OnSubscribe, SampleTime, TopicDecl};
 use orion::{Address, Orion};
-use orion_device_core::{DeviceConfig, StreamDevice};
+use orion_device_core::{DeviceConfig, StreamDevice, StreamPort};
 use orion_device_topics::{
     Field, FieldType, SubscribeSpec, SubscriptionHeard, Subscriptions, TopicSpec, TopicStatus,
     Topics,
@@ -437,4 +442,275 @@ fn stream_device_bidirectional_bytes_pub_sub_over_serial_link() {
             }
         },
     );
+}
+
+#[derive(Debug)]
+struct PtyErr(std::io::Error);
+
+impl fmt::Display for PtyErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for PtyErr {}
+
+impl EmbeddedIoError for PtyErr {
+    fn kind(&self) -> IoErrorKind {
+        IoErrorKind::Other
+    }
+}
+
+/// Adapts a non-blocking PTY `File` to `embedded_io::{Read, ReadReady, Write}` for `StreamPort`.
+struct PtyAdapter {
+    file: File,
+    pending: [u8; 256],
+    pending_len: usize,
+    pending_pos: usize,
+    eof: bool,
+}
+
+impl PtyAdapter {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            pending: [0; 256],
+            pending_len: 0,
+            pending_pos: 0,
+            eof: false,
+        }
+    }
+}
+
+impl ErrorType for PtyAdapter {
+    type Error = PtyErr;
+}
+
+impl ReadReady for PtyAdapter {
+    fn read_ready(&mut self) -> Result<bool, Self::Error> {
+        if self.pending_pos < self.pending_len || self.eof {
+            return Ok(true);
+        }
+        match self.file.read(&mut self.pending) {
+            Ok(0) => {
+                self.eof = true;
+                Ok(true)
+            }
+            Ok(n) => {
+                self.pending_len = n;
+                self.pending_pos = 0;
+                Ok(true)
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(PtyErr(error)),
+        }
+    }
+}
+
+impl ERead for PtyAdapter {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        if self.pending_pos < self.pending_len {
+            let avail = &self.pending[self.pending_pos..self.pending_len];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.pending_pos += n;
+            return Ok(n);
+        }
+        if self.eof {
+            return Ok(0);
+        }
+        self.file.read(buf).map_err(PtyErr)
+    }
+}
+
+impl EWrite for PtyAdapter {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        loop {
+            match self.file.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(PtyErr(error)),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.file.flush().map_err(PtyErr)
+    }
+}
+
+#[test]
+fn stream_port_publishes_scatter_gather_frames_and_receives_params_over_serial() {
+    const BIG_BODY: usize = 2_048;
+    const BIG_HDR: usize = 40;
+    static BIG_TOPICS: [TopicSpec; 1] = [TopicSpec {
+        name: "mcu.chunks",
+        fields: &[Field::new("chunk", FieldType::Bytes, "")],
+        history: 4,
+        expiry_ms: 0,
+        max_payload: (BIG_HDR + BIG_BODY) as u32,
+    }];
+    static BIG_SUBS: [SubscribeSpec; 1] = [SubscribeSpec::new("host.tuning")];
+
+    let dir = dir("stream-port-e2e");
+    let (port_file, link) = pty();
+    let board = Board::start_with(
+        &dir,
+        Options {
+            links: vec![link],
+            heartbeat_ms: 200,
+            ..Options::default()
+        },
+    );
+    let host = Orion::connect(&Address::Local(board.socket().to_owned()), "host").expect("connect");
+
+    let mut tuning_pub = host
+        .declare(&TopicDecl {
+            name: "host.tuning",
+            fields: &[ClientField {
+                name: "blob",
+                ty: FieldType::Bytes,
+                unit: "",
+                type_name: "",
+            }],
+            history: 4,
+            expiry_ms: 0,
+            max_payload: 64,
+            on_subscribe: OnSubscribe::Latest,
+        })
+        .expect("declare host.tuning");
+    let first = Params {
+        mode: 4,
+        threshold: 99,
+        gain: 0x0300,
+    };
+    tuning_pub
+        .publish(FieldId(0), SampleTime::from_nanos(10), &first.encode())
+        .expect("publish first");
+
+    let mut chunks_sub = host.subscribe("mcu.chunks").expect("subscribe mcu.chunks");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let mut port = StreamPort::<PtyAdapter, 4096, 4096, 256>::new(
+            PtyAdapter::new(port_file),
+            "stream-port-mcu",
+        );
+        let mut topics = Topics::new(&BIG_TOPICS);
+        let mut subs = Subscriptions::new(&BIG_SUBS);
+        let started = Instant::now();
+        let mut active = Params {
+            mode: 0,
+            threshold: 0,
+            gain: 0,
+        };
+        let mut seq = 0_u32;
+        let mut next_frame = 0_u32;
+        let mut hdr = [0_u8; BIG_HDR];
+        let mut body = [0_u8; BIG_BODY];
+
+        while !stopping.load(Ordering::Relaxed) {
+            let now = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            port.pump_read(|_, frame| {
+                topics.handle(frame);
+                if let SubscriptionHeard::Sample(sample) = subs.handle(frame)
+                    && sample.topic == 0
+                    && sample.field == 0
+                    && let Some(parsed) = Params::decode(sample.payload)
+                {
+                    active = parsed;
+                }
+            })
+            .expect("stream port read");
+
+            port.poll_and_write(now, |link, now| {
+                topics.poll(link, now);
+                subs.poll(link, now);
+                if topics.subscribers(0) > 0 && now >= next_frame {
+                    hdr[0..4].copy_from_slice(b"CHK1");
+                    hdr[4..8].copy_from_slice(&seq.to_le_bytes());
+                    hdr[8..12].copy_from_slice(&active.encode());
+                    for (i, b) in body.iter_mut().enumerate() {
+                        *b = ((i & 0xFF) as u8) ^ active.threshold;
+                    }
+                    let time = u64::from(now) * 1_000_000;
+                    if topics
+                        .publish_parts(link, 0, 0, time, &[&hdr, &body])
+                        .is_ok()
+                    {
+                        seq = seq.wrapping_add(1);
+                        next_frame = now + 5;
+                    }
+                }
+            })
+            .expect("stream port write");
+
+            while port.next_event().is_some() {}
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let verify = |payload: &[u8], want: Params| -> bool {
+        if payload.len() != BIG_HDR + BIG_BODY || &payload[0..4] != b"CHK1" {
+            return false;
+        }
+        if Params::decode(&payload[8..12]) != Some(want) {
+            return false;
+        }
+        payload[BIG_HDR..]
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == ((i & 0xFF) as u8) ^ want.threshold)
+    };
+
+    until(
+        "host reads 2 KiB scatter-gather chunk matching initial params",
+        || {
+            let _ = chunks_sub.wait(Duration::from_millis(100));
+            loop {
+                match chunks_sub.next() {
+                    Next::Sample(sample) if sample.field == FieldId(0) => {
+                        if verify(sample.payload, first) {
+                            return Some(());
+                        }
+                    }
+                    Next::Sample(_) | Next::Skipped(_) => {}
+                    Next::Empty => return None,
+                }
+            }
+        },
+    );
+
+    let second = Params {
+        mode: 7,
+        threshold: 0x5A,
+        gain: 0x0044,
+    };
+    tuning_pub
+        .publish(FieldId(0), SampleTime::from_nanos(20), &second.encode())
+        .expect("publish second");
+
+    until(
+        "host reads 2 KiB scatter-gather chunk matching updated params",
+        || {
+            let _ = chunks_sub.wait(Duration::from_millis(100));
+            loop {
+                match chunks_sub.next() {
+                    Next::Sample(sample) if sample.field == FieldId(0) => {
+                        if verify(sample.payload, second) {
+                            return Some(());
+                        }
+                    }
+                    Next::Sample(_) | Next::Skipped(_) => {}
+                    Next::Empty => return None,
+                }
+            }
+        },
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    thread.join().expect("join");
 }
