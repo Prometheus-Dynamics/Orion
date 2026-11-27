@@ -400,3 +400,36 @@ fn a_subscriber_that_stops_reading_is_dropped_for_and_not_waited_for() {
         assert_eq!(stalled.sample(stalled_handle).await, (1, 1000, false));
     });
 }
+
+#[test]
+fn a_completely_stalled_subscriber_resumes_immediately_once_its_outbox_drains() {
+    run(async {
+        let (board, outbound) = board();
+        let mut publisher = Client::open(&board).await;
+        let handle = publisher.declare().await;
+        let mut fast = Client::open(&board).await;
+        let fast_handle = fast.subscribe().await;
+        let mut stalled = Client::open(&board).await;
+        let stalled_handle = stalled.subscribe().await;
+
+        // Blast 200 samples while `stalled` never reads; `fast` drains every single one.
+        for number in 0..200 {
+            publisher.publish(handle, 1, number).await;
+            assert_eq!(fast.sample(fast_handle).await, (1, number, false));
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let c = outbound.counters();
+        assert!(c.sent >= 200 && c.dropped + c.overrun >= 100, "{c:?}");
+
+        // Drain whatever fit in `stalled`'s bounded outbox, then verify immediate fresh delivery.
+        while tokio::time::timeout(Duration::from_millis(50), stalled.sample(stalled_handle))
+            .await
+            .is_ok()
+        {}
+        for number in 500..505 {
+            publisher.publish(handle, 1, number).await;
+            assert_eq!(fast.sample(fast_handle).await, (1, number, false));
+            assert_eq!(stalled.sample(stalled_handle).await, (1, number, false));
+        }
+    });
+}

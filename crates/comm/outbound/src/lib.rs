@@ -106,6 +106,11 @@ struct Carried {
     /// skipped until their next marked sample. One bit a field, for the first 64.
     keyed: u64,
     skipping: u64,
+    /// Outbox byte count when this subscriber last rejected a sample for lack of room.
+    /// While `sessions.pending(session) >= at`, the socket has not drained yet, so we avoid
+    /// copying payloads out of the ring on every wake until either it drains or the periodic
+    /// sweep accounts overruns/drops.
+    blocked_at: Option<usize>,
 }
 
 struct State {
@@ -224,32 +229,43 @@ impl State {
             reader,
             keyed: 0,
             skipping: 0,
+            blocked_at: None,
         });
     }
 
-    /// Sends every carried subscription what it has room for. Whether anything was read.
-    fn turn(&mut self, sessions: &mut Sessions) -> bool {
-        let mut read_any = false;
+    /// Sends every carried subscription what it has room for. Returns whether any unblocked
+    /// subscription sent a sample or still has deliverable work waiting.
+    fn turn(&mut self, sessions: &mut Sessions, sweep_full: bool) -> bool {
+        let mut made_progress = false;
         // A session that ended is the broker's to tell of. Until it has, nothing is read
         // for it.
         self.carried
             .retain(|carried| sessions.get(carried.session).is_some());
         let (limits, counters) = (self.limits, &mut self.counters);
         for carried in &mut self.carried {
-            for _ in 0..limits.turn {
+            let pending = sessions.pending(carried.session);
+            if let Some(at) = carried.blocked_at {
+                if pending < at {
+                    carried.blocked_at = None;
+                } else if !sweep_full {
+                    continue;
+                }
+            }
+            let mut steps = 0_usize;
+            while steps < limits.turn {
                 let sample = match carried.reader.next() {
                     Next::Empty => break,
                     Next::Skipped(lost) => {
                         // The ring went round before these were looked at. Whatever of them
                         // others depended on is lost with them.
-                        read_any = true;
                         counters.overrun += lost;
                         carried.skipping = carried.keyed;
+                        steps += 1;
                         continue;
                     }
                     Next::Sample(sample) => sample,
                 };
-                read_any = true;
+                steps += 1;
                 let field = bit(sample.field.0);
                 let key = sample.flags.has(Flags::OTHERS_DEPEND);
                 if key {
@@ -260,21 +276,30 @@ impl State {
                     counters.dropped += 1;
                     continue;
                 }
-                let room = sessions.pending(carried.session) + sample.payload.len() + 32
-                    <= limits.max_bytes;
+                let now_pending = sessions.pending(carried.session);
+                let room = now_pending + sample.payload.len() + 32 <= limits.max_bytes;
                 let sent =
                     room && send(sessions, carried.session, carried.topic, &sample) == Ok(());
                 if sent {
                     counters.sent += 1;
                     carried.skipping &= !field;
+                    carried.blocked_at = None;
+                    made_progress = true;
                 } else {
                     counters.dropped += 1;
                     // What depends on it is of no use now: on to the next independent one.
                     carried.skipping |= carried.keyed & field;
+                    carried.blocked_at = Some(now_pending);
+                    if !sweep_full {
+                        break;
+                    }
                 }
             }
+            if steps >= limits.turn && carried.blocked_at.is_none() {
+                made_progress = true;
+            }
         }
-        read_any
+        made_progress
     }
 }
 
@@ -332,10 +357,15 @@ impl Outbound {
         topics.borrow_mut().watch(Watching(state.clone()));
         let (comm, running) = (comm.clone(), state.clone());
         let task = tokio::task::spawn_local(async move {
+            let mut last_sweep = tokio::time::Instant::now();
             loop {
+                let sweep = last_sweep.elapsed() >= Duration::from_millis(20);
+                if sweep {
+                    last_sweep = tokio::time::Instant::now();
+                }
                 let busy = {
                     let mut state = running.borrow_mut();
-                    comm.with(|sessions, _| state.turn(sessions))
+                    comm.with(|sessions, _| state.turn(sessions, sweep))
                 };
                 if busy {
                     // More may be waiting. Let the sessions write what was queued first.
@@ -347,7 +377,7 @@ impl Outbound {
                 doorbell.arm();
                 let again = {
                     let mut state = running.borrow_mut();
-                    comm.with(|sessions, _| state.turn(sessions))
+                    comm.with(|sessions, _| state.turn(sessions, false))
                 };
                 if !again {
                     // Also woken now and then: a subscriber that had no room may have some.
