@@ -25,6 +25,7 @@ pub mod motion;
 pub mod ota_delta;
 pub mod packet;
 pub mod param;
+pub mod power;
 pub mod robotics;
 pub mod socket;
 mod source;
@@ -84,6 +85,15 @@ pub use packet::{CanLinkIds, Reassembler, Segment, SegmentMtu, Segmenter};
 pub use param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
+};
+pub use power::{
+    BUDGET_FLAG_CLOCK_LOCKED, BUDGET_FLAG_DERATE_DRIVE, BUDGET_FLAG_SHED_PREVIEW,
+    BUDGET_FLAG_SHUTDOWN_IMMINENT, BUDGET_FLAG_THERMAL_LIMIT, BUDGET_FLAGS_MASK, POWER_BUDGET_LEN,
+    POWER_BUDGET_MAGIC, POWER_BUDGET_VERSION, POWER_FLAG_BROWNOUT_WARN, POWER_FLAG_CHARGING,
+    POWER_FLAG_CLOCK_LOCKED, POWER_FLAG_OVERCURRENT, POWER_FLAG_SOC_VALID, POWER_FLAG_THERMAL_WARN,
+    POWER_FLAG_VALID, POWER_FLAGS_MASK, POWER_SOC_MAX_PERMILLE, POWER_SOC_UNKNOWN,
+    POWER_STATUS_LEN, POWER_STATUS_MAGIC, POWER_STATUS_VERSION, PowerBudgetPolicy, PowerError,
+    PowerStatusFrame, PowerTier,
 };
 pub use robotics::{
     FIELD_POSE_LEN, FIELD_POSE_MAGIC, FIELD_POSE_VERSION, FieldPoseFrame, MAX_ANGLE_CDEG,
