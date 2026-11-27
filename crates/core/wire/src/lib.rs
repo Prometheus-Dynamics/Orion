@@ -13,6 +13,7 @@
 
 pub mod batch;
 pub mod body;
+pub mod calib;
 pub mod clock;
 mod crc;
 pub mod events;
@@ -34,6 +35,14 @@ pub mod vision;
 
 pub use batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
 pub use body::{Body, Bytes, Decode, List, decode_body, encode_body};
+pub use calib::{
+    CALIB_ACCEL_BIAS_MAX_MG, CALIB_ACK_LEN, CALIB_ACK_MAGIC, CALIB_ACK_VERSION,
+    CALIB_FLAG_CLOCK_LOCKED, CALIB_FLAG_FACTORY, CALIB_FLAG_FIELD, CALIB_FLAG_FORCE_APPLY,
+    CALIB_FLAGS_MASK, CALIB_GYRO_BIAS_MAX_MDPS, CALIB_IMU_SCALE_MAX_Q14, CALIB_IMU_SCALE_MIN_Q14,
+    CALIB_KIND_UNKNOWN, CALIB_Q14_ONE, CalibAck, CalibAckStatus, CalibError, CalibPayload,
+    CalibSensorKind, CameraExtrinsicsCalib, CameraIntrinsicsCalib, ImuBiasCalib, SENSOR_CALIB_LEN,
+    SENSOR_CALIB_MAGIC, SENSOR_CALIB_VERSION, SensorCalibRecord,
+};
 pub use clock::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
     SyncRequest, SyncSample, ns_to_us_i64, ns_to_us_u64,
