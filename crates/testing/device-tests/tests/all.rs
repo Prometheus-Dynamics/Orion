@@ -8,6 +8,8 @@ mod common;
 mod devices;
 #[path = "firmware.rs"]
 mod firmware;
+#[path = "fleet_fanin.rs"]
+mod fleet_fanin;
 #[path = "ota_ports.rs"]
 mod ota_ports;
 #[path = "socket.rs"]
