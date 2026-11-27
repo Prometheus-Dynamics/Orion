@@ -43,7 +43,9 @@ impl Bulk {
             .endpoint::<BulkTransfer, Out>(endpoint_out)
             .map_err(other)?;
         Ok(Self {
-            rx: Mutex::new(rx.reader(TRANSFER)),
+            // Keep two IN transfers in flight so the host controller keeps polling while a
+            // completed chunk is decoded and dispatched.
+            rx: Mutex::new(rx.reader(TRANSFER).with_num_transfers(2)),
             tx: Mutex::new(tx.writer(TRANSFER)),
         })
     }

@@ -671,3 +671,68 @@ fn a_device_that_says_it_takes_more_than_the_link_carries_is_sent_no_more_than_t
         assert_eq!(carried, Some(MAX_FRAME as u32));
     });
 }
+
+#[test]
+fn stalled_write_unblocks_immediately_when_end_descriptor_fires() {
+    use orion_link_serial::{ByteStream, Open};
+    use std::io::Write as _;
+
+    run(async {
+        let (rx_read, _rx_write) = rustix::pipe::pipe().expect("pipe");
+        let (_tx_read, tx_write) = rustix::pipe::pipe().expect("pipe");
+        let (end_read, end_write) = rustix::pipe::pipe().expect("pipe");
+        let mut end_write = std::fs::File::from(end_write);
+
+        // Fill the write pipe's kernel buffer so the next Blocking::write blocks inside the
+        // writer thread waiting for a reader that never drains.
+        let mut tx_file = std::fs::File::from(tx_write);
+        rustix::io::ioctl_fionbio(&tx_file, true).expect("nonblocking");
+        let fill = [0xAA_u8; 4096];
+        while tx_file.write(&fill).is_ok() {}
+        rustix::io::ioctl_fionbio(&tx_file, false).expect("blocking");
+
+        let stream = {
+            let links = UsbLinks::new();
+            let mut link = links.link("usb0");
+            let comm = Comm::new(
+                "board".parse().expect("name"),
+                Security::Off,
+                None,
+                Limits::default(),
+            );
+            comm.add_service(links.service());
+            let (socket, connector) = mem::carrier(Roles::CLIENT.and(Roles::PROVIDER), 64 * 1024);
+            let serving = comm.clone();
+            tokio::task::spawn_local(async move { serving.serve(socket).await });
+            let mut o = Owner::open(connector.connect(ROOT)).await;
+            assert_eq!(
+                o.offer(
+                    "usb0",
+                    LinkTransport::Endpoints,
+                    vec![rx_read, tx_file.into(), end_read],
+                )
+                .await,
+                Ok(kind::LINK_TAKEN)
+            );
+            link.open().await.expect("open")
+        };
+
+        // Start a write that blocks on the full pipe, then trigger `end_write` after 20 ms.
+        let started = std::time::Instant::now();
+        let trigger = tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            end_write.write_all(b"!").expect("signal end");
+        });
+        let res = tokio::time::timeout(Duration::from_secs(1), stream.write(&fill)).await;
+        trigger.await.expect("trigger");
+        let err = res
+            .expect("write unblocked before timeout")
+            .expect_err("write must fail once ended");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "stalled write took {:?}",
+            started.elapsed()
+        );
+    });
+}

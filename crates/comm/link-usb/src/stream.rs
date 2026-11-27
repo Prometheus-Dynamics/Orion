@@ -89,7 +89,7 @@ impl UsbStream {
                 let _ = end.readable().await;
                 info!("usb link: its holder took it back");
                 ended.ended.set(true);
-                ended.wake.notify_one();
+                ended.wake.notify_waiters();
             }));
         }
         Ok(stream)
@@ -148,7 +148,12 @@ impl ByteStream for UsbStream {
                     match rx.try_read(buf) {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                         // A terminal whose other end is gone reads as an error, not as the end.
-                        Err(error) if error.raw_os_error() == Some(5) => return Ok(0),
+                        Err(error)
+                            if error.raw_os_error()
+                                == Some(rustix::io::Errno::IO.raw_os_error()) =>
+                        {
+                            return Ok(0);
+                        }
                         result => return result,
                     }
                 },
@@ -168,17 +173,24 @@ impl ByteStream for UsbStream {
         if self.ended.ended.get() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        match &self.over {
-            Over::Polled { tx, .. } => loop {
-                tx.writable().await?;
-                match tx.try_write(bytes) {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    result => return result,
-                }
-            },
-            Over::Blocking(blocking) => blocking.write(bytes).await,
-            #[cfg(feature = "bulk")]
-            Over::Bulk(bulk) => bulk.write(bytes).await,
+        let write = async {
+            match &self.over {
+                Over::Polled { tx, .. } => loop {
+                    tx.writable().await?;
+                    match tx.try_write(bytes) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        result => return result,
+                    }
+                },
+                Over::Blocking(blocking) => blocking.write(bytes).await,
+                #[cfg(feature = "bulk")]
+                Over::Bulk(bulk) => bulk.write(bytes).await,
+            }
+        };
+        tokio::select! {
+            written = write => written,
+            // The link was offered another handle or taken back: unblock a stalled writer at once.
+            () = self.ended.wake.notified() => Err(io::ErrorKind::BrokenPipe.into()),
         }
     }
 }

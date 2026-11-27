@@ -30,7 +30,9 @@ use tracing::{info, warn};
 /// How many bytes wait for the comm core to read them. The reading thread stops reading while
 /// it is full, which is the device's flow control.
 const BUFFER: usize = 64 * 1024;
-const CHUNK: usize = 4096;
+/// Fits one full `MAX_FRAME = 8192` COBS-encoded frame with leading and trailing delimiters
+/// (`8227` bytes) so each frame crosses `Blocking::write` in a single round-trip.
+const CHUNK: usize = 8256;
 /// The first wait before reading a down endpoint again.
 const DOWN_FIRST: Duration = Duration::from_millis(100);
 /// The longest wait between tries while it stays down.
@@ -98,6 +100,9 @@ struct Shared {
 /// Gives `bytes`, read by a stream that was let go, to the stream that took it over, or to the
 /// one that took that over in turn. Nobody to give them to: the link is over, and they go too.
 fn hand_on(from: &Shared, bytes: impl ExactSizeIterator<Item = u8>) {
+    if bytes.len() == 0 {
+        return;
+    }
     let Some(mut to) = lock(&from.next).clone() else {
         return;
     };
@@ -196,10 +201,20 @@ fn reading(mut read: impl Read, shared: &Shared) {
 }
 
 /// All of `bytes` to `write`. The host going away loses them, not the link.
-fn write_out(write: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+fn write_out(write: &mut impl Write, bytes: &[u8], down: &mut bool) -> io::Result<()> {
     match write.write_all(bytes).and_then(|()| write.flush()) {
+        Ok(()) => {
+            if *down {
+                info!("usb link: the host is back");
+                *down = false;
+            }
+            Ok(())
+        }
         Err(error) if verdict(&error) == Verdict::Down => {
-            info!(%error, lost = bytes.len(), "usb link: the host is away; bytes written are lost");
+            if !*down {
+                info!(%error, lost = bytes.len(), "usb link: the host is away; bytes written are lost");
+                *down = true;
+            }
             Ok(())
         }
         other => other,
@@ -209,6 +224,7 @@ fn write_out(write: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 /// The writing thread: writes what it is given until it is stopped or the endpoint ends.
 fn writing(mut write: impl Write, shared: &Shared) {
     let mut mine = Vec::with_capacity(CHUNK);
+    let mut down = false;
     loop {
         {
             let mut outgoing = lock(&shared.outgoing);
@@ -224,7 +240,7 @@ fn writing(mut write: impl Write, shared: &Shared) {
             // The two buffers change hands, so neither is ever made again.
             std::mem::swap(&mut mine, &mut outgoing.bytes);
         }
-        let result = write_out(&mut write, &mine);
+        let result = write_out(&mut write, &mine, &mut down);
         if let Err(error) = &result {
             warn!(%error, "usb link: the endpoint failed; the link ends");
         }
@@ -267,10 +283,13 @@ impl Blocking {
             {
                 let mut incoming = lock(&self.0.incoming);
                 if !incoming.bytes.is_empty() {
-                    let len = buf.len().min(incoming.bytes.len());
-                    for (to, from) in buf.iter_mut().zip(incoming.bytes.drain(..len)) {
-                        *to = from;
-                    }
+                    let (front, back) = incoming.bytes.as_slices();
+                    let first = front.len().min(buf.len());
+                    buf[..first].copy_from_slice(&front[..first]);
+                    let second = back.len().min(buf.len() - first);
+                    buf[first..first + second].copy_from_slice(&back[..second]);
+                    let len = first + second;
+                    incoming.bytes.drain(..len);
                     incoming.handed = incoming.handed.saturating_sub(len);
                     drop(incoming);
                     self.0.room.notify_one();
@@ -568,6 +587,40 @@ mod tests {
             })
             .await;
             assert!(link.write(b"after").await.is_err());
+        });
+    }
+
+    #[test]
+    fn large_write_fits_in_one_chunk_and_read_copies_across_ring_wrap() {
+        run(async {
+            let (tx_in, rx_in) = std::sync::mpsc::channel();
+            let (write, written, _) = Script::new(vec![Ok(Vec::new())]);
+            let link = Blocking::start(Gated(rx_in), write).expect("start");
+
+            // A full MAX_FRAME COBS-encoded frame (8227 bytes) must cross Blocking::write in one
+            // call instead of splitting across multiple round-trips.
+            let big: Vec<u8> = (0..8227_u32).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(link.write(&big).await.expect("write"), big.len());
+            assert_eq!(&*lock(&written), &big);
+
+            // Push enough bytes through the 64 KiB VecDeque to force wraparound past the end of
+            // its ring buffer, then verify bulk two-slice copy preserves every byte in order.
+            let mut expected = Vec::new();
+            let mut got = Vec::new();
+            let mut scratch = [0_u8; 5000];
+            for round in 0..20_u8 {
+                let block: Vec<u8> = (0..4096_u32)
+                    .map(|i| (i as u8).wrapping_add(round))
+                    .collect();
+                expected.extend_from_slice(&block);
+                tx_in.send(block).expect("send");
+                while got.len() < expected.len() {
+                    let n = link.read(&mut scratch).await.expect("read");
+                    assert!(n > 0);
+                    got.extend_from_slice(&scratch[..n]);
+                }
+            }
+            assert_eq!(got, expected);
         });
     }
 }

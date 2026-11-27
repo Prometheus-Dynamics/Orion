@@ -130,9 +130,31 @@ impl UsbLinks {
         *self.any_name.borrow_mut() = Some(Box::new(serve));
     }
 
+    /// Checks whether `name` can accept an offered handle before opening descriptors or spawning
+    /// endpoint threads.
+    fn can_offer(&self, name: &str, root: bool) -> Result<(), (Error, String)> {
+        let slots = self.slots.borrow();
+        if slots.iter().any(|slot| slot.name == name) || (root && self.any_name.borrow().is_some())
+        {
+            return Ok(());
+        }
+        let known: Vec<&str> = slots.iter().map(|slot| slot.name.as_str()).collect();
+        let known = if known.is_empty() {
+            "none".to_owned()
+        } else {
+            known.join(", ")
+        };
+        warn!(link = name, known = %known, "a handle offered for a link this board does not have");
+        Err((
+            Error::NotFound,
+            format!("no USB link named {name} here; known: {known}"),
+        ))
+    }
+
     /// Gives the link `name` the handle `stream`. A name with no link is refused `not found`,
     /// with words that name the links there are.
     fn offer(&self, name: &str, stream: UsbStream, root: bool) -> Result<(), (Error, String)> {
+        self.can_offer(name, root)?;
         let known = self.slots.borrow().iter().any(|slot| slot.name == name);
         if !known
             && root
@@ -143,16 +165,9 @@ impl UsbLinks {
         }
         let mut slots = self.slots.borrow_mut();
         let Some(slot) = slots.iter_mut().find(|slot| slot.name == name) else {
-            let known: Vec<&str> = slots.iter().map(|slot| slot.name.as_str()).collect();
-            let known = if known.is_empty() {
-                "none".to_owned()
-            } else {
-                known.join(", ")
-            };
-            warn!(link = name, known = %known, "a handle offered for a link this board does not have");
             return Err((
                 Error::NotFound,
-                format!("no USB link named {name} here; known: {known}"),
+                format!("no USB link named {name} here; known: none"),
             ));
         };
         // The device this link ran over is gone: its stream ends, and the link takes this one.
@@ -161,7 +176,7 @@ impl UsbLinks {
         if let Some((ended, reader)) = slot.current.take() {
             hand_over(reader.as_ref(), &stream);
             ended.ended.set(true);
-            ended.wake.notify_one();
+            ended.wake.notify_waiters();
         }
         // One offered and never taken is let go the same way.
         if let Some(waiting) = slot.offered.take() {
@@ -231,6 +246,20 @@ impl Service for UsbLinkService {
             .filter_map(|index| incoming.take_fd(index))
             .collect();
         let offer: LinkOffer<'_> = incoming.body()?;
+        // Validate transport and descriptor count before checking link name or opening handles.
+        match (offer.transport, fds.len()) {
+            (LinkTransport::Stream, 1) | (LinkTransport::Endpoints, 2 | 3) => {}
+            #[cfg(feature = "bulk")]
+            (LinkTransport::Bulk, 1) => {}
+            #[cfg(not(feature = "bulk"))]
+            (LinkTransport::Bulk, 1) => return Err(Error::Unsupported),
+            (LinkTransport::Unknown(_), _) => return Err(Error::Unsupported),
+            _ => return Err(Error::Malformed),
+        }
+        let root = matches!(cx.caller().principal, Principal::Local { uid: 0, .. });
+        if let Err((error, words)) = self.0.can_offer(offer.link, root) {
+            return cx.refuse(error, &words);
+        }
         let stream = match (offer.transport, fds.len()) {
             (LinkTransport::Stream, 1) => UsbStream::polled(fds),
             (LinkTransport::Endpoints, 2 | 3) => UsbStream::endpoints(fds),
@@ -238,17 +267,12 @@ impl Service for UsbLinkService {
             (LinkTransport::Bulk, 1) => {
                 UsbStream::bulk(fds, offer.interface, offer.endpoint_in, offer.endpoint_out)
             }
-            #[cfg(not(feature = "bulk"))]
-            (LinkTransport::Bulk, 1) => return Err(Error::Unsupported),
-            (LinkTransport::Unknown(_), _) => return Err(Error::Unsupported),
-            // The wrong number of descriptors for what it says they are.
-            _ => return Err(Error::Malformed),
+            _ => unreachable!("transport and descriptor count validated above"),
         };
         let stream = stream.map_err(|error| {
             warn!(link = offer.link, %error, "an offered handle could not be used");
             Error::Malformed
         })?;
-        let root = matches!(cx.caller().principal, Principal::Local { uid: 0, .. });
         if let Err((error, words)) = self.0.offer(offer.link, stream, root) {
             return cx.refuse(error, &words);
         }
