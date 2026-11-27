@@ -16,6 +16,7 @@ pub mod body;
 pub mod clock;
 mod crc;
 pub mod frame;
+pub mod health;
 pub mod kind;
 pub mod media;
 pub mod packet;
@@ -34,6 +35,12 @@ pub use crc::{Crc32c, crc32c};
 pub use frame::{
     CRC_LEN, FRAME_OVERHEAD, FrameError, FrameHeader, FrameView, HEADER_LEN, INTERFACE_LEVEL,
     INTERFACE_REVISION, OUTBOX_BYTES, PROTOCOL_VERSION, frame_len, seq_newer,
+};
+pub use health::{
+    HEALTH_BEACON_LEN, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_LOW_MEM,
+    HEALTH_FLAG_OTA_PENDING, HEALTH_FLAG_STREAMING, HEALTH_FLAG_THERMAL_WARN, HealthBeacon,
+    HealthError, PeerHealthConfig, PeerHealthEvent, PeerHealthMonitor, PeerHealthSnapshot,
+    PeerHealthState, TEMP_UNAVAILABLE, health_reset,
 };
 pub use media::{
     MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,
