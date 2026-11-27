@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use orion::files::FileState;
 use orion::{Address, Orion};
-use orion_device_core::{PortStats, SocketPort, StreamPort};
+use orion_device_core::{PortStats, SocketError, SocketIoError, SocketPort, StreamPort};
 use orion_device_firmware::{
     Firmware, FlashError, Heard, NO_SLOT, RECORD_LEN, ResetReason, Rollback, SlotFlash, boot, load,
 };
-use orion_stubs::Board;
+use orion_stubs::{Board, Options, Security};
 use orion_wire::crc32c;
 
 use crate::common::{Logic, PollPty, PollTcp, dir, pty, settings, until};
@@ -351,6 +351,69 @@ fn stream_port_ota_clamps_chunks_to_carrier_limit_and_verifies_image() {
     assert!(outcome.stats.rx_frames >= outcome.chunk_frames as u32);
     assert!(outcome.stats.tx_frames >= outcome.chunk_frames as u32);
 
+    verify_boot_and_confirm(outcome.flash, &image, prefix);
+}
+
+#[test]
+fn security_on_allows_stream_port_ota_and_refuses_plain_socket_port() {
+    let dir = dir("ota-security-on");
+    let (port, link) = pty();
+    let board = Board::start_with(
+        &dir,
+        Options {
+            security: Security::On,
+            links: vec![link],
+            for_node: true,
+            ..Options::default()
+        },
+    );
+    let _logic = Logic::start(settings(&dir));
+
+    // 1. Plain `orion+tcp` (`SocketPort::client`) must fail closed at the preamble when
+    // `Security::On` is enabled (`STATUS_NEEDS_SIGNED = 1`).
+    let mut sock = SocketPort::<PollTcp, 4096, 512>::client(
+        PollTcp::connect(board.network()),
+        "plain-net-mcu",
+    );
+    sock.poll_and_write(0, |_, _| {}).expect("send preamble");
+    let refused = until(
+        "plain tcp preamble refused under Security::On",
+        || match sock.pump_read(|_, _| {}) {
+            Err(SocketIoError::Protocol(err)) => Some(err),
+            Ok(_) => None,
+            Err(other) => panic!("unexpected socket error under Security::On: {other:?}"),
+        },
+    );
+    assert_eq!(refused, SocketError::PreambleRefused(1));
+
+    // 2. A wired link (`StreamCarrier` -> `Principal::Device` + `Roles::DEVICE`) passes `ON_BOARD`
+    // for `FILE_SINK` and `FILE_STATUS` under `Security::On`.
+    let prefix = "devices/sec-mcu/firmware/";
+    let device = OtaDevice::start_stream::<16384>(port, "sec-mcu", prefix);
+    let host = Orion::connect(&Address::Local(board.socket().to_owned()), "ota-host")
+        .expect("local host connect");
+    until(
+        "stream device registers FileSink under Security::On",
+        || device.ready.load(Ordering::Acquire).then_some(()),
+    );
+
+    let image = make_image(64 * 1024, 0x73);
+    let pushed = host
+        .files()
+        .push(
+            "devices/sec-mcu/firmware/app.bin",
+            &mut Cursor::new(&image),
+            |_, _| {},
+        )
+        .expect("ota push over stream under Security::On");
+    assert_eq!(pushed.state, FileState::Committed, "{}", pushed.detail);
+    assert_eq!(pushed.received, image.len() as u64);
+
+    let outcome = device.take_outcome();
+    assert_eq!(outcome.slot, 1);
+    assert_eq!(outcome.stats.rx_errors, 0);
+    assert_eq!(outcome.stats.tx_errors, 0);
+    assert_eq!(outcome.stats.busy_drops, 0);
     verify_boot_and_confirm(outcome.flash, &image, prefix);
 }
 
