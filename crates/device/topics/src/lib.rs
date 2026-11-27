@@ -45,6 +45,7 @@ mod identity;
 mod latest;
 mod ota_delta;
 mod param;
+pub mod robotics;
 mod spec;
 mod stream;
 mod subscriptions;
@@ -96,6 +97,13 @@ pub use orion_wire::param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
     ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
 };
+pub use orion_wire::robotics::{
+    FIELD_POSE_LEN, FIELD_POSE_MAGIC, FIELD_POSE_VERSION, FieldPoseFrame, MAX_ANGLE_CDEG,
+    ObstacleRadarFrame, POSE_FLAG_CLOCK_LOCKED, POSE_FLAG_MULTI_CAM, POSE_FLAG_VALID,
+    POSE_FLAG_VEL_VALID, RADAR_CRC_LEN, RADAR_HEADER_LEN, RADAR_INVALID_MM, RADAR_MAGIC,
+    RADAR_MAX_FOV_CDEG, RADAR_MAX_SECTORS, RADAR_NO_RETURN_MM, RADAR_VERSION, RoboticsError,
+    radar_frame_len,
+};
 pub use orion_wire::vision::{
     MAX_TAG_HAMMING, QUAT_Q14_ONE, TAG_OBS_LEN, TagObservation, TagObservationIter, VISION_CRC_LEN,
     VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VISION_FLAG_TRUNCATED, VISION_HEADER_LEN,
@@ -104,6 +112,11 @@ pub use orion_wire::vision::{
 };
 pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, delta_reject};
 pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
+pub use robotics::{
+    FieldPosePublisher, FieldPoseSubscriber, ObstacleRadarPublisher, ObstacleRadarSubscriber,
+    RoboticsPubStats, RoboticsSubStats, SafetyConfig, SafetyReason, SafetyState,
+    SafetyStopWatchdog, SafetyWatchdogStats, safety_fault,
+};
 pub use spec::{Field, TopicSpec};
 pub use stream::{FrameStreamRx, FrameStreamTx, FrameStreamTxStats};
 pub use subscriptions::{

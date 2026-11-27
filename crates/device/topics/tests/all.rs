@@ -20,6 +20,8 @@ mod latest;
 mod ota_delta;
 #[path = "param.rs"]
 mod param;
+#[path = "robotics.rs"]
+mod robotics;
 #[path = "stream.rs"]
 mod stream;
 #[path = "subscriptions.rs"]
