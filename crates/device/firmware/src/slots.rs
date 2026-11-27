@@ -136,6 +136,11 @@ impl<F: SlotFlash> Slots<F> {
         Ok(())
     }
 
+    /// Discards any in-progress staging state without touching the active slot or boot record.
+    pub fn abort(&mut self) {
+        self.staging = None;
+    }
+
     /// Starts transfer `transfer` of an image of `size` bytes with SHA-256 `digest`, or
     /// resumes it. Says how many bytes are already here.
     ///

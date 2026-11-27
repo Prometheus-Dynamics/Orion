@@ -35,6 +35,7 @@ pub use guard::{
 };
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use record::{BootRecord, NO_SLOT, Rollback, Slot, load, store};
+pub use sha256::Sha256;
 pub use slots::{CommitError, Refused, Slots};
 
 use orion_device_core::codec::{Reader, Writer};
