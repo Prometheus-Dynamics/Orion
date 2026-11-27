@@ -47,7 +47,7 @@ impl<'a> FrameSource<'a> {
     }
 
     /// The three parts in order, each as one slice.
-    #[cfg(feature = "std")]
+    #[cfg(feature = "stream-fast")]
     fn parts(&self) -> [&[u8]; 3] {
         [
             self.head.get(..self.head_len).unwrap_or_default(),
@@ -57,7 +57,7 @@ impl<'a> FrameSource<'a> {
     }
 
     /// The contiguous bytes from `index` to the end of the part holding it (empty past the end).
-    #[cfg(feature = "std")]
+    #[cfg(feature = "stream-fast")]
     pub(crate) fn run_at(&self, mut index: usize) -> &[u8] {
         for part in self.parts() {
             if index < part.len() {
@@ -69,7 +69,7 @@ impl<'a> FrameSource<'a> {
     }
 
     /// Copies the bytes from `index` into `out` as far as both reach; returns how many.
-    #[cfg(feature = "std")]
+    #[cfg(feature = "stream-fast")]
     pub(crate) fn copy_to(&self, mut index: usize, out: &mut [u8]) -> usize {
         let mut written = 0;
         while written < out.len() {
@@ -79,7 +79,9 @@ impl<'a> FrameSource<'a> {
             }
             let n = run.len().min(out.len() - written);
             if let (Some(to), Some(from)) = (out.get_mut(written..written + n), run.get(..n)) {
-                to.copy_from_slice(from);
+                for (d, s) in to.iter_mut().zip(from) {
+                    *d = *s;
+                }
             }
             written += n;
             index += n;
@@ -88,7 +90,7 @@ impl<'a> FrameSource<'a> {
     }
 
     /// From `index`, the number of nonzero bytes (at most `max`) and whether a zero follows them.
-    #[cfg(feature = "std")]
+    #[cfg(feature = "stream-fast")]
     pub(crate) fn nonzero_run(&self, mut index: usize, max: usize) -> (usize, bool) {
         let mut run = 0;
         while run < max {
@@ -97,7 +99,7 @@ impl<'a> FrameSource<'a> {
                 return (run, false);
             }
             let part = part.get(..part.len().min(max - run)).unwrap_or_default();
-            if let Some(zero) = part.iter().position(|&byte| byte == 0) {
+            if let Some(zero) = crate::stream::find_zero(part) {
                 return (run + zero, true);
             }
             run += part.len();

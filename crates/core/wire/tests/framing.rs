@@ -2,7 +2,7 @@
 
 use orion_measure::harness::assert_steady_no_allocs;
 use orion_wire::socket::{self, Parsed, SocketError};
-use orion_wire::stream::{StreamDecoder, encode_message, max_encoded_len};
+use orion_wire::stream::{StreamDecoder, encode_frame, encode_message, max_encoded_len};
 use orion_wire::{FrameHeader, Reassembler, SegmentMtu, Segmenter, frame, frame_len, kind};
 
 #[global_allocator]
@@ -173,4 +173,128 @@ fn no_framing_allocates() {
             can.push(segment.as_bytes()).unwrap();
         }
     });
+}
+
+#[test]
+fn cobs_large_frames_and_every_zero_alignment() {
+    // Exercise every byte offset within a word (0..16), full 254-byte runs, and 4 KiB / 8 KiB frames.
+    let mut raw = [0_u8; 8_224];
+    let mut wire = [0_u8; 8_300];
+    let mut rx = StreamDecoder::<8_224>::new();
+
+    for zero_at in 0..32_usize {
+        let mut body = [0xA5_u8; 64];
+        body[zero_at] = 0;
+        let flen = frame::encode(FrameHeader::new(kind::TOPIC_SAMPLE, 1), &body, &mut raw).unwrap();
+        let wlen = encode_frame(&raw[..flen], &mut wire).unwrap();
+        assert!(!wire[..wlen - 1].contains(&0));
+        let (used, res) = rx.push_slice(&wire[..wlen]);
+        assert_eq!(used, wlen);
+        let view = res.unwrap().unwrap();
+        assert_eq!(view.payload(), &body[..]);
+    }
+
+    for size in [4_096_usize, 8_192] {
+        for pattern in 0..3_u8 {
+            let body: Vec<u8> = (0..size)
+                .map(|i| match pattern {
+                    0 => ((i * 37 + 13) & 0xFF) as u8, // sparse zeros (~1/256, image-like)
+                    1 => {
+                        if i % 16 == 0 {
+                            0
+                        } else {
+                            ((i % 251) + 1) as u8
+                        }
+                    } // dense zeros
+                    _ => ((i % 255) + 1) as u8,        // all non-zero (max 254-byte blocks)
+                })
+                .collect();
+            let flen =
+                frame::encode(FrameHeader::new(kind::TOPIC_SAMPLE, 7), &body, &mut raw).unwrap();
+            let wlen = encode_frame(&raw[..flen], &mut wire).unwrap();
+            assert!(!wire[..wlen - 1].contains(&0));
+            for chunk in [13_usize, 64, 512, wlen] {
+                let mut delivered = None;
+                for part in wire[..wlen].chunks(chunk) {
+                    let mut rest = part;
+                    while !rest.is_empty() {
+                        let (used, res) = rx.push_slice(rest);
+                        if let Ok(Some(view)) = res {
+                            delivered = Some(view.payload().to_vec());
+                        }
+                        rest = &rest[used..];
+                    }
+                }
+                assert_eq!(
+                    delivered.as_deref(),
+                    Some(body.as_slice()),
+                    "size={size} pattern={pattern} chunk={chunk}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn bench_cobs_4k_8k() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mut raw = [0_u8; 8_224];
+    let mut wire = [0_u8; 8_300];
+    let mut rx = StreamDecoder::<8_224>::new();
+    let iters = 20_000_usize;
+
+    for (label, pattern) in [("sparse-zeros", 0_u8), ("dense-zeros", 1), ("no-zeros", 2)] {
+        for size in [4_096_usize, 8_192] {
+            let body: Vec<u8> = (0..size)
+                .map(|i| match pattern {
+                    0 => ((i * 37 + 13) & 0xFF) as u8,
+                    1 => {
+                        if i % 16 == 0 {
+                            0
+                        } else {
+                            ((i % 251) + 1) as u8
+                        }
+                    }
+                    _ => ((i % 255) + 1) as u8,
+                })
+                .collect();
+            let flen =
+                frame::encode(FrameHeader::new(kind::TOPIC_SAMPLE, 7), &body, &mut raw).unwrap();
+            let frame_slice = &raw[..flen];
+
+            // Warm up
+            let wlen = encode_frame(frame_slice, &mut wire).unwrap();
+            let _ = rx.push_slice(&wire[..wlen]);
+
+            let t0 = Instant::now();
+            let mut acc = 0_usize;
+            for _ in 0..iters {
+                acc = acc.wrapping_add(encode_frame(black_box(frame_slice), &mut wire).unwrap());
+            }
+            let enc_s = t0.elapsed().as_secs_f64();
+            black_box(acc);
+
+            let t1 = Instant::now();
+            let mut dec_acc = 0_usize;
+            for _ in 0..iters {
+                let (used, res) = rx.push_slice(black_box(&wire[..wlen]));
+                dec_acc = dec_acc.wrapping_add(used);
+                black_box(res.unwrap().unwrap().seq());
+            }
+            let dec_s = t1.elapsed().as_secs_f64();
+            black_box(dec_acc);
+
+            let total_mb = (flen * iters) as f64 / (1024.0 * 1024.0);
+            println!(
+                "{label:12} {size:4}B: encode {:7.1} MiB/s ({:5.2} us/frame) | decode {:7.1} MiB/s ({:5.2} us/frame)",
+                total_mb / enc_s,
+                enc_s * 1e6 / iters as f64,
+                total_mb / dec_s,
+                dec_s * 1e6 / iters as f64,
+            );
+        }
+    }
 }

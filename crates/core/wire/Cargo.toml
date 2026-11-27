@@ -12,13 +12,16 @@ no_std = true
 
 [features]
 default = ["std"]
-# Finds the CPU's CRC instructions at run time.
-std = []
+# Finds the CPU's CRC instructions at run time, and enables word-at-a-time COBS runs.
+std = ["stream-fast"]
 # 256-entry CRC-32C table (1 KiB of flash) instead of the 16-entry nibble table (64 bytes).
 crc-table = []
 # A bare-metal firmware supplies the CRC-32C routine (`orion_wire_crc32c_update`). Only on
 # `target_os = "none"`; on hosted targets it does nothing, so `--all-features` builds link.
 crc-extern = []
+# Word-at-a-time COBS zero-run scan and run copies for high-throughput byte streams (zero extra
+# RAM; opt in on `no_std` for multi-kilobyte frames).
+stream-fast = []
 
 [dependencies]
 orion-types = { path = "../types" }

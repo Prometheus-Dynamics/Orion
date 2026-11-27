@@ -135,9 +135,9 @@ impl<'a> StreamEncoder<'a> {
     pub fn fill(&mut self, out: &mut [u8]) -> usize {
         let mut written = 0;
         while written < out.len() {
-            // A block's data bytes are copied as runs, not one `next` at a time. Hosts only: on a
-            // device the byte path is smaller, and its links are slower than its loop.
-            #[cfg(feature = "std")]
+            // A block's data bytes are copied as runs when `stream-fast` (or `std`) is enabled;
+            // minimal flash-constrained builds keep the smaller byte path.
+            #[cfg(feature = "stream-fast")]
             if self.state == State::Data && self.block_left > 0 {
                 let room = out.get_mut(written..).unwrap_or_default();
                 let take = self.block_left.min(room.len());
@@ -167,9 +167,9 @@ impl<'a> StreamEncoder<'a> {
     /// Starts the next block at `self.pos` and returns its code byte.
     fn start_block(&mut self) -> u8 {
         let len = self.src.len();
-        #[cfg(feature = "std")]
+        #[cfg(feature = "stream-fast")]
         let (run, zero) = self.src.nonzero_run(self.pos, MAX_RUN);
-        #[cfg(not(feature = "std"))]
+        #[cfg(not(feature = "stream-fast"))]
         let (run, zero) = {
             let mut run = 0;
             let mut zero = false;

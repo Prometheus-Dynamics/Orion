@@ -22,6 +22,8 @@ default = []
 embedded-io = ["dep:embedded-io"]
 # Async `embedded-io-async` 0.7 pump/adapter helpers for `SocketDevice`.
 embedded-io-async = ["dep:embedded-io-async"]
+# Word-at-a-time COBS zero-run scan and run copies for high-throughput byte streams.
+stream-fast = ["orion-wire/stream-fast"]
 
 [dependencies]
 embedded-io = { version = "0.7", default-features = false, optional = true }

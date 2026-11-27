@@ -143,21 +143,22 @@ impl<const N: usize> StreamDecoder<N> {
     pub(crate) fn push_slice_status(&mut self, bytes: &[u8]) -> (usize, Status) {
         let mut index = 0;
         while let Some(&byte) = bytes.get(index) {
-            // Inside a block, its data bytes up to the next zero are copied as one run; the code
-            // bytes, delimiters and a full buffer take the byte path. Hosts only, as the
-            // encoder's run copies.
-            #[cfg(feature = "std")]
+            // Inside a block, its data bytes up to the next zero are copied as one run when
+            // `stream-fast` (or `std`) is enabled; minimal flash builds keep the byte path.
+            #[cfg(feature = "stream-fast")]
             if self.block_left > 0 && !self.finished && !self.discarding {
                 let rest = bytes.get(index..).unwrap_or_default();
                 let want = rest.len().min(usize::from(self.block_left));
                 let run = rest.get(..want).unwrap_or_default();
                 let run = run
-                    .get(..run.iter().position(|&b| b == 0).unwrap_or(want))
+                    .get(..super::find_zero(run).unwrap_or(want))
                     .unwrap_or_default();
                 if !run.is_empty()
                     && let Some(to) = self.buf.get_mut(self.len..self.len + run.len())
                 {
-                    to.copy_from_slice(run);
+                    for (d, s) in to.iter_mut().zip(run) {
+                        *d = *s;
+                    }
                     self.len += run.len();
                     // run.len() <= block_left, a u8.
                     self.block_left -= run.len() as u8;
