@@ -46,6 +46,32 @@ mod socket_io;
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
 mod stream_io;
 
+/// Error returned by multi-frame burst helpers (`pump_burst`, `send_burst`).
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurstError<E, U> {
+    /// The underlying port returned an I/O error while writing or flushing.
+    Io(E),
+    /// The caller's frame producer returned an error after flushing any previously written frames.
+    Produce(U),
+}
+
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+impl<E: core::fmt::Display, U: core::fmt::Display> core::fmt::Display for BurstError<E, U> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "burst I/O error: {err}"),
+            Self::Produce(err) => write!(f, "burst producer error: {err}"),
+        }
+    }
+}
+
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+impl<E: core::fmt::Debug + core::fmt::Display, U: core::fmt::Debug + core::fmt::Display>
+    core::error::Error for BurstError<E, U>
+{
+}
+
 pub use link::{DeviceConfig, Event, Link, NAME_MAX, SendError, State};
 pub use orion_msg_session::{RejectReason, Roles};
 pub use orion_wire::{FrameView, INTERFACE_REVISION, SegmentMtu};

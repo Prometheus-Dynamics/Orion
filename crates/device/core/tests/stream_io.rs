@@ -32,7 +32,7 @@ fn welcome_bytes(seq: u16, max_frame: u32) -> Vec<u8> {
 }
 
 fn decode_all_cobs(mut wire: &[u8]) -> Vec<(u8, Vec<u8>)> {
-    let mut rx = StreamDecoder::<1024>::new();
+    let mut rx = Box::new(StreamDecoder::<4200>::new());
     let mut frames = Vec::new();
     while !wire.is_empty() {
         let (used, res) = rx.push_slice(wire);
@@ -321,6 +321,115 @@ mod blocking_tests {
         });
         assert_eq!(port.device().link.state(), State::Connected);
         assert!(port.port_mut().tx_bytes > 0);
+    }
+
+    #[test]
+    fn stream_port_pump_burst_and_until_idle() {
+        use orion_device_core::BurstError;
+
+        let mut port = StreamPort::<MockSerial, 256, 4200, 16>::new(
+            MockSerial {
+                max_read: Some(16),
+                ..MockSerial::default()
+            },
+            "sb",
+        );
+        port.poll_and_write(0, |_, _| {}).expect("hello");
+        port.port_mut().take_tx();
+        port.port_mut().push_rx(&welcome_bytes(1, 8192));
+        port.pump_until_idle(|_, _| {}).expect("welcome");
+        port.poll_and_write(1, |_, _| {}).expect("ping");
+        port.port_mut().take_tx();
+        port.port_mut().flushes = 0;
+
+        // Pre-stage a frame to prove `pump_burst` drains it before calling `produce`.
+        port.link()
+            .send_with(kind::TOPIC_SAMPLE, |out| {
+                out[..4].copy_from_slice(b"PREV");
+                Some(4)
+            })
+            .expect("pre-stage");
+
+        let mut idx = 0_usize;
+        let wrote = port
+            .pump_burst(|link| -> Result<bool, &'static str> {
+                if idx == 15 {
+                    return Ok(false);
+                }
+                link.send_with(kind::TOPIC_SAMPLE, |out| {
+                    out[0] = idx as u8;
+                    for (j, slot) in out[1..4096].iter_mut().enumerate() {
+                        *slot = if j % 16 == 0 { 0 } else { 0x5A };
+                    }
+                    Some(4096)
+                })
+                .expect("link free");
+                idx += 1;
+                Ok(true)
+            })
+            .expect("burst");
+        assert!(wrote > 15 * 4096);
+        assert_eq!(port.port_mut().flushes, 1);
+        let frames = decode_all_cobs(&port.port_mut().take_tx());
+        assert_eq!(frames.len(), 16);
+        assert_eq!(frames[0].1, b"PREV");
+        for i in 0..15 {
+            assert_eq!((frames[1 + i].1.len(), frames[1 + i].1[0]), (4096, i as u8));
+        }
+
+        // Error mid-burst still flushes completed frames.
+        port.port_mut().flushes = 0;
+        let mut step = 0_u8;
+        let err = port
+            .pump_burst(|link| -> Result<bool, &'static str> {
+                if step == 3 {
+                    return Err("halt");
+                }
+                link.send_with(kind::TOPIC_SAMPLE, |out| {
+                    out[0] = step;
+                    Some(1)
+                })
+                .expect("stage");
+                step += 1;
+                Ok(true)
+            })
+            .expect_err("err");
+        assert_eq!(err, BurstError::Produce("halt"));
+        assert_eq!(port.port_mut().flushes, 1);
+        assert_eq!(decode_all_cobs(&port.port_mut().take_tx()).len(), 3);
+
+        // Push 3 distinct COBS frames; small `max_read` delivers them across reads so
+        // `pump_until_idle` drains replies in between without `SendError::Busy`.
+        port.port_mut().flushes = 0;
+        for seq in 1..=3_u16 {
+            let (mut raw, mut cobs) = ([0_u8; 32], [0_u8; 40]);
+            let n = orion_wire::frame::encode(
+                orion_wire::FrameHeader::new(kind::TOPIC_DEMAND, seq),
+                &[seq as u8],
+                &mut raw,
+            )
+            .expect("encode");
+            let clen = encode_frame(&raw[..n], &mut cobs).expect("cobs");
+            port.port_mut().push_rx(&cobs[..clen]);
+        }
+        let mut handled = 0_usize;
+        let (rx, tx) = port
+            .pump_until_idle(|link, frame| {
+                handled += 1;
+                let tag = frame.payload()[0];
+                link.send_with(kind::TOPIC_SAMPLE, |out| {
+                    out[0] = tag;
+                    Some(1)
+                })
+                .expect("link drained between frames");
+            })
+            .expect("pump_until_idle");
+        assert!(rx > 0 && tx > 0 && handled == 3 && port.port_mut().flushes == 1);
+        let replies = decode_all_cobs(&port.port_mut().take_tx());
+        assert_eq!(
+            replies.iter().map(|(_, p)| p[0]).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
     }
 
     #[test]
@@ -653,6 +762,26 @@ mod async_tests {
             block_on(port.read_once(|_, _| panic!("session frame"))).expect("ok");
         }
         assert_eq!(port.next_event(), Some(Event::Connected { session: 11 }));
+
+        // Pipelined 15-frame burst flushes once.
+        port.port_mut().0.take_tx();
+        port.port_mut().0.flushes = 0;
+        let mut i = 0_u8;
+        block_on(port.send_burst(|link| -> Result<bool, ()> {
+            if i == 15 {
+                return Ok(false);
+            }
+            link.send_with(kind::TOPIC_SAMPLE, |out| {
+                out[0] = i;
+                Some(1)
+            })
+            .expect("stage");
+            i += 1;
+            Ok(true)
+        }))
+        .expect("burst");
+        assert_eq!(port.port_mut().0.flushes, 1);
+        assert_eq!(decode_all_cobs(&port.port_mut().0.take_tx()).len(), 15);
 
         // EOF surfaces as `StreamIoError::Closed`.
         assert_eq!(

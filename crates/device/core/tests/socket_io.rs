@@ -407,6 +407,138 @@ mod blocking_tests {
             tx_calls_per_frame,
         );
     }
+
+    #[test]
+    fn socket_port_pump_burst_pipelines_15_chunks_with_single_flush_and_handles_errors() {
+        use orion_device_core::BurstError;
+
+        let mut port = SocketPort::<MockSocket, 256, 4200>::client(MockSocket::default(), "burst");
+        port.poll_and_write(0, |_, _| {}).expect("preamble");
+        port.socket_mut().take_tx();
+        port.socket_mut().push_rx(&[0x00]);
+        port.socket_mut().push_rx(&encode_socket(
+            &Welcome {
+                node: "host".parse().expect("name"),
+                session: 9,
+                heartbeat_ms: 500,
+                max_frame: 8192,
+                revision: 1,
+                idle_ms: 0,
+                level: orion_wire::INTERFACE_LEVEL,
+            },
+            1,
+        ));
+        port.pump_read(|_, _| {}).expect("welcome");
+        port.poll_and_write(1, |_, _| {}).expect("hello/ping");
+        port.socket_mut().take_tx();
+        port.socket_mut().flushes = 0;
+
+        // Pre-stage a frame so `pump_burst` must drain it first before `produce` runs.
+        port.link()
+            .send_with(kind::TOPIC_SAMPLE, |out| {
+                out[..4].copy_from_slice(b"PREV");
+                Some(4)
+            })
+            .expect("pre-stage");
+
+        let mut idx = 0_usize;
+        let wrote = port
+            .pump_burst(|link| -> Result<bool, &'static str> {
+                if idx == 15 {
+                    return Ok(false);
+                }
+                link.send_with(kind::TOPIC_SAMPLE, |out| {
+                    out[0] = idx as u8;
+                    out[1..4096].fill(0xA5);
+                    Some(4096)
+                })
+                .expect("link must be free");
+                idx += 1;
+                Ok(true)
+            })
+            .expect("burst ok");
+        assert!(wrote > 15 * 4096);
+        assert_eq!(port.socket_mut().flushes, 1, "single flush for 16 frames");
+        let frames = parse_all(&port.socket_mut().take_tx(), 4200);
+        assert_eq!(frames.len(), 16);
+        assert_eq!(frames[0].1, b"PREV");
+        for i in 0..15 {
+            assert_eq!(frames[1 + i].1.len(), 4096);
+            assert_eq!(frames[1 + i].1[0], i as u8);
+        }
+
+        // Producer error mid-burst still flushes already-written chunks.
+        port.socket_mut().flushes = 0;
+        let mut step = 0_usize;
+        let err = port
+            .pump_burst(|link| -> Result<bool, &'static str> {
+                if step == 2 {
+                    return Err("boom");
+                }
+                link.send_with(kind::TOPIC_SAMPLE, |out| {
+                    out[0] = step as u8;
+                    Some(1)
+                })
+                .expect("stage");
+                step += 1;
+                Ok(true)
+            })
+            .expect_err("producer err");
+        assert_eq!(err, BurstError::Produce("boom"));
+        assert_eq!(port.socket_mut().flushes, 1);
+        assert_eq!(parse_all(&port.socket_mut().take_tx(), 4200).len(), 2);
+    }
+
+    #[test]
+    fn socket_port_pump_until_idle_replies_to_back_to_back_frames() {
+        let mut port = SocketPort::<MockSocket, 256, 256>::client(MockSocket::default(), "idle");
+        port.poll_and_write(0, |_, _| {}).expect("preamble");
+        port.socket_mut().take_tx();
+        port.socket_mut().push_rx(&[0x00]);
+        port.socket_mut().push_rx(&welcome_bytes(1));
+        port.pump_until_idle(|_, _| {}).expect("handshake");
+        port.poll_and_write(1, |_, _| {}).expect("ping");
+        port.socket_mut().take_tx();
+        port.socket_mut().flushes = 0;
+
+        // Enqueue 4 back-to-back host requests; each handler stages a reply on `link`.
+        // Without draining TX between reads, frame #2 would fail with `SendError::Busy`.
+        for seq in 1..=4_u16 {
+            let mut raw = [0_u8; 32];
+            let n = orion_wire::frame::encode(
+                orion_wire::FrameHeader::new(kind::TOPIC_DEMAND, seq),
+                &[seq as u8],
+                &mut raw,
+            )
+            .expect("encode");
+            let mut framed = Vec::new();
+            framed.extend_from_slice(&(n as u32).to_le_bytes());
+            framed.extend_from_slice(&raw[..n]);
+            port.socket_mut().push_rx(&framed);
+        }
+
+        let mut handled = 0_usize;
+        let (rx, tx) = port
+            .pump_until_idle(|link, frame| {
+                handled += 1;
+                let tag = frame.payload()[0];
+                link.send_with(kind::TOPIC_SAMPLE, |out| {
+                    out[0] = tag;
+                    Some(1)
+                })
+                .expect("link drained between frames");
+            })
+            .expect("pump_until_idle");
+        assert!(rx > 0 && tx > 0);
+        assert_eq!(handled, 4);
+        assert_eq!(port.socket_mut().flushes, 1);
+        let replies = parse_all(&port.socket_mut().take_tx(), 256);
+        assert_eq!(replies.len(), 4);
+        assert_eq!(
+            replies.iter().map(|(_, p)| p[0]).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+    }
 }
 
 #[cfg(feature = "embedded-io-async")]
@@ -504,5 +636,38 @@ mod async_tests {
             block_on(port.read_once(|_, _| {})),
             Err(SocketIoError::Closed)
         );
+    }
+
+    #[test]
+    fn async_socket_port_send_burst_flushes_once() {
+        let mut port =
+            AsyncSocketPort::<AsyncMock, 256, 512>::client(AsyncMock(MockSocket::default()), "ab");
+        block_on(port.poll_and_flush(0, |_, _| {})).expect("preamble");
+        port.socket_mut().0.take_tx();
+        port.socket_mut().0.push_rx(&[0x00]);
+        port.socket_mut().0.push_rx(&welcome_bytes(1));
+        while !port.socket_mut().0.rx.is_empty() {
+            block_on(port.read_once(|_, _| {})).expect("rx");
+        }
+        block_on(port.flush_tx()).expect("hello");
+        port.socket_mut().0.take_tx();
+        port.socket_mut().0.flushes = 0;
+
+        let mut i = 0_u8;
+        block_on(port.send_burst(|link| -> Result<bool, ()> {
+            if i == 15 {
+                return Ok(false);
+            }
+            link.send_with(kind::TOPIC_SAMPLE, |out| {
+                out[0] = i;
+                Some(1)
+            })
+            .expect("stage");
+            i += 1;
+            Ok(true)
+        }))
+        .expect("burst");
+        assert_eq!(port.socket_mut().0.flushes, 1);
+        assert_eq!(parse_all(&port.socket_mut().0.take_tx(), 512).len(), 15);
     }
 }

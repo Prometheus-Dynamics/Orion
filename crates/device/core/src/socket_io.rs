@@ -11,7 +11,11 @@ use orion_wire::FrameView;
 use orion_wire::socket::LENGTH_LEN;
 
 use crate::socket::{RxTarget, TxPhase};
-use crate::{DeviceConfig, Event, Link, PLAIN_PREAMBLE, SocketDevice, SocketError};
+use crate::{BurstError, DeviceConfig, Event, Link, PLAIN_PREAMBLE, SocketDevice, SocketError};
+
+/// Maximum RX iterations per `pump_until_idle` call so a peer flood cannot starve the main loop.
+#[cfg(feature = "embedded-io")]
+const MAX_IDLE_ROUNDS: usize = 32;
 
 /// Error returned by [`SocketDevice`] / [`SocketPort`] / [`AsyncSocketPort`] I/O helpers.
 ///
@@ -49,11 +53,49 @@ mod blocking {
     use embedded_io::{Read, ReadReady, Write};
 
     use super::{
-        DeviceConfig, Event, FrameView, LENGTH_LEN, Link, PLAIN_PREAMBLE, RxTarget, SocketDevice,
-        SocketIoError, TxPhase,
+        BurstError, DeviceConfig, Event, FrameView, LENGTH_LEN, Link, MAX_IDLE_ROUNDS,
+        PLAIN_PREAMBLE, RxTarget, SocketDevice, SocketIoError, TxPhase,
     };
 
     impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
+        fn read_one_ready<R>(
+            &mut self,
+            reader: &mut R,
+            up: &mut impl FnMut(&mut Link<TX>, &FrameView<'_>),
+        ) -> Result<usize, SocketIoError<R::Error>>
+        where
+            R: Read,
+        {
+            match self.next_rx_target().map_err(SocketIoError::Protocol)? {
+                RxTarget::Preamble => {
+                    let mut status = [0_u8; 1];
+                    let n = reader.read(&mut status).map_err(SocketIoError::Io)?;
+                    if n == 0 {
+                        return Err(SocketIoError::Closed);
+                    }
+                    self.finish_rx_preamble(status[0])
+                        .map_err(SocketIoError::Protocol)?;
+                    Ok(n)
+                }
+                RxTarget::Prefix(dst) => {
+                    let n = reader.read(dst).map_err(SocketIoError::Io)?;
+                    if n == 0 {
+                        return Err(SocketIoError::Closed);
+                    }
+                    self.finish_rx_prefix(n).map_err(SocketIoError::Protocol)?;
+                    Ok(n)
+                }
+                RxTarget::Body(dst) => {
+                    let n = reader.read(dst).map_err(SocketIoError::Io)?;
+                    if n == 0 {
+                        return Err(SocketIoError::Closed);
+                    }
+                    self.finish_rx_body(n, up);
+                    Ok(n)
+                }
+            }
+        }
+
         /// Reads all currently-ready bytes directly into this device's internal prefix and
         /// frame buffers (zero stack bounce buffer, zero double-copy), dispatching complete
         /// non-session frames to `up`.
@@ -74,45 +116,21 @@ mod blocking {
         {
             let mut total = 0;
             while reader.read_ready().map_err(SocketIoError::Io)? {
-                match self.next_rx_target().map_err(SocketIoError::Protocol)? {
-                    RxTarget::Preamble => {
-                        let mut status = [0_u8; 1];
-                        let n = reader.read(&mut status).map_err(SocketIoError::Io)?;
-                        if n == 0 {
-                            return Err(SocketIoError::Closed);
-                        }
-                        total += n;
-                        self.finish_rx_preamble(status[0])
-                            .map_err(SocketIoError::Protocol)?;
-                    }
-                    RxTarget::Prefix(dst) => {
-                        let n = reader.read(dst).map_err(SocketIoError::Io)?;
-                        if n == 0 {
-                            return Err(SocketIoError::Closed);
-                        }
-                        total += n;
-                        self.finish_rx_prefix(n).map_err(SocketIoError::Protocol)?;
-                    }
-                    RxTarget::Body(dst) => {
-                        let n = reader.read(dst).map_err(SocketIoError::Io)?;
-                        if n == 0 {
-                            return Err(SocketIoError::Closed);
-                        }
-                        total += n;
-                        self.finish_rx_body(n, &mut up);
-                    }
-                }
+                total += self.read_one_ready(reader, &mut up)?;
             }
             Ok(total)
         }
 
         /// Writes all queued preamble and frame bytes directly from this device's internal
-        /// buffers to `writer` (zero stack bounce buffer, zero double-copy) and flushes it.
+        /// buffers to `writer` without calling `writer.flush()`.
+        ///
+        /// Use this inside multi-frame loops and call `writer.flush()` once at the end, or use
+        /// [`SocketDevice::pump_burst`].
         ///
         /// # Errors
         ///
         /// Any error returned by `writer`.
-        pub fn pump_write<W>(&mut self, writer: &mut W) -> Result<usize, W::Error>
+        pub fn write_pending<W>(&mut self, writer: &mut W) -> Result<usize, W::Error>
         where
             W: Write,
         {
@@ -121,7 +139,6 @@ mod blocking {
                 TxPhase::Preamble(sent) => {
                     let rest = PLAIN_PREAMBLE.get(sent..).unwrap_or_default();
                     writer.write_all(rest)?;
-                    writer.flush()?;
                     self.mark_preamble_sent();
                     Ok(rest.len())
                 }
@@ -140,12 +157,97 @@ mod blocking {
                         }
                         self.link.socket_tx_done(own);
                     }
-                    if total > 0 {
-                        writer.flush()?;
-                    }
                     Ok(total)
                 }
             }
+        }
+
+        /// Writes all queued preamble and frame bytes directly from this device's internal
+        /// buffers to `writer` (zero stack bounce buffer, zero double-copy) and flushes it.
+        ///
+        /// # Errors
+        ///
+        /// Any error returned by `writer`.
+        pub fn pump_write<W>(&mut self, writer: &mut W) -> Result<usize, W::Error>
+        where
+            W: Write,
+        {
+            let total = self.write_pending(writer)?;
+            if total > 0 {
+                writer.flush()?;
+            }
+            Ok(total)
+        }
+
+        /// Pipelines a burst of outbound frames over `writer` with a single `flush()` at the end.
+        ///
+        /// Drains any already-queued frame first so `link.is_free()` holds before the first
+        /// `produce` call, then calls `produce(&mut self.link)` until it returns `Ok(false)`,
+        /// writing each staged frame immediately without intermediate flushes. If `produce`
+        /// returns `Err(u)`, any bytes already written are flushed before returning
+        /// [`BurstError::Produce`].
+        ///
+        /// # Errors
+        ///
+        /// [`BurstError::Io`] on write/flush failure, or [`BurstError::Produce`] if `produce` fails.
+        pub fn pump_burst<W, U>(
+            &mut self,
+            writer: &mut W,
+            mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        ) -> Result<usize, BurstError<W::Error, U>>
+        where
+            W: Write,
+        {
+            let mut total = self.write_pending(writer).map_err(BurstError::Io)?;
+            loop {
+                match produce(&mut self.link) {
+                    Ok(true) => {
+                        total += self.write_pending(writer).map_err(BurstError::Io)?;
+                    }
+                    Ok(false) => break,
+                    Err(err) => {
+                        if total > 0 {
+                            writer.flush().map_err(BurstError::Io)?;
+                        }
+                        return Err(BurstError::Produce(err));
+                    }
+                }
+            }
+            if total > 0 {
+                writer.flush().map_err(BurstError::Io)?;
+            }
+            Ok(total)
+        }
+
+        /// Drains queued TX, then pumps ready RX and any replies queued by `up` until idle
+        /// (bounded to avoid starving the main loop), flushing `socket` once at the end.
+        ///
+        /// Returns `(rx_bytes, tx_bytes)`.
+        ///
+        /// # Errors
+        ///
+        /// [`SocketIoError::Io`], [`SocketIoError::Closed`], or [`SocketIoError::Protocol`].
+        pub fn pump_until_idle<S>(
+            &mut self,
+            socket: &mut S,
+            mut up: impl FnMut(&mut Link<TX>, &FrameView<'_>),
+        ) -> Result<(usize, usize), SocketIoError<S::Error>>
+        where
+            S: Read + ReadReady + Write,
+        {
+            let mut rx_total = 0;
+            let mut tx_total = self.write_pending(socket).map_err(SocketIoError::Io)?;
+            for _ in 0..MAX_IDLE_ROUNDS {
+                if !socket.read_ready().map_err(SocketIoError::Io)? {
+                    break;
+                }
+                rx_total += self.read_one_ready(socket, &mut up)?;
+                tx_total += self.write_pending(socket).map_err(SocketIoError::Io)?;
+            }
+            if tx_total > 0 {
+                socket.flush().map_err(SocketIoError::Io)?;
+            }
+            Ok((rx_total, tx_total))
         }
 
         /// Polls the session and `on_poll` at `now_ms`, then writes all queued preamble and frame
@@ -268,6 +370,15 @@ mod blocking {
     }
 
     impl<S: Write, const RX: usize, const TX: usize> SocketPort<S, RX, TX> {
+        /// Writes all queued outbound preamble and frame bytes directly without flushing.
+        ///
+        /// # Errors
+        ///
+        /// Any error returned by the socket.
+        pub fn write_pending(&mut self) -> Result<usize, S::Error> {
+            self.device.write_pending(&mut self.socket)
+        }
+
         /// Flushes all queued outbound preamble and frame bytes directly to the socket.
         ///
         /// # Errors
@@ -275,6 +386,19 @@ mod blocking {
         /// Any error returned by the socket.
         pub fn pump_write(&mut self) -> Result<usize, S::Error> {
             self.device.pump_write(&mut self.socket)
+        }
+
+        /// Pipelines a multi-frame burst produced by `produce` over the socket with a single
+        /// `flush()` at the end. See [`SocketDevice::pump_burst`].
+        ///
+        /// # Errors
+        ///
+        /// [`BurstError::Io`] or [`BurstError::Produce`].
+        pub fn pump_burst<U>(
+            &mut self,
+            produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        ) -> Result<usize, BurstError<S::Error, U>> {
+            self.device.pump_burst(&mut self.socket, produce)
         }
 
         /// Polls the session and `on_poll` at `now_ms`, then flushes all queued outbound bytes.
@@ -291,6 +415,21 @@ mod blocking {
                 .poll_and_write(&mut self.socket, now_ms, on_poll)
         }
     }
+
+    impl<S: Read + ReadReady + Write, const RX: usize, const TX: usize> SocketPort<S, RX, TX> {
+        /// Drains pending TX and ready RX (including replies staged by `on_frame`) until idle,
+        /// flushing once at the end. Returns `(rx_bytes, tx_bytes)`.
+        ///
+        /// # Errors
+        ///
+        /// [`SocketIoError::Io`], [`SocketIoError::Closed`], or [`SocketIoError::Protocol`].
+        pub fn pump_until_idle(
+            &mut self,
+            on_frame: impl FnMut(&mut Link<TX>, &FrameView<'_>),
+        ) -> Result<(usize, usize), SocketIoError<S::Error>> {
+            self.device.pump_until_idle(&mut self.socket, on_frame)
+        }
+    }
 }
 
 #[cfg(feature = "embedded-io-async")]
@@ -298,8 +437,8 @@ mod asynchronous {
     use embedded_io_async::{Read, Write};
 
     use super::{
-        DeviceConfig, Event, FrameView, LENGTH_LEN, Link, PLAIN_PREAMBLE, RxTarget, SocketDevice,
-        SocketIoError, TxPhase,
+        BurstError, DeviceConfig, Event, FrameView, LENGTH_LEN, Link, PLAIN_PREAMBLE, RxTarget,
+        SocketDevice, SocketIoError, TxPhase,
     };
 
     impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
@@ -351,12 +490,12 @@ mod asynchronous {
         }
 
         /// Writes all queued preamble and frame bytes directly from this device's internal
-        /// buffers to `writer` (zero stack bounce buffer, zero double-copy) and flushes it.
+        /// buffers to `writer` without awaiting `writer.flush()`.
         ///
         /// # Errors
         ///
         /// Any error returned by `writer`.
-        pub async fn flush_tx_async<W>(&mut self, writer: &mut W) -> Result<usize, W::Error>
+        pub async fn write_pending_async<W>(&mut self, writer: &mut W) -> Result<usize, W::Error>
         where
             W: Write,
         {
@@ -365,7 +504,6 @@ mod asynchronous {
                 TxPhase::Preamble(sent) => {
                     let rest = PLAIN_PREAMBLE.get(sent..).unwrap_or_default();
                     writer.write_all(rest).await?;
-                    writer.flush().await?;
                     self.mark_preamble_sent();
                     Ok(rest.len())
                 }
@@ -384,12 +522,67 @@ mod asynchronous {
                         }
                         self.link.socket_tx_done(own);
                     }
-                    if total > 0 {
-                        writer.flush().await?;
-                    }
                     Ok(total)
                 }
             }
+        }
+
+        /// Writes all queued preamble and frame bytes directly from this device's internal
+        /// buffers to `writer` (zero stack bounce buffer, zero double-copy) and flushes it.
+        ///
+        /// # Errors
+        ///
+        /// Any error returned by `writer`.
+        pub async fn flush_tx_async<W>(&mut self, writer: &mut W) -> Result<usize, W::Error>
+        where
+            W: Write,
+        {
+            let total = self.write_pending_async(writer).await?;
+            if total > 0 {
+                writer.flush().await?;
+            }
+            Ok(total)
+        }
+
+        /// Pipelines a burst of outbound frames over an async `writer` with a single
+        /// `writer.flush().await` at the end, avoiding per-chunk flush/RTT stalls.
+        ///
+        /// # Errors
+        ///
+        /// [`BurstError::Io`] or [`BurstError::Produce`].
+        pub async fn send_burst_async<W, U>(
+            &mut self,
+            writer: &mut W,
+            mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        ) -> Result<usize, BurstError<W::Error, U>>
+        where
+            W: Write,
+        {
+            let mut total = self
+                .write_pending_async(writer)
+                .await
+                .map_err(BurstError::Io)?;
+            loop {
+                match produce(&mut self.link) {
+                    Ok(true) => {
+                        total += self
+                            .write_pending_async(writer)
+                            .await
+                            .map_err(BurstError::Io)?;
+                    }
+                    Ok(false) => break,
+                    Err(err) => {
+                        if total > 0 {
+                            writer.flush().await.map_err(BurstError::Io)?;
+                        }
+                        return Err(BurstError::Produce(err));
+                    }
+                }
+            }
+            if total > 0 {
+                writer.flush().await.map_err(BurstError::Io)?;
+            }
+            Ok(total)
         }
     }
 
@@ -485,6 +678,15 @@ mod asynchronous {
             self.device.read_once_async(&mut self.socket, up).await
         }
 
+        /// Writes all queued outbound preamble and frame bytes directly without flushing.
+        ///
+        /// # Errors
+        ///
+        /// Any error returned by the socket.
+        pub async fn write_pending(&mut self) -> Result<usize, S::Error> {
+            self.device.write_pending_async(&mut self.socket).await
+        }
+
         /// Flushes all queued outbound preamble and frame bytes directly to the socket.
         ///
         /// # Errors
@@ -492,6 +694,21 @@ mod asynchronous {
         /// Any error returned by the socket.
         pub async fn flush_tx(&mut self) -> Result<usize, S::Error> {
             self.device.flush_tx_async(&mut self.socket).await
+        }
+
+        /// Pipelines a multi-frame burst produced by `produce` over the async socket with a
+        /// single `flush().await` at the end. See [`SocketDevice::send_burst_async`].
+        ///
+        /// # Errors
+        ///
+        /// [`BurstError::Io`] or [`BurstError::Produce`].
+        pub async fn send_burst<U>(
+            &mut self,
+            produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        ) -> Result<usize, BurstError<S::Error, U>> {
+            self.device
+                .send_burst_async(&mut self.socket, produce)
+                .await
         }
 
         /// Polls the session and `on_poll` at `now_ms`, then flushes all queued outbound bytes.
