@@ -1571,6 +1571,7 @@ dependencies = [
 name = "orion-device-tests"
 version = "1.0.1-dev"
 dependencies = [
+ "embedded-io 0.7.1",
  "orion",
  "orion-audit",
  "orion-config",

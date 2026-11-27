@@ -14,11 +14,12 @@ publish = false
 test = false
 
 [dev-dependencies]
+embedded-io = { version = "0.7", default-features = false }
 orion = { path = "../../client/orion", features = ["provider", "files"] }
 orion-audit = { path = "../../node/audit" }
 orion-config = { path = "../../core/config" }
 orion-device-actions = { path = "../../device/actions" }
-orion-device-core = { path = "../../device/core" }
+orion-device-core = { path = "../../device/core", features = ["embedded-io"] }
 orion-device-firmware = { path = "../../device/firmware" }
 orion-device-topics = { path = "../../device/topics" }
 orion-msg-files = { path = "../../core/msg-files" }
