@@ -6,6 +6,7 @@
 pub mod autonomy;
 pub mod delta;
 pub mod motion_soak;
+pub mod power_soak;
 
 use std::fmt;
 use std::fs::File;
