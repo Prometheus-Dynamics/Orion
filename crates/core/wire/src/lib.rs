@@ -15,6 +15,7 @@ pub mod batch;
 pub mod body;
 pub mod clock;
 mod crc;
+pub mod events;
 pub mod frame;
 pub mod health;
 pub mod identity;
@@ -33,6 +34,11 @@ pub use clock::{
     SyncRequest, SyncSample, ns_to_us_i64, ns_to_us_u64,
 };
 pub use crc::{Crc32c, crc32c};
+pub use events::{
+    EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,
+    EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
+    event_severity, event_subsystem,
+};
 pub use frame::{
     CRC_LEN, FRAME_OVERHEAD, FrameError, FrameHeader, FrameView, HEADER_LEN, INTERFACE_LEVEL,
     INTERFACE_REVISION, OUTBOX_BYTES, PROTOCOL_VERSION, frame_len, seq_newer,
