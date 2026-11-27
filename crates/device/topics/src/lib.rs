@@ -343,6 +343,105 @@ impl<const N: usize> Topics<N> {
         .map_err(PublishError::Link)
     }
 
+    /// Publishes a sample of known total payload length `total_len` whose bytes come from the
+    /// iterator `slices`, copied straight into the link's send buffer in one pass with no
+    /// scratch buffer and no intermediate copy.
+    ///
+    /// Fails with [`SendError::TooLarge`] without sending anything if `total_len` exceeds the
+    /// link's frame capacity or if the bytes yielded by `slices` do not total exactly
+    /// `total_len`.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_iter_len<'a, const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        (time_ns, flags): (u64, SampleFlags),
+        total_len: usize,
+        slices: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<u16, PublishError> {
+        self.publish_bytes_flagged_with(link, topic, field, (time_ns, flags), total_len, |dst| {
+            let mut at = 0_usize;
+            for part in slices {
+                let end = at.checked_add(part.len())?;
+                // Same length by construction; zip avoids slice_len_mismatch panic formatting.
+                for (to, from) in dst.get_mut(at..end)?.iter_mut().zip(part) {
+                    *to = *from;
+                }
+                at = end;
+            }
+            (at == total_len).then_some(())
+        })
+    }
+
+    /// Publishes a sample whose payload is `header` followed by the byte slices yielded by
+    /// `slices`, copied straight into the link's send buffer with no scratch buffer and no
+    /// intermediate copy.
+    ///
+    /// Ideal for non-contiguous or strided data slices yielded by an iterator without
+    /// materializing a contiguous staging buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_slices<'a, const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        header: &[u8],
+        slices: impl IntoIterator<Item = &'a [u8]> + Clone,
+    ) -> Result<u16, PublishError> {
+        self.publish_slices_flagged(
+            link,
+            topic,
+            field,
+            (time_ns, SampleFlags::NONE),
+            header,
+            slices,
+        )
+    }
+
+    /// As [`Topics::publish_slices`], with [`SampleFlags`].
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_slices_flagged<'a, const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        (time_ns, flags): (u64, SampleFlags),
+        header: &[u8],
+        slices: impl IntoIterator<Item = &'a [u8]> + Clone,
+    ) -> Result<u16, PublishError> {
+        let mut total = header.len();
+        for part in slices.clone() {
+            total = total
+                .checked_add(part.len())
+                .ok_or(PublishError::Link(SendError::TooLarge))?;
+        }
+        self.publish_bytes_flagged_with(link, topic, field, (time_ns, flags), total, |dst| {
+            let mut at = header.len();
+            for (to, from) in dst.get_mut(..at)?.iter_mut().zip(header) {
+                *to = *from;
+            }
+            for part in slices {
+                let end = at.checked_add(part.len())?;
+                for (to, from) in dst.get_mut(at..end)?.iter_mut().zip(part) {
+                    *to = *from;
+                }
+                at = end;
+            }
+            (at == total).then_some(())
+        })
+    }
+
     /// Publishes a sample whose payload is the concatenation of `parts`, copied directly into
     /// the link's send buffer in one pass with no scratch buffer and no bounce copy.
     ///
@@ -380,18 +479,14 @@ impl<const N: usize> Topics<N> {
                 .checked_add(part.len())
                 .ok_or(PublishError::Link(SendError::TooLarge))?;
         }
-        self.publish_bytes_flagged_with(link, topic, field, (time_ns, flags), total, |dst| {
-            let mut at = 0;
-            for part in parts {
-                let end = at + part.len();
-                // Same length by construction; zip avoids slice_len_mismatch panic formatting.
-                for (to, from) in dst.get_mut(at..end)?.iter_mut().zip(*part) {
-                    *to = *from;
-                }
-                at = end;
-            }
-            Some(())
-        })
+        self.publish_iter_len(
+            link,
+            topic,
+            field,
+            (time_ns, flags),
+            total,
+            parts.iter().copied(),
+        )
     }
 
     /// Publishes `payload` as it is, copied directly into the link's send buffer in one pass.

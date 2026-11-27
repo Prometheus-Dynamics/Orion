@@ -368,6 +368,143 @@ fn scatter_gather_parts_and_in_place_bytes_match_wire_format_with_zero_allocs() 
 }
 
 #[test]
+fn publish_slices_and_iter_len_gather_strided_slices_zero_alloc() {
+    #[derive(Clone)]
+    struct StridedSlices<'a> {
+        buf: &'a [u8],
+        stride: usize,
+        width: usize,
+        row: usize,
+        rows: usize,
+    }
+
+    impl<'a> Iterator for StridedSlices<'a> {
+        type Item = &'a [u8];
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.row >= self.rows {
+                return None;
+            }
+            let start = self.row * self.stride;
+            self.row += 1;
+            Some(&self.buf[start..start + self.width])
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let rem = self.rows - self.row;
+            (rem, Some(rem))
+        }
+    }
+
+    impl ExactSizeIterator for StridedSlices<'_> {}
+
+    static BINARY: [TopicSpec; 1] = [TopicSpec {
+        name: "strided",
+        fields: &[Field::new("chunk", FieldType::Bytes, "")],
+        history: 2,
+        expiry_ms: 0,
+        max_payload: 512,
+    }];
+
+    let mut rig: Rig<Topics<1>, 512, 512> = Rig::new(
+        Topics::new(&BINARY),
+        Drive {
+            poll: |t, l, now| t.poll(l, now),
+            handle: |t, _, f| format!("{:?}", t.handle(f)),
+        },
+    );
+    let seq = rig.drain()[0].seq();
+    rig.send(&Opened {
+        request_seq: seq,
+        handle: 88,
+        shared_memory: false,
+        ring_bytes: 0,
+    });
+
+    // 4 rows of 16 bytes inside a stride-32 source buffer (simulating a sub-window crop).
+    let mut backing = [0_u8; 4 * 32];
+    for (i, b) in backing.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+    }
+    let header = [0xAA_u8; 40];
+    let rows = StridedSlices {
+        buf: &backing,
+        stride: 32,
+        width: 16,
+        row: 0,
+        rows: 4,
+    };
+    let mut expected = Vec::from(header);
+    for row in rows.clone() {
+        expected.extend_from_slice(row);
+    }
+
+    // 1. `publish_slices` gathers header + strided rows directly into TX buffer.
+    rig.layer
+        .publish_slices(&mut rig.device.link, 0, 0, 1_234, &header, rows.clone())
+        .expect("publish_slices");
+    let sent = rig.drain();
+    assert_eq!(sent.len(), 1);
+    let got: Sample<'_> = sent[0].body();
+    assert_eq!((got.handle, got.field, got.time.as_nanos()), (88, 0, 1_234));
+    assert_eq!(got.payload.0, expected.as_slice());
+
+    // 2. `publish_iter_len` single-pass with explicit length + flags.
+    rig.layer
+        .publish_iter_len(
+            &mut rig.device.link,
+            0,
+            0,
+            (2_345, SampleFlags::OTHERS_DEPEND),
+            expected.len(),
+            core::iter::once(header.as_slice()).chain(rows.clone()),
+        )
+        .expect("publish_iter_len");
+    let sent = rig.drain();
+    assert_eq!(sent.len(), 1);
+    let got: Sample<'_> = sent[0].body();
+    assert_eq!(got.flags, SampleFlags::OTHERS_DEPEND);
+    assert_eq!(got.payload.0, expected.as_slice());
+
+    // 3. Mismatched `total_len` (too short or too long) aborts without sending anything.
+    assert_eq!(
+        rig.layer.publish_iter_len(
+            &mut rig.device.link,
+            0,
+            0,
+            (3_000, SampleFlags::NONE),
+            expected.len() - 1,
+            core::iter::once(header.as_slice()).chain(rows.clone()),
+        ),
+        Err(PublishError::Link(SendError::TooLarge))
+    );
+    assert_eq!(
+        rig.layer.publish_iter_len(
+            &mut rig.device.link,
+            0,
+            0,
+            (3_001, SampleFlags::NONE),
+            expected.len() + 1,
+            core::iter::once(header.as_slice()).chain(rows.clone()),
+        ),
+        Err(PublishError::Link(SendError::TooLarge))
+    );
+    assert!(rig.drain().is_empty());
+
+    // 4. Zero heap allocations during steady-state strided publishing.
+    let before = orion_measure::thread_counts().allocs;
+    let mut out = [0_u8; 256];
+    for n in 0..32_u64 {
+        rig.layer
+            .publish_slices(&mut rig.device.link, 0, 0, n, &header, rows.clone())
+            .expect("publish_slices");
+        while rig.device.transmit(&mut out) != 0 {}
+        rig.layer.poll(&mut rig.device.link, rig.now);
+    }
+    assert_eq!(orion_measure::thread_counts().allocs, before);
+}
+
+#[test]
 fn publishing_allocates_nothing() {
     let mut rig = open();
     let before = orion_measure::thread_counts().allocs;
