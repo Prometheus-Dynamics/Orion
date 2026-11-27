@@ -29,6 +29,7 @@
 use crate::health::HealthError;
 
 mod directory;
+mod json;
 
 pub use directory::{FleetDirectory, FleetDirectoryConfig, FleetEntry, FleetEvent, FleetNodeState};
 
