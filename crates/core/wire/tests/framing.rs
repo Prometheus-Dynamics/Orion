@@ -359,3 +359,69 @@ fn reassembler_push_raw_returns_exact_validated_frame_bytes() {
     assert!(saw_err);
     assert_eq!(rx.stats().crc_errors, 1);
 }
+
+#[test]
+fn batch_writer_and_reader_round_trip_zero_copy_and_fail_closed() {
+    use orion_wire::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
+
+    let mut tiny = [0_u8; BATCH_HEADER_LEN - 1];
+    assert_eq!(
+        BatchWriter::new(&mut tiny).unwrap_err(),
+        BatchError::TooLarge
+    );
+
+    // Pack 16 mixed 32..64 B telemetry records into a bounded buffer.
+    let mut buf = [0_u8; 1024];
+    let mut w = BatchWriter::new(&mut buf).expect("writer");
+    assert!(w.is_empty());
+    let mut expected = Vec::new();
+    for i in 0..16_u16 {
+        let len = 32 + usize::from(i % 4) * 8;
+        let payload: Vec<u8> = (0..len).map(|b| (b as u8).wrapping_add(i as u8)).collect();
+        let dt_us = u32::from(i) * 500;
+        w.push(i * 3, dt_us, &payload).expect("push");
+        expected.push((i * 3, dt_us, payload));
+    }
+    assert_eq!(w.count(), 16);
+
+    // Pushing a record that overflows remaining capacity returns Err(Full) without mutating batch.
+    let len_before = w.len();
+    assert_eq!(w.push(99, 10, &[0xAA; 512]), Err(BatchError::Full));
+    assert_eq!((w.count(), w.len()), (16, len_before));
+
+    let wire = w.finish().to_vec();
+    let base_ptr = wire.as_ptr() as usize;
+    let end_ptr = base_ptr + wire.len();
+
+    // Unpack zero-copy: every record slice borrows directly inside `wire`.
+    let reader = BatchReader::new(&wire).expect("reader");
+    assert_eq!(reader.declared(), 16);
+    let decoded: Vec<BatchRecord<'_>> = reader.map(|r| r.expect("record")).collect();
+    assert_eq!(decoded.len(), 16);
+    for (got, (tag, dt_us, payload)) in decoded.iter().zip(&expected) {
+        assert_eq!(
+            (got.tag, got.dt_us, got.payload),
+            (*tag, *dt_us, payload.as_slice())
+        );
+        let p = got.payload.as_ptr() as usize;
+        assert!(
+            p >= base_ptr && p + got.payload.len() <= end_ptr,
+            "must borrow zero-copy"
+        );
+    }
+
+    // Fail-closed checks: bad magic, bad version, non-zero flags, truncation, trailing garbage.
+    for (idx, xor) in [(0, 1), (2, 1), (3, 1)] {
+        let mut bad = wire.clone();
+        bad[idx] ^= xor;
+        assert_eq!(BatchReader::new(&bad).unwrap_err(), BatchError::Malformed);
+    }
+    let truncated = &wire[..wire.len() - 5];
+    let items: Vec<_> = BatchReader::new(truncated).expect("hdr ok").collect();
+    assert_eq!(items.last(), Some(&Err(BatchError::Malformed)));
+
+    let mut trailing = wire.clone();
+    trailing.push(0xFF);
+    let items: Vec<_> = BatchReader::new(&trailing).expect("hdr ok").collect();
+    assert_eq!(items.last(), Some(&Err(BatchError::Malformed)));
+}

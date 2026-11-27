@@ -11,6 +11,7 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod batch;
 pub mod body;
 mod crc;
 pub mod frame;
@@ -20,6 +21,7 @@ pub mod socket;
 mod source;
 pub mod stream;
 
+pub use batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
 pub use body::{Body, Bytes, Decode, List, decode_body, encode_body};
 pub use crc::{Crc32c, crc32c};
 pub use frame::{
