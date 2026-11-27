@@ -140,6 +140,19 @@ impl<const N: usize> StreamDecoder<N> {
         (used, self.resolve(status))
     }
 
+    /// As [`StreamDecoder::push_slice`], returning the validated wire frame bytes (`header..crc`)
+    /// directly from the decoder's buffer so a carrier can forward them without re-encoding or
+    /// recomputing the CRC.
+    pub fn push_slice_raw(&mut self, bytes: &[u8]) -> (usize, Result<Option<&[u8]>, StreamError>) {
+        let (used, status) = self.push_slice_status(bytes);
+        let result = match status {
+            Status::Pending => Ok(None),
+            Status::Frame => Ok(self.buf.get(..self.len)),
+            Status::Error(err) => Err(err),
+        };
+        (used, result)
+    }
+
     pub(crate) fn push_slice_status(&mut self, bytes: &[u8]) -> (usize, Status) {
         let mut index = 0;
         #[cfg(feature = "stream-fast")]

@@ -298,3 +298,29 @@ fn bench_cobs_4k_8k() {
         }
     }
 }
+
+#[test]
+fn push_slice_raw_returns_exact_validated_frame_bytes() {
+    let mut raw = [0_u8; 256];
+    let mut wire = [0_u8; 300];
+    let payload: [u8; 64] = core::array::from_fn(|i| if i % 7 == 0 { 0 } else { i as u8 });
+    let flen = frame::encode(FrameHeader::new(kind::TOPIC_SAMPLE, 42), &payload, &mut raw).unwrap();
+    let wlen = encode_frame(&raw[..flen], &mut wire).unwrap();
+
+    let mut rx = StreamDecoder::<256>::new();
+    let (used1, res1) = rx.push_slice_raw(&wire[..17]);
+    assert_eq!(used1, 17);
+    assert_eq!(res1, Ok(None));
+    let (used2, res2) = rx.push_slice_raw(&wire[17..wlen]);
+    assert_eq!(used1 + used2, wlen);
+    assert_eq!(res2, Ok(Some(&raw[..flen])));
+
+    // Corrupt a byte: returns CrcMismatch error and recovers on next valid frame.
+    let mut bad = wire;
+    bad[5] ^= 0x80;
+    let (_, err) = rx.push_slice_raw(&bad[..wlen]);
+    assert!(err.is_err());
+    let (used3, ok) = rx.push_slice_raw(&wire[..wlen]);
+    assert_eq!(used3, wlen);
+    assert_eq!(ok, Ok(Some(&raw[..flen])));
+}
