@@ -72,8 +72,50 @@ impl<E: core::fmt::Debug + core::fmt::Display, U: core::fmt::Debug + core::fmt::
 {
 }
 
+/// Zero-alloc transport health and throughput counters exposed by [`SocketPort`],
+/// [`AsyncSocketPort`], [`StreamPort`], and [`AsyncStreamPort`]. All counters wrap on overflow.
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortStats {
+    /// Valid wire frames transmitted (including session control frames).
+    pub tx_frames: u32,
+    /// Valid wire frames received (including session control frames).
+    pub rx_frames: u32,
+    /// Wire bytes written to the underlying port.
+    pub tx_bytes: u64,
+    /// Wire bytes read from the underlying port.
+    pub rx_bytes: u64,
+    /// Corrupt, truncated, or oversized RX frames and stream resynchronizations.
+    pub rx_errors: u32,
+    /// Outbound `write` or `flush` I/O errors reported by the port.
+    pub tx_errors: u32,
+    /// Transport reconnects / port replacements (`replace_socket` / `replace_port`).
+    pub reconnects: u32,
+    /// Attempts to send while `Link`'s outbound slot was occupied (`SendError::Busy`).
+    pub busy_drops: u32,
+}
+
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+impl PortStats {
+    /// Zeroed counters, usable in `const` port constructors.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            tx_frames: 0,
+            rx_frames: 0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            rx_errors: 0,
+            tx_errors: 0,
+            reconnects: 0,
+            busy_drops: 0,
+        }
+    }
+}
+
 pub use link::{DeviceConfig, Event, Link, NAME_MAX, SendError, State};
 pub use orion_msg_session::{RejectReason, Roles};
+pub use orion_wire::stream::StreamStats;
 pub use orion_wire::{FrameView, INTERFACE_REVISION, SegmentMtu};
 pub use requests::{RETRY_MS, Request, Requests};
 pub use socket::{PLAIN_PREAMBLE, SocketDevice, SocketError};
@@ -137,6 +179,17 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
     pub fn reset(&mut self) {
         self.rx.reset();
         self.link.reset();
+    }
+
+    /// Receive framing and checksum counters kept by the COBS decoder.
+    #[must_use]
+    pub const fn rx_stats(&self) -> StreamStats {
+        self.rx.stats()
+    }
+
+    /// Clears the COBS decoder's receive counters.
+    pub fn reset_rx_stats(&mut self) {
+        self.rx.reset_stats();
     }
 }
 

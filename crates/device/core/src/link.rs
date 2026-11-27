@@ -147,6 +147,9 @@ pub struct Link<const TX: usize> {
     out: [u8; TX],
     out_len: usize,
     sending: Sending,
+    /// Attempts rejected with `SendError::Busy` (tracked only with embedded-io adapters).
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    busy_drops: u32,
 }
 
 impl<const TX: usize> Link<TX> {
@@ -175,6 +178,8 @@ impl<const TX: usize> Link<TX> {
             out: [0; TX],
             out_len: 0,
             sending: Sending::Nothing,
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            busy_drops: 0,
         }
     }
 
@@ -466,6 +471,10 @@ impl<const TX: usize> Link<TX> {
             return Err(SendError::NotConnected);
         }
         if self.out_len != 0 {
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            {
+                self.busy_drops = self.busy_drops.wrapping_add(1);
+            }
             return Err(SendError::Busy);
         }
         let limit = self.max_frame();
@@ -658,5 +667,18 @@ impl<const TX: usize> Link<TX> {
     #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
     pub(crate) fn stream_tx_done(&mut self, own: bool) {
         self.finished(own);
+    }
+
+    /// Number of [`Link::send_with`] calls rejected with [`SendError::Busy`] (wrapping).
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    #[must_use]
+    pub const fn busy_drops(&self) -> u32 {
+        self.busy_drops
+    }
+
+    /// Resets the [`Link::busy_drops`] counter to zero.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub fn reset_busy_drops(&mut self) {
+        self.busy_drops = 0;
     }
 }

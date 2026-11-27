@@ -303,7 +303,7 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
         &mut self,
         n: usize,
         up: &mut impl FnMut(&mut Link<TX>, &FrameView<'_>),
-    ) {
+    ) -> RxOutcome {
         self.rx_len += n;
         if self.rx_len == self.expected {
             let len = self.expected;
@@ -312,11 +312,15 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
             self.rx_len = 0;
             if let Some(raw) = self.rx.get(..len)
                 && let Ok(frame) = frame::decode(raw)
-                && !self.link.handle(&frame)
             {
-                up(&mut self.link, &frame);
+                if !self.link.handle(&frame) {
+                    up(&mut self.link, &frame);
+                }
+                return RxOutcome::Frame;
             }
+            return RxOutcome::BadFrame;
         }
+        RxOutcome::Pending
     }
 
     /// Returns the direct preamble slice still to send, or whether frames may now be sent.
@@ -344,6 +348,13 @@ pub(crate) enum RxTarget<'a> {
     Preamble,
     Prefix(&'a mut [u8]),
     Body(&'a mut [u8]),
+}
+
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+pub(crate) enum RxOutcome {
+    Pending,
+    Frame,
+    BadFrame,
 }
 
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]

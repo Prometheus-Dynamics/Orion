@@ -2,7 +2,7 @@ use embedded_io_async::{Read, Write};
 use orion_wire::FrameView;
 
 use super::{COALESCE_BUF, CobsBlocks, DEFAULT_RX_BUF, DIRECT_MIN, StreamIoError};
-use crate::{BurstError, DeviceConfig, Event, Link, StreamDevice};
+use crate::{BurstError, DeviceConfig, Event, Link, PortStats, StreamDevice};
 
 async fn write_cobs_direct_async<W: Write>(
     writer: &mut W,
@@ -95,16 +95,15 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
         Ok(n)
     }
 
-    /// Writes all queued frames in COBS format directly without awaiting `writer.flush()`.
-    ///
-    /// # Errors
-    ///
-    /// Any error returned by `writer`.
-    pub async fn write_pending_async<W>(&mut self, writer: &mut W) -> Result<usize, W::Error>
+    async fn write_pending_async_counted<W>(
+        &mut self,
+        writer: &mut W,
+    ) -> Result<(usize, u32), W::Error>
     where
         W: Write,
     {
         let mut total = 0;
+        let mut frames = 0_u32;
         if self.link.stream_tx_in_flight() {
             let mut buf = [0_u8; COALESCE_BUF];
             while self.link.stream_tx_in_flight() {
@@ -115,12 +114,30 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
                 writer.write_all(buf.get(..n).unwrap_or_default()).await?;
                 total += n;
             }
+            if !self.link.stream_tx_in_flight() {
+                frames = frames.wrapping_add(1);
+            }
         }
         while let Some((own, bytes)) = self.link.stream_tx_whole() {
             total += write_cobs_direct_async(writer, bytes).await?;
             self.link.stream_tx_done(own);
+            frames = frames.wrapping_add(1);
         }
-        Ok(total)
+        Ok((total, frames))
+    }
+
+    /// Writes all queued frames in COBS format directly without awaiting `writer.flush()`.
+    ///
+    /// # Errors
+    ///
+    /// Any error returned by `writer`.
+    pub async fn write_pending_async<W>(&mut self, writer: &mut W) -> Result<usize, W::Error>
+    where
+        W: Write,
+    {
+        self.write_pending_async_counted(writer)
+            .await
+            .map(|(n, _)| n)
     }
 
     /// Writes all queued frames in COBS format directly from `Link`'s buffers to `writer`
@@ -193,6 +210,7 @@ pub struct AsyncStreamPort<
 > {
     port: S,
     device: StreamDevice<RX, TX>,
+    stats: PortStats,
 }
 
 impl<S, const RX: usize, const TX: usize, const RX_BUF: usize> AsyncStreamPort<S, RX, TX, RX_BUF> {
@@ -208,7 +226,28 @@ impl<S, const RX: usize, const TX: usize, const RX_BUF: usize> AsyncStreamPort<S
         Self {
             port,
             device: StreamDevice::new(config),
+            stats: PortStats::new(),
         }
+    }
+
+    /// Snapshot of cumulative transport health and throughput counters (including COBS
+    /// decoder frame and error counts).
+    #[must_use]
+    pub const fn stats(&self) -> PortStats {
+        let rx = self.device.rx_stats();
+        PortStats {
+            rx_frames: rx.frames,
+            rx_errors: rx.dropped().wrapping_add(self.stats.rx_errors),
+            busy_drops: self.device.link.busy_drops(),
+            ..self.stats
+        }
+    }
+
+    /// Zeroes all transport health, COBS decoder, and throughput counters.
+    pub fn reset_stats(&mut self) {
+        self.stats = PortStats::new();
+        self.device.reset_rx_stats();
+        self.device.link.reset_busy_drops();
     }
 
     /// Resets the COBS decoder and session state.
@@ -220,6 +259,7 @@ impl<S, const RX: usize, const TX: usize, const RX_BUF: usize> AsyncStreamPort<S
     /// port.
     pub fn replace_port(&mut self, port: S) -> S {
         self.device.reset();
+        self.stats.reconnects = self.stats.reconnects.wrapping_add(1);
         core::mem::replace(&mut self.port, port)
     }
 
@@ -268,9 +308,22 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
         &mut self,
         up: impl FnMut(&mut Link<TX>, &FrameView<'_>),
     ) -> Result<usize, StreamIoError<S::Error>> {
-        self.device
+        match self
+            .device
             .read_once_async::<S, RX_BUF>(&mut self.port, up)
             .await
+        {
+            Ok(n) => {
+                self.stats.rx_bytes = self.stats.rx_bytes.wrapping_add(n as u64);
+                Ok(n)
+            }
+            Err(err) => {
+                if matches!(err, StreamIoError::Io(_)) {
+                    self.stats.rx_errors = self.stats.rx_errors.wrapping_add(1);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Writes all queued outbound frames directly without flushing.
@@ -279,7 +332,21 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
     ///
     /// Any error returned by the port.
     pub async fn write_pending(&mut self) -> Result<usize, S::Error> {
-        self.device.write_pending_async(&mut self.port).await
+        match self
+            .device
+            .write_pending_async_counted(&mut self.port)
+            .await
+        {
+            Ok((n, frames)) => {
+                self.stats.tx_bytes = self.stats.tx_bytes.wrapping_add(n as u64);
+                self.stats.tx_frames = self.stats.tx_frames.wrapping_add(frames);
+                Ok(n)
+            }
+            Err(err) => {
+                self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
+                Err(err)
+            }
+        }
     }
 
     /// Flushes all queued outbound frames in COBS format directly to the port.
@@ -288,7 +355,14 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
     ///
     /// Any error returned by the port.
     pub async fn flush_tx(&mut self) -> Result<usize, S::Error> {
-        self.device.flush_tx_async(&mut self.port).await
+        let total = self.write_pending().await?;
+        if total > 0
+            && let Err(err) = self.port.flush().await
+        {
+            self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
+            return Err(err);
+        }
+        Ok(total)
     }
 
     /// Pipelines a multi-frame burst produced by `produce` over the async port with a
@@ -299,9 +373,33 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
     /// [`BurstError::Io`] or [`BurstError::Produce`].
     pub async fn send_burst<U>(
         &mut self,
-        produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
+        mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
     ) -> Result<usize, BurstError<S::Error, U>> {
-        self.device.send_burst_async(&mut self.port, produce).await
+        let mut total = self.write_pending().await.map_err(BurstError::Io)?;
+        loop {
+            match produce(&mut self.device.link) {
+                Ok(true) => {
+                    total += self.write_pending().await.map_err(BurstError::Io)?;
+                }
+                Ok(false) => break,
+                Err(err) => {
+                    if total > 0
+                        && let Err(io) = self.port.flush().await
+                    {
+                        self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
+                        return Err(BurstError::Io(io));
+                    }
+                    return Err(BurstError::Produce(err));
+                }
+            }
+        }
+        if total > 0
+            && let Err(io) = self.port.flush().await
+        {
+            self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
+            return Err(BurstError::Io(io));
+        }
+        Ok(total)
     }
 
     /// Polls the session and `on_poll` at `now_ms`, then flushes all queued outbound frames.
