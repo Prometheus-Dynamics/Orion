@@ -422,3 +422,225 @@ fn file_sink_max_chunk_respects_host_welcome_max_frame() {
         sink.max_chunk
     );
 }
+
+fn framed_image(
+    target: &str,
+    hw_rev_min: u16,
+    hw_rev_max: u16,
+    version: u32,
+    body_len: usize,
+    seed: u8,
+    location: orion_device_firmware::HeaderLocation,
+) -> Vec<u8> {
+    use orion_device_firmware::{HEADER_LEN, HeaderLocation, ImageHeader, TargetId};
+    let total = body_len + HEADER_LEN;
+    let hdr = ImageHeader::new(
+        TargetId::from_name(target).expect("target"),
+        hw_rev_min,
+        hw_rev_max,
+        version,
+        total as u32,
+    )
+    .encode();
+    let body = image(body_len, seed);
+    let mut out = Vec::with_capacity(total);
+    match location {
+        HeaderLocation::At(0) => {
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&body);
+        }
+        HeaderLocation::At(off) => {
+            let at = off as usize;
+            out.extend_from_slice(&body[..at]);
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&body[at..]);
+        }
+        HeaderLocation::Trailer => {
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&hdr);
+        }
+    }
+    out
+}
+
+#[test]
+fn guarded_firmware_rejects_downgrade_wrong_target_and_bad_header_fail_closed() {
+    use orion_device_firmware::{
+        CheckedHeard, GuardRefused, GuardedFirmware, HEADER_LEN, HeaderLocation, Heard,
+        ImageHeader, ImagePolicy, TargetId, VersionCheck, boot_checked,
+    };
+
+    type GuardRig = Rig<GuardedFirmware<Memory, ImagePolicy>, 512, TX>;
+
+    fn gpoll(fw: &mut GuardedFirmware<Memory, ImagePolicy>, link: &mut Link<TX>, now: u32) {
+        fw.poll(link, now);
+    }
+    fn ghandle(
+        fw: &mut GuardedFirmware<Memory, ImagePolicy>,
+        _: &mut Link<TX>,
+        frame: &FrameView<'_>,
+    ) -> String {
+        format!("{:?}", fw.handle(frame))
+    }
+    fn push_all(rig: &mut GuardRig, transfer: u64, bytes: &[u8]) -> FileStatus<'static> {
+        let d = digest(bytes);
+        rig.send(&FileBegin {
+            transfer,
+            destination: "devices/imu/firmware/app.bin".parse().expect("name"),
+            size: bytes.len() as u64,
+            digest: d,
+        });
+        let first = rig.drain();
+        let st0 = first[0].body::<FileStatus<'_>>();
+        if st0.state == FileState::Rejected {
+            return FileStatus {
+                transfer: st0.transfer,
+                received: st0.received,
+                state: st0.state,
+                detail: Box::leak(st0.detail.to_owned().into_boxed_str()),
+            };
+        }
+        for (i, chunk) in bytes.chunks(160).enumerate() {
+            rig.send(&FileChunk {
+                transfer,
+                offset: (i * 160) as u64,
+                data: Bytes(chunk),
+            });
+            let _ = rig.drain();
+        }
+        rig.send(&FileCommit { transfer });
+        let last = rig.drain();
+        let st = last[0].body::<FileStatus<'_>>();
+        FileStatus {
+            transfer: st.transfer,
+            received: st.received,
+            state: st.state,
+            detail: Box::leak(st.detail.to_owned().into_boxed_str()),
+        }
+    }
+
+    let target = TargetId::from_name("board-alpha").expect("target");
+    let policy = ImagePolicy::new(
+        HeaderLocation::Trailer,
+        target,
+        2,
+        VersionCheck::GreaterThan(5),
+    );
+    let mut rig: GuardRig = Rig::new(
+        GuardedFirmware::new(PREFIX, Memory::new(), policy),
+        Drive {
+            poll: gpoll,
+            handle: ghandle,
+        },
+    );
+    let ask = rig.drain();
+    rig.send(&FileSinkReady {
+        request_seq: ask[0].seq(),
+    });
+    assert_eq!(
+        rig.last_heard(),
+        Some(format!("{:?}", CheckedHeard::Core(Heard::Ready)).as_str())
+    );
+
+    // 1. Truncated image (< HEADER_LEN) is rejected immediately at FILE_BEGIN before flash erase.
+    let tiny = [0xAA_u8; HEADER_LEN - 1];
+    let st = push_all(&mut rig, 1, &tiny);
+    assert_eq!(st.state, FileState::Rejected);
+    assert_eq!(st.detail, GuardRefused::BadHeader.detail());
+    assert_eq!(rig.layer.slots().record().active, 0);
+    assert_eq!(rig.layer.slots().record().trial, NO_SLOT);
+
+    // 2. Wrong target board image is rejected fail-closed at FILE_COMMIT; active slot intact.
+    let wrong_target = framed_image("board-beta", 1, 4, 6, 400, 1, HeaderLocation::Trailer);
+    let st = push_all(&mut rig, 2, &wrong_target);
+    assert_eq!(st.state, FileState::Rejected);
+    assert_eq!(st.detail, GuardRefused::IncompatibleTarget.detail());
+    assert_eq!(rig.layer.slots().record().active, 0);
+    assert_eq!(rig.layer.slots().record().trial, NO_SLOT);
+
+    // 3. Hardware revision out of range (rev 3..=5 on board rev 2) -> IncompatibleTarget.
+    let wrong_rev = framed_image("board-alpha", 3, 5, 6, 400, 2, HeaderLocation::Trailer);
+    let st = push_all(&mut rig, 3, &wrong_rev);
+    assert_eq!(st.state, FileState::Rejected);
+    assert_eq!(st.detail, GuardRefused::IncompatibleTarget.detail());
+
+    // 4. Downgrade (v4) and same-version (v5 under GreaterThan(5)) -> Downgrade fail-closed.
+    for (tid, ver) in [(4, 4), (5, 5)] {
+        let old = framed_image("board-alpha", 1, 3, ver, 400, 3, HeaderLocation::Trailer);
+        let st = push_all(&mut rig, tid, &old);
+        assert_eq!(st.state, FileState::Rejected);
+        assert_eq!(st.detail, GuardRefused::Downgrade.detail());
+        assert_eq!(rig.layer.slots().record().active, 0);
+        assert_eq!(rig.layer.slots().record().trial, NO_SLOT);
+    }
+
+    // 5. Payload length mismatch -> SizeMismatch fail-closed.
+    let mut bad_len = framed_image("board-alpha", 1, 3, 6, 400, 4, HeaderLocation::Trailer);
+    let bogus_hdr = ImageHeader::new(target, 1, 3, 6, 9999).encode();
+    let off = bad_len.len() - HEADER_LEN;
+    bad_len[off..].copy_from_slice(&bogus_hdr);
+    let st = push_all(&mut rig, 6, &bad_len);
+    assert_eq!(st.state, FileState::Rejected);
+    assert_eq!(st.detail, GuardRefused::SizeMismatch.detail());
+
+    // 6. Corrupt header CRC -> BadHeader fail-closed.
+    let mut bad_crc = framed_image("board-alpha", 1, 3, 6, 400, 5, HeaderLocation::Trailer);
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+    let st = push_all(&mut rig, 7, &bad_crc);
+    assert_eq!(st.state, FileState::Rejected);
+    assert_eq!(st.detail, GuardRefused::BadHeader.detail());
+
+    // Active slot 0 is still completely untouched and bootable!
+    let mut check_flash = rig.layer.slots().flash().clone();
+    assert_eq!(boot(&mut check_flash, ResetReason::Normal), Some(0));
+
+    // 7. Valid upgraded image (v6, matching target & rev 1..=3) commits cleanly on next transfer!
+    let valid_v6 = framed_image("board-alpha", 1, 3, 6, 512, 6, HeaderLocation::Trailer);
+    let st = push_all(&mut rig, 8, &valid_v6);
+    assert_eq!(st.state, FileState::Committed);
+    assert_eq!(st.received, valid_v6.len() as u64);
+    assert_eq!(rig.layer.slots().record().active, 1);
+    assert_eq!(rig.layer.slots().record().trial, 1);
+
+    // Bootloader `boot_checked` with matching policy accepts slot 1; with stricter floor rejects
+    // and rolls back to slot 0!
+    let mut flash_strict = rig.layer.slots().flash().clone();
+    let strict = ImagePolicy::new(HeaderLocation::Trailer, target, 2, VersionCheck::AtLeast(7));
+    assert_eq!(
+        boot_checked(&mut flash_strict, ResetReason::Normal, &strict),
+        Some(0)
+    );
+    assert_eq!(load(&flash_strict).1.rollback, Some(Rollback::VerifyFailed));
+
+    let mut flash_ok = rig.layer.slots().flash().clone();
+    assert_eq!(
+        boot_checked(&mut flash_ok, ResetReason::Normal, &policy),
+        Some(1)
+    );
+    let mut booted = GuardedFirmware::new(PREFIX, flash_ok, policy);
+    booted.confirm().expect("confirm");
+    booted.guard_mut().raise_floor(6);
+    assert_eq!(booted.guard().version, VersionCheck::GreaterThan(6));
+
+    // Edge case: GreaterThan(u32::MAX) rejects u32::MAX without wraparound bypass, and
+    // TargetId::EMPTY fails closed even when both policy and header are empty.
+    let max_pol = ImagePolicy::new(
+        HeaderLocation::At(0),
+        target,
+        1,
+        VersionCheck::GreaterThan(u32::MAX),
+    );
+    let max_hdr = ImageHeader::new(target, 1, 1, u32::MAX, 64);
+    assert_eq!(
+        max_pol.validate_header(&max_hdr, 64),
+        Err(GuardRefused::Downgrade)
+    );
+
+    let empty_pol = ImagePolicy::new(HeaderLocation::At(0), TargetId::EMPTY, 1, VersionCheck::Any);
+    let empty_hdr = ImageHeader::new(TargetId::EMPTY, 1, 1, 1, 64);
+    assert_eq!(
+        empty_pol.validate_header(&empty_hdr, 64),
+        Err(GuardRefused::IncompatibleTarget)
+    );
+}

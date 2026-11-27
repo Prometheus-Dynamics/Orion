@@ -5,6 +5,7 @@
 //! what was checked when it arrived; an image that never checked out is never started.
 
 use crate::flash::SlotFlash;
+use crate::guard::ImageGuard;
 use crate::record::{BootRecord, NO_SLOT, Rollback, load, store};
 use crate::slots::image_crc;
 
@@ -97,6 +98,31 @@ pub fn boot<F: SlotFlash + ?Sized>(flash: &mut F, reason: ResetReason) -> Option
     };
     // A trial that is started must be counted first, or a reset loop would start it for
     // ever: a record that cannot be written starts nothing.
+    if record != before && store(flash, seq, &record).is_err() {
+        return None;
+    }
+    chosen
+}
+
+/// As [`boot`], also running `guard` against each candidate slot alongside its CRC-32C check
+/// so tampered or incompatible images fail closed at boot and fall back to the previous slot.
+pub fn boot_checked<F: SlotFlash + ?Sized, G: ImageGuard>(
+    flash: &mut F,
+    reason: ResetReason,
+    guard: &G,
+) -> Option<u8> {
+    let (seq, mut record) = load(flash);
+    let before = record;
+    let slots = record.slots;
+    let chosen = {
+        let flash: &F = flash;
+        boot_select(&mut record, reason, |slot| {
+            slots.get(usize::from(slot)).is_some_and(|held| {
+                image_crc(flash, slot, held.len).is_ok_and(|crc| crc == held.crc)
+                    && guard.check_slot(flash, slot, held.len).is_ok()
+            })
+        })
+    };
     if record != before && store(flash, seq, &record).is_err() {
         return None;
     }

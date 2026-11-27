@@ -3,8 +3,41 @@
 use orion_wire::Crc32c;
 
 use crate::flash::{FlashError, SlotFlash};
+use crate::guard::{GuardRefused, ImageGuard};
 use crate::record::{BootRecord, NO_SLOT, Slot, load, store};
 use crate::sha256::Sha256;
+
+/// Why [`Slots::commit_checked`] refused an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitError<E = GuardRefused> {
+    /// Core transfer, digest, or flash failure.
+    Refused(Refused),
+    /// Opt-in [`ImageGuard`] rejected the image before activation.
+    Guard(E),
+}
+
+impl<E: Into<GuardRefused>> CommitError<E> {
+    /// Short human-readable reason sent in `FileStatus`.
+    #[must_use]
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Refused(why) => why.detail(),
+            Self::Guard(why) => why.into().detail(),
+        }
+    }
+}
+
+impl<E> From<Refused> for CommitError<E> {
+    fn from(why: Refused) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl<E> From<FlashError> for CommitError<E> {
+    fn from(_: FlashError) -> Self {
+        Self::Refused(Refused::Flash)
+    }
+}
 
 /// Why a transfer was turned away. The text goes to the sender as the status's detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +247,57 @@ impl<F: SlotFlash> Slots<F> {
         Ok(staging.slot)
     }
 
+    /// As [`Slots::commit`], additionally running `guard` after SHA-256 verification and
+    /// **before** updating the boot record. If `guard` returns an error, staging is cleared and
+    /// the active slot and boot record remain untouched (fail-closed).
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError`].
+    pub fn commit_checked<G: ImageGuard>(
+        &mut self,
+        transfer: u64,
+        guard: &G,
+    ) -> Result<u8, CommitError<G::Error>> {
+        let staging = self
+            .staging
+            .filter(|staging| staging.transfer == transfer)
+            .ok_or(Refused::UnknownTransfer)?;
+        if staging.committed {
+            return Ok(staging.slot);
+        }
+        if staging.written != staging.size {
+            return Err(Refused::Incomplete.into());
+        }
+        let (digest, crc) = image_digest(&self.flash, staging.slot, staging.size)?;
+        if digest != staging.digest {
+            self.staging = None;
+            return Err(Refused::BadDigest.into());
+        }
+        if let Err(why) = guard.check_slot(&self.flash, staging.slot, staging.size) {
+            self.staging = None;
+            return Err(CommitError::Guard(why));
+        }
+        let mut next = self.record;
+        next.previous = next.active;
+        next.active = staging.slot;
+        next.trial = staging.slot;
+        next.trial_boots = 0;
+        next.rollback = None;
+        if let Some(held) = next.slots.get_mut(usize::from(staging.slot)) {
+            *held = Slot {
+                len: staging.size,
+                crc,
+                digest,
+            };
+        }
+        self.write_record(next)?;
+        if let Some(staging) = &mut self.staging {
+            staging.committed = true;
+        }
+        Ok(staging.slot)
+    }
+
     /// The application says the image on trial works: it stays. Call it once the firmware
     /// knows it is healthy, such as when a session with the host has started.
     ///
@@ -265,6 +349,7 @@ pub(crate) fn image_crc<F: SlotFlash + ?Sized>(
 }
 
 /// The SHA-256 and CRC-32C of `len` bytes of `slot`, read back as stored.
+#[inline(always)]
 fn image_digest<F: SlotFlash + ?Sized>(
     flash: &F,
     slot: u8,
