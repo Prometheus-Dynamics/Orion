@@ -21,6 +21,7 @@ pub mod health;
 pub mod identity;
 pub mod kind;
 pub mod media;
+pub mod ota_delta;
 pub mod packet;
 pub mod param;
 pub mod socket;
@@ -62,6 +63,13 @@ pub use media::{
     decode_chunk, frame_id_newer,
 };
 pub use orion_types as types;
+pub use ota_delta::{
+    CopyBlock, DEFAULT_BLOCK_SIZE, DELTA_ACK_LEN, DELTA_BEGIN_LEN, DELTA_CHUNK_HEADER_LEN,
+    DELTA_COMMIT_LEN, DELTA_COPY_BLOCK_LEN, DELTA_WRITE_HEADER_LEN, DeltaAck, DeltaBegin,
+    DeltaCommit, DeltaError, DeltaFrame, DeltaPlanSummary, DeltaStatus, MAX_BLOCK_SIZE,
+    MIN_BLOCK_SIZE, OTA_DELTA_ACK_MAGIC, OTA_DELTA_MAGIC, OTA_DELTA_VERSION, PlannedOp, WriteBlock,
+    WriteChunk, block_size_shift, diff_blocks,
+};
 pub use packet::{CanLinkIds, Reassembler, Segment, SegmentMtu, Segmenter};
 pub use param::{
     PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
