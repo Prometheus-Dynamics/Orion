@@ -40,6 +40,7 @@
 mod batch;
 mod clock;
 mod health;
+mod identity;
 mod latest;
 mod param;
 mod spec;
@@ -49,6 +50,7 @@ mod subscriptions;
 pub use batch::{BatchStats, SampleBatch};
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
 pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
+pub use identity::{IdentityAnnounceConfig, IdentityAnnouncer, IdentityAnnouncerStats};
 pub use latest::{LatestQueue, LatestStats};
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
@@ -62,6 +64,12 @@ pub use orion_wire::health::{
     HEALTH_FLAG_OTA_PENDING, HEALTH_FLAG_STREAMING, HEALTH_FLAG_THERMAL_WARN, HealthBeacon,
     HealthError, PeerHealthConfig, PeerHealthEvent, PeerHealthMonitor, PeerHealthSnapshot,
     PeerHealthState, TEMP_UNAVAILABLE, health_reset,
+};
+pub use orion_wire::identity::{
+    CAP_CAMERA, CAP_CLOCKSYNC, CAP_DISPLAY, CAP_HEALTH, CAP_OTA, CAP_PARAMS, CAP_TELEMETRY,
+    CAP_TOUCH, CAP_VISION, CAP_WEB, DESCRIPTOR_LEN, DescriptorError, FleetDirectory,
+    FleetDirectoryConfig, FleetEntry, FleetEvent, FleetNodeState, NodeDescriptor, SERIAL_MAX_LEN,
+    chip_arch,
 };
 pub use orion_wire::media::{
     MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,

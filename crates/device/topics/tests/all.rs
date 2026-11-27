@@ -10,6 +10,8 @@ mod batch;
 mod clock;
 #[path = "health.rs"]
 mod health;
+#[path = "identity.rs"]
+mod identity;
 #[path = "latest.rs"]
 mod latest;
 #[path = "param.rs"]
