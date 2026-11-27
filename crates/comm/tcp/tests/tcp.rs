@@ -531,3 +531,40 @@ fn a_dialer_never_gives_up_and_never_slows_down() {
         dialing.abort();
     });
 }
+
+#[test]
+fn pipelined_bursts_cross_the_read_buffer_plain_and_signed() {
+    run(async {
+        for security in [Security::Off, Security::On] {
+            let server = Node::start("burst-server", security).await;
+            let client = Node::start("burst-client", security).await;
+            if security == Security::On {
+                server.pair(&client);
+            }
+            let connection = connect(server.addr, &client.options, None)
+                .await
+                .expect("connect");
+            let roles = if security == Security::On {
+                Roles::PEER
+            } else {
+                Roles::CLIENT
+            };
+            let (mut session, _) = Session::open(connection, roles).await;
+
+            // Pipeline 32 x 4 KiB requests (128 KiB total, 4x the 32 KiB read buffer) before
+            // draining responses so both vectored writes and buffered reads span multiple frames.
+            const COUNT: usize = 32;
+            const SIZE: usize = 4096;
+            let payload = vec![0x5A_u8; SIZE];
+            for _ in 0..COUNT {
+                session.ask(kind::GET, &payload).await;
+            }
+            for _ in 0..COUNT {
+                assert_eq!(
+                    session.recv::<Pong>().await.map(|pong| pong.now_ms),
+                    Ok(SIZE as u64)
+                );
+            }
+        }
+    });
+}

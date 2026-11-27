@@ -37,7 +37,7 @@ use std::time::Duration;
 use orion_keys::SharedKeys;
 use orion_server::{Carrier, Connection, FdSet, FrameRead, FrameWrite, Principal, Roles, Security};
 use orion_supervise::{Path, State, Status, Supervisor};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -57,6 +57,8 @@ pub use listen::{Listen, Retry, kept, still_kept};
 const NETWORK_ROLES: Roles = Roles::CLIENT.and(Roles::PEER);
 /// Connections that have finished their handshake and wait to be accepted.
 const READY: usize = 16;
+/// Read buffer per connection so bursts of length-prefixed frames drain in bulk syscalls.
+const RX_BUF: usize = 32 * 1024;
 
 /// What both ends of the carrier need to know.
 #[derive(Clone, Debug)]
@@ -79,7 +81,7 @@ fn refused(why: &str) -> io::Error {
 /// The reading half of a [`TcpConnection`].
 #[derive(Debug)]
 pub struct TcpRead {
-    stream: OwnedReadHalf,
+    stream: BufReader<OwnedReadHalf>,
     seal: Option<Seal>,
 }
 
@@ -122,6 +124,23 @@ impl FrameRead for TcpRead {
     }
 }
 
+async fn write_all_vectored(
+    stream: &mut OwnedWriteHalf,
+    mut slices: &mut [io::IoSlice<'_>],
+) -> io::Result<()> {
+    while !slices.is_empty() {
+        let n = stream.write_vectored(slices).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole frame",
+            ));
+        }
+        io::IoSlice::advance_slices(&mut slices, n);
+    }
+    Ok(())
+}
+
 impl FrameWrite for TcpWrite {
     async fn send(&mut self, frame: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
         if !fds.is_empty() {
@@ -130,13 +149,20 @@ impl FrameWrite for TcpWrite {
                 "descriptors do not cross a network",
             ));
         }
-        self.stream
-            .write_all(&(frame.len() as u32).to_le_bytes())
-            .await?;
-        self.stream.write_all(frame).await?;
+        let prefix = (frame.len() as u32).to_le_bytes();
+        // Coalesce length prefix, frame body, and optional MAC tag into one `writev` syscall so
+        // `TCP_NODELAY` never emits a separate 4-byte TCP segment per frame.
         if let Some(seal) = &mut self.seal {
             let tag = seal.seal(frame);
-            self.stream.write_all(&tag).await?;
+            let mut slices = [
+                io::IoSlice::new(&prefix),
+                io::IoSlice::new(frame),
+                io::IoSlice::new(&tag),
+            ];
+            write_all_vectored(&mut self.stream, &mut slices).await?;
+        } else {
+            let mut slices = [io::IoSlice::new(&prefix), io::IoSlice::new(frame)];
+            write_all_vectored(&mut self.stream, &mut slices).await?;
         }
         Ok(())
     }
@@ -230,7 +256,7 @@ fn connection(
     };
     Ok(TcpConnection {
         read: TcpRead {
-            stream: read,
+            stream: BufReader::with_capacity(RX_BUF, read),
             seal: reading,
         },
         write: TcpWrite {
@@ -245,6 +271,7 @@ fn connection(
 
 /// The server's side of the handshake.
 async fn welcome(mut stream: TcpStream, options: &TcpOptions) -> io::Result<TcpConnection> {
+    let _ = stream.set_nodelay(true);
     let mut start = [0_u8; PREAMBLE_LEN];
     stream.read_exact(&mut start).await?;
     if start[..4] != orion_net_handshake::MAGIC || start[5] != orion_net_handshake::VERSION {
@@ -325,6 +352,7 @@ pub async fn connect(
 ) -> io::Result<TcpConnection> {
     let handshake = async {
         let mut stream = TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
         let signed = options.security == Security::On;
         stream
             .write_all(&preamble(if signed { MODE_SIGNED } else { MODE_PLAIN }))
