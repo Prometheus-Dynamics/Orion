@@ -251,3 +251,162 @@ impl EWrite for PollPty {
         Ok(())
     }
 }
+
+/// Simulated two-slot flash with double-buffered boot records for firmware update tests.
+#[derive(Clone)]
+pub struct MemFlash {
+    pub slots: [Vec<u8>; 2],
+    pub records: [[u8; orion_device_firmware::RECORD_LEN]; 2],
+}
+
+impl MemFlash {
+    pub fn new(slot_capacity: usize) -> Self {
+        Self {
+            slots: [vec![0xFF; slot_capacity], vec![0xFF; slot_capacity]],
+            records: [[0xFF; orion_device_firmware::RECORD_LEN]; 2],
+        }
+    }
+}
+
+impl orion_device_firmware::SlotFlash for MemFlash {
+    fn slot_capacity(&self) -> u32 {
+        self.slots[0].len() as u32
+    }
+
+    fn erase_slot(&mut self, slot: u8) -> Result<(), orion_device_firmware::FlashError> {
+        self.slots[usize::from(slot)].fill(0xFF);
+        Ok(())
+    }
+
+    fn write_slot(
+        &mut self,
+        slot: u8,
+        offset: u32,
+        data: &[u8],
+    ) -> Result<(), orion_device_firmware::FlashError> {
+        let at = offset as usize;
+        let dst = self.slots[usize::from(slot)]
+            .get_mut(at..at + data.len())
+            .ok_or(orion_device_firmware::FlashError)?;
+        assert!(dst.iter().all(|&b| b == 0xFF), "write over unerased flash");
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn read_slot(
+        &self,
+        slot: u8,
+        offset: u32,
+        out: &mut [u8],
+    ) -> Result<(), orion_device_firmware::FlashError> {
+        let at = offset as usize;
+        out.copy_from_slice(
+            self.slots[usize::from(slot)]
+                .get(at..at + out.len())
+                .ok_or(orion_device_firmware::FlashError)?,
+        );
+        Ok(())
+    }
+
+    fn read_record(
+        &self,
+        copy: u8,
+        out: &mut [u8; orion_device_firmware::RECORD_LEN],
+    ) -> Result<(), orion_device_firmware::FlashError> {
+        *out = self.records[usize::from(copy)];
+        Ok(())
+    }
+
+    fn write_record(
+        &mut self,
+        copy: u8,
+        data: &[u8; orion_device_firmware::RECORD_LEN],
+    ) -> Result<(), orion_device_firmware::FlashError> {
+        self.records[usize::from(copy)] = *data;
+        Ok(())
+    }
+}
+
+pub fn make_test_image(len: usize, seed: u32) -> Vec<u8> {
+    (0..len as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(seed) >> 13) as u8)
+        .collect()
+}
+
+pub fn verify_boot_and_confirm(mut flash: MemFlash, expected: &[u8], prefix: &'static str) {
+    use orion_device_firmware::{Firmware, NO_SLOT, ResetReason, Rollback, boot, load};
+    let (_, rec) = load(&flash);
+    assert_eq!((rec.active, rec.trial), (1, 1));
+    assert_eq!(rec.slots[1].len, expected.len() as u32);
+    assert_eq!(rec.slots[1].crc, orion_wire::crc32c(expected));
+    assert_ne!(rec.slots[1].digest, [0_u8; 32]);
+    assert_eq!(&flash.slots[1][..expected.len()], expected);
+
+    let mut bad = flash.clone();
+    bad.slots[1][expected.len() / 2] ^= 0x80;
+    assert_eq!(boot(&mut bad, ResetReason::Normal), Some(0));
+    assert_eq!(load(&bad).1.rollback, Some(Rollback::VerifyFailed));
+
+    assert_eq!(boot(&mut flash, ResetReason::Normal), Some(1));
+    let mut app = Firmware::new(prefix, flash);
+    app.confirm().expect("confirm trial image");
+    let mut confirmed = app.slots().flash().clone();
+    assert_eq!(load(&confirmed).1.trial, NO_SLOT);
+    assert_eq!(boot(&mut confirmed, ResetReason::Normal), Some(1));
+    assert_eq!(boot(&mut confirmed, ResetReason::Fault), Some(1));
+}
+
+pub fn u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().expect("u32"))
+}
+
+pub fn percentile(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        0
+    } else {
+        sorted[((sorted.len() - 1) * pct) / 100]
+    }
+}
+
+pub fn invoke_u32_action(
+    host: &orion::Orion,
+    resource: &str,
+    name: &str,
+    args: &[u8],
+    expected_msg: &str,
+) -> (u32, Duration) {
+    use orion::actions::{ActionCall, Outcome, Target, Update};
+    let t0 = Instant::now();
+    let mut handle = host
+        .run(&ActionCall {
+            name,
+            target: Target::Resource(resource.parse().expect("resource")),
+            args,
+            deadline_ms: 10_000,
+            detached: false,
+        })
+        .expect("run action");
+    let mut saw_progress = false;
+    let deadline = t0 + Duration::from_secs(15);
+    let finished = loop {
+        assert!(
+            Instant::now() < deadline,
+            "RPC {name} on {resource} timed out"
+        );
+        match handle.wait(Duration::from_secs(1)).expect("action wait") {
+            Some(Update::Doing(d)) if d.percent == 50 && d.message == expected_msg => {
+                saw_progress = true;
+            }
+            Some(Update::Doing(_)) | None => {}
+            Some(Update::Finished(done)) => break done,
+        }
+    };
+    let elapsed = t0.elapsed();
+    assert!(
+        saw_progress,
+        "expected Update::Doing({expected_msg}) for {name}"
+    );
+    assert_eq!(finished.outcome, Outcome::Succeeded);
+    assert_eq!(finished.output.len(), 4);
+    (u32_le(&finished.output, 0), elapsed)
+}

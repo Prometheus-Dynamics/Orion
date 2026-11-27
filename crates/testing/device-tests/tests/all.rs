@@ -12,6 +12,8 @@ mod devices;
 mod firmware;
 #[path = "fleet_fanin.rs"]
 mod fleet_fanin;
+#[path = "fleet_soak.rs"]
+mod fleet_soak;
 #[path = "ota_ports.rs"]
 mod ota_ports;
 #[path = "socket.rs"]
