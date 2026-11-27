@@ -249,6 +249,25 @@ fn a_host_that_takes_less_than_the_send_buffer_sets_the_limit() {
 }
 
 #[test]
+fn rx_max_respects_negotiated_welcome_limit() {
+    let mut device = Device::new(DeviceConfig::new("imu-board"));
+    let mut host = Host::default();
+    assert_eq!(device.link.rx_max(), 128);
+    device.link.poll(0);
+    host.take(&mut device);
+    // Host advertises a smaller frame cap than the device's RX buffer.
+    device.receive(&host.welcome(100, 64), nothing);
+    device.link.poll(1);
+    assert_eq!(device.link.rx_max(), 64);
+    // After disconnect, rx_max falls back to the local RX buffer until the next Welcome.
+    device.link.poll(302);
+    assert_eq!(device.link.rx_max(), 128);
+    // When host allows more than RX, rx_max stays capped at RX.
+    device.receive(&host.welcome(100, 4096), nothing);
+    assert_eq!(device.link.rx_max(), 128);
+}
+
+#[test]
 fn a_host_that_goes_quiet_is_taken_for_gone_and_hello_starts_again() {
     let (mut device, mut host) = connected(0);
     send(&mut device.link, &Pong { now_ms: 1 }).expect("room");

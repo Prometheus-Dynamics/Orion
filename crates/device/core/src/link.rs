@@ -218,11 +218,16 @@ impl<const TX: usize> Link<TX> {
         }
     }
 
-    /// The longest frame this device takes, as it said in hello: what its receive buffer
-    /// holds.
+    /// The longest frame this device can receive in this session: the smaller of its receive
+    /// buffer and what the host agreed to in `Welcome` (or its receive buffer before welcome).
     #[must_use]
     pub const fn rx_max(&self) -> usize {
-        self.rx_max as usize
+        let rx = self.rx_max as usize;
+        if matches!(self.state, State::Connected) && self.max_frame < rx {
+            self.max_frame
+        } else {
+            rx
+        }
     }
 
     /// Whether [`Link::send_with`] would take a frame now.

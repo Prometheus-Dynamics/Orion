@@ -404,3 +404,21 @@ fn receiving_allocates_nothing() {
     assert_eq!(orion_measure::thread_counts().allocs, before);
     assert_eq!(BootRecord::FACTORY.trial, NO_SLOT);
 }
+
+#[test]
+fn file_sink_max_chunk_respects_host_welcome_max_frame() {
+    // Device has an 8 KiB RX buffer, while Host::welcome() negotiates max_frame = 4096.
+    // The advertised max_chunk must stay within the negotiated session frame limit so the
+    // carrier never rejects chunks as BufferTooSmall.
+    let mut rig: Rig<Firmware<Memory>, 8192, TX> =
+        Rig::new(Firmware::new(PREFIX, Memory::new()), Drive { poll, handle });
+    let asked = rig.drain();
+    assert_eq!(asked.len(), 1);
+    let sink = asked[0].body::<FileSink<'_>>();
+    assert_eq!(sink.prefix, PREFIX);
+    assert!(
+        sink.max_chunk <= 4096 - 31,
+        "max_chunk {} exceeded negotiated Welcome max_frame (4096)",
+        sink.max_chunk
+    );
+}
