@@ -21,6 +21,7 @@ pub mod health;
 pub mod identity;
 pub mod kind;
 pub mod media;
+pub mod motion;
 pub mod ota_delta;
 pub mod packet;
 pub mod param;
@@ -63,6 +64,13 @@ pub use media::{
     MEDIA_MIN_CHUNK_BYTES, MediaChunkView, MediaDropReason, MediaError, MediaFrameHeader,
     MediaReassembler, MediaRxEvent, MediaRxStats, MediaSegmenter, compute_chunk_count,
     decode_chunk, frame_id_newer,
+};
+pub use motion::{
+    DRIVE_TWIST_LEN, DRIVE_TWIST_MAGIC, DRIVE_TWIST_VERSION, DriveTwistCommand,
+    IMU_FLAG_ACCEL_VALID, IMU_FLAG_ATTITUDE_VALID, IMU_FLAG_CALIBRATED, IMU_FLAG_CLOCK_LOCKED,
+    IMU_FLAG_GYRO_VALID, IMU_FLAG_TEMP_VALID, IMU_FLAG_VALID, IMU_FLAGS_MASK, IMU_ODOM_LEN,
+    IMU_ODOM_MAGIC, IMU_ODOM_VERSION, ImuOdometryFrame, MOTION_MAX_ANGLE_CDEG, MotionError,
+    TWIST_FLAG_ACTIVE, TWIST_FLAG_BRAKE, TWIST_FLAG_CLOCK_LOCKED, TWIST_FLAGS_MASK,
 };
 pub use orion_types as types;
 pub use ota_delta::{
