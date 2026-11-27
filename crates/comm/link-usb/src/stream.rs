@@ -146,7 +146,11 @@ impl ByteStream for UsbStream {
                 Over::Polled { rx, .. } => loop {
                     rx.readable().await?;
                     match rx.try_read(buf) {
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
                         // A terminal whose other end is gone reads as an error, not as the end.
                         Err(error)
                             if error.raw_os_error()
@@ -178,7 +182,11 @@ impl ByteStream for UsbStream {
                 Over::Polled { tx, .. } => loop {
                     tx.writable().await?;
                     match tx.try_write(bytes) {
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
                         result => return result,
                     }
                 },
