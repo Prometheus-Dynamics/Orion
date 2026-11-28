@@ -17,6 +17,7 @@ pub mod calib;
 pub mod calibration;
 pub mod clock;
 mod crc;
+pub mod election;
 pub mod events;
 pub mod fault;
 pub mod fleet_ctrl;
@@ -64,6 +65,14 @@ pub use clock::{
     SyncRequest, SyncSample, ns_to_us_i64, ns_to_us_u64,
 };
 pub use crc::{Crc32c, crc32c};
+pub use election::{
+    COORDINATOR_ELECTION_VERSION, COORDINATOR_LEASE_LEN, COORDINATOR_LEASE_MAGIC,
+    COORDINATOR_VOTE_ACK_LEN, COORDINATOR_VOTE_ACK_MAGIC, CoordinatorLeaseFrame,
+    CoordinatorLeaseState, CoordinatorVoteAckFrame, CoordinatorVoteStatus,
+    ELECT_HEALTH_CLOCK_LOCKED, ELECT_HEALTH_DEGRADED, ELECT_HEALTH_FAULTED,
+    ELECT_HEALTH_FLAGS_MASK, ELECT_HEALTH_OK, ELECT_MAX_LEASE_TTL_MS, ELECT_MIN_LEASE_TTL_MS,
+    ElectionError, candidate_outranks,
+};
 pub use events::{
     EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,
     EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
