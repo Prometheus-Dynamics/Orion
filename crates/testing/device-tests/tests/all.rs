@@ -46,6 +46,8 @@ mod fleet_power_brownout_soak;
 mod fleet_preview_stream_soak;
 #[path = "fleet_robotics_autonomy_soak.rs"]
 mod fleet_robotics_autonomy_soak;
+#[path = "fleet_sector_ota_soak.rs"]
+mod fleet_sector_ota_soak;
 #[path = "fleet_soak.rs"]
 mod fleet_soak;
 #[path = "fleet_usbfs_budget_soak.rs"]

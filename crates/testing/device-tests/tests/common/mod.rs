@@ -13,6 +13,7 @@ pub mod motion_soak;
 pub mod perception_soak;
 pub mod power_soak;
 pub mod preview_soak;
+pub mod sector_ota_soak;
 
 use std::fmt;
 use std::fs::File;
