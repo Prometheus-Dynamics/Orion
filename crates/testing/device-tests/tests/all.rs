@@ -20,6 +20,8 @@ mod fleet_calibration_sync_soak;
 mod fleet_camera_fanout;
 #[path = "fleet_clock_ctrl_soak.rs"]
 mod fleet_clock_ctrl_soak;
+#[path = "fleet_diag_alert_soak.rs"]
+mod fleet_diag_alert_soak;
 #[path = "fleet_directory_soak.rs"]
 mod fleet_directory_soak;
 #[path = "fleet_election_failover_soak.rs"]
