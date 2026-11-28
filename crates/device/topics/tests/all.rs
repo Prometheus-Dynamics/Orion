@@ -12,6 +12,8 @@ mod calib;
 mod clock;
 #[path = "events.rs"]
 mod events;
+#[path = "fleet_ctrl.rs"]
+mod fleet_ctrl;
 #[path = "health.rs"]
 mod health;
 #[path = "identity.rs"]

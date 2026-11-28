@@ -41,6 +41,7 @@ mod batch;
 pub mod calib;
 mod clock;
 mod events;
+pub mod fleet_ctrl;
 mod health;
 mod identity;
 mod latest;
@@ -63,6 +64,10 @@ pub use calib::{
 };
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
 pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
+pub use fleet_ctrl::{
+    FleetControlAgent, FleetControlAgentStats, FleetControlMaster, FleetControlMasterStats,
+    TimeSyncClient, TimeSyncClientConfig, TimeSyncClientStats, TimeSyncMaster, TimeSyncMasterStats,
+};
 pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
 pub use identity::{IdentityAnnounceConfig, IdentityAnnouncer, IdentityAnnouncerStats};
 pub use latest::{LatestQueue, LatestStats};
@@ -94,6 +99,18 @@ pub use orion_wire::events::{
     EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,
     EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
     event_severity, event_subsystem,
+};
+pub use orion_wire::fleet_ctrl::{
+    CameraPipelineConfig, ClockSyncFilter, ClockSyncFilterConfig, ClockSyncFilterStats,
+    FCTRL_EXPOSURE_MAX_US, FCTRL_EXPOSURE_MIN_US, FCTRL_FIELD_AE, FCTRL_FIELD_DICT,
+    FCTRL_FIELD_EXPOSURE, FCTRL_FIELD_GAIN, FCTRL_FIELD_PIPELINE, FCTRL_FIELD_TAG_SIZE,
+    FCTRL_FIELDS_ALL, FCTRL_FLAG_FORCE_APPLY, FCTRL_FLAG_PERSIST, FCTRL_FLAGS_MASK,
+    FCTRL_GAIN_MAX_Q8, FCTRL_GAIN_MIN_Q8, FCTRL_GAIN_Q8_ONE, FCTRL_TAG_SIZE_MAX_MM,
+    FCTRL_TAG_SIZE_MIN_MM, FLEET_CTRL_ACK_LEN, FLEET_CTRL_ACK_MAGIC, FLEET_CTRL_ACK_VERSION,
+    FLEET_CTRL_CMD_LEN, FLEET_CTRL_CMD_MAGIC, FLEET_CTRL_CMD_VERSION, FiducialDict,
+    FleetControlAck, FleetControlCmd, FleetControlStatus, FleetCtrlError, TIME_SYNC_LEN,
+    TIME_SYNC_MAGIC, TIME_SYNC_VERSION, TS_FLAG_LOCKED, TS_FLAG_STRATUM_MASTER, TS_FLAGS_MASK,
+    TS_STRATUM_UNSYNCED, TimeSyncBeacon, TimeSyncKind, TimeSyncSample,
 };
 pub use orion_wire::health::{
     HEALTH_BEACON_LEN, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_LOW_MEM,
