@@ -18,6 +18,8 @@ mod health;
 mod identity;
 #[path = "latest.rs"]
 mod latest;
+#[path = "mesh.rs"]
+mod mesh;
 #[path = "motion.rs"]
 mod motion;
 #[path = "ota_delta.rs"]

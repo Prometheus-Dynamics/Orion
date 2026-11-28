@@ -44,6 +44,7 @@ mod events;
 mod health;
 mod identity;
 mod latest;
+pub mod mesh;
 pub mod motion;
 mod ota_delta;
 mod param;
@@ -65,6 +66,10 @@ pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
 pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
 pub use identity::{IdentityAnnounceConfig, IdentityAnnouncer, IdentityAnnouncerStats};
 pub use latest::{LatestQueue, LatestStats};
+pub use mesh::{
+    DenseTagPubStats, DenseTagPublisher, DenseTagSubStats, DenseTagSubscriber, MeshBeaconConfig,
+    MeshBeaconPubStats, MeshBeaconPublisher, MeshBeaconSubStats, MeshBeaconSubscriber,
+};
 pub use motion::{
     EffectiveTwist, ImuPublisher, ImuSubscriber, MotionPubStats, MotionSubStats, SCALE_Q8_FULL,
     SafetyGatedTwistMux, TwistGateReason, TwistMuxConfig, TwistMuxStats, TwistPublisher,
@@ -106,6 +111,20 @@ pub use orion_wire::media::{
     MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,
     MEDIA_MIN_CHUNK_BYTES, MediaChunkView, MediaDropReason, MediaError, MediaFrameHeader,
     MediaReassembler, MediaRxEvent, MediaRxStats, MediaSegmenter,
+};
+pub use orion_wire::mesh::{
+    DENSE_TAG_2D_LEN, DENSE_TAG_BATCH_MAGIC, DENSE_TAG_BATCH_MAX_LEN, DENSE_TAG_BATCH_VERSION,
+    DENSE_TAG_FLAG_CLOCK_LOCKED, DENSE_TAG_FLAG_EXPOSURE_VALID, DENSE_TAG_FLAG_MULTI_FAMILY,
+    DENSE_TAG_FLAG_TRUNCATED, DENSE_TAG_FLAGS_MASK, DENSE_TAG_HEADER_LEN, DENSE_TAG_MAX_DETECTIONS,
+    DENSE_TAG_POSE_LEN, DenseTag2d, DenseTagBatchFrame, DenseTagBatchHeader, DenseTagBatchView,
+    DenseTagEntry, DenseTagIter, DenseTagPose, MCU_PEER_BEACON_LEN, MCU_PEER_BEACON_MAGIC,
+    MCU_PEER_BEACON_VERSION, MESH_CAP_CAMERA, MESH_CAP_CLOCKSYNC, MESH_CAP_DISPLAY,
+    MESH_CAP_GATEWAY, MESH_CAP_OTA, MESH_CAP_TELEMETRY, MESH_CAP_VISION, MESH_CAP_WEB_UI,
+    MESH_CAPS_MASK, MESH_CRC_LEN, MESH_DEFAULT_PEERS, MESH_DEFAULT_PRIORITY,
+    MESH_FLAG_CLOCK_LOCKED, MESH_FLAG_DEGRADED, MESH_FLAG_PRIMARY_CLAIM, MESH_FLAG_STREAMING,
+    MESH_FLAGS_MASK, McuPeerBeacon, McuPeerEntry, McuPeerTable, McuPeerTableConfig,
+    McuPeerTableStats, McuTransportKind, MeshError, PeerTableEvent, dense_tag_batch_len,
+    tag_family,
 };
 pub use orion_wire::motion::{
     DRIVE_TWIST_LEN, DRIVE_TWIST_MAGIC, DRIVE_TWIST_VERSION, DriveTwistCommand,
