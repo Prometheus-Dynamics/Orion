@@ -45,6 +45,7 @@ mod source;
 pub mod stream;
 pub mod trigger_sync;
 pub mod vision;
+pub mod vision_sync;
 
 pub use batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
 pub use body::{Body, Bytes, Decode, List, decode_body, encode_body};
@@ -246,6 +247,13 @@ pub use vision::{
     VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VISION_FLAG_TRUNCATED, VISION_HEADER_LEN,
     VISION_MAGIC, VISION_MAX_TAGS, VISION_VERSION, VisionError, VisionFrameHeader, VisionFrameView,
     VisionFrameWriter, vision_frame_len,
+};
+pub use vision_sync::{
+    VISION_SYNC_ACK_LEN, VISION_SYNC_ACK_MAGIC, VISION_SYNC_FLAG_POSE_VALID,
+    VISION_SYNC_FLAGS_MASK, VISION_SYNC_LEN, VISION_SYNC_MAGIC, VISION_SYNC_MAX_FPS_X10,
+    VISION_SYNC_MAX_LAT_US, VISION_SYNC_MAX_NODES, VISION_SYNC_MAX_REPROJ_X100,
+    VISION_SYNC_VERSION, VisionSyncAckFrame, VisionSyncAckStatus, VisionSyncAnnounceFrame,
+    VisionSyncError,
 };
 
 #[doc(hidden)]
