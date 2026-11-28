@@ -46,6 +46,7 @@ mod source;
 pub mod stream;
 pub mod trigger_sync;
 pub mod vision;
+pub mod vision_health;
 pub mod vision_sync;
 
 pub use batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
@@ -256,6 +257,15 @@ pub use vision::{
     VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VISION_FLAG_TRUNCATED, VISION_HEADER_LEN,
     VISION_MAGIC, VISION_MAX_TAGS, VISION_VERSION, VisionError, VisionFrameHeader, VisionFrameView,
     VisionFrameWriter, vision_frame_len,
+};
+pub use vision_health::{
+    VH_FLAG_BUS_MISMATCH, VH_FLAG_THERMAL_WARN, VH_FLAG_VSYNC_SLIP, VH_FLAGS_MASK,
+    VH_MAX_CPU_PERMILLE, VH_MAX_FPS_X10, VH_MAX_LAT_US, VH_MAX_XIP_MHZ, VH_TEMP_HI_DC,
+    VH_TEMP_LO_DC, VH_TEMP_UNAVAILABLE, VISION_HEALTH_LEN, VISION_HEALTH_MAGIC,
+    VISION_HEALTH_ROLLUP_LEN, VISION_HEALTH_ROLLUP_MAGIC, VISION_HEALTH_VERSION,
+    VR_FLAG_ANY_BUS_MISMATCH, VR_FLAG_ANY_CRC_ERR, VR_FLAG_ANY_LOOP_BREACH, VR_FLAG_ANY_STALE,
+    VR_FLAG_ANY_THERMAL_WARN, VR_FLAG_ANY_VSYNC_SLIP, VR_FLAGS_MASK, VR_MAX_NODES,
+    VisionHealthError, VisionHealthFrame, VisionHealthRollupFrame, XipBusMode,
 };
 pub use vision_sync::{
     VISION_SYNC_ACK_LEN, VISION_SYNC_ACK_MAGIC, VISION_SYNC_FLAG_POSE_VALID,
