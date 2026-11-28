@@ -19,6 +19,7 @@ pub mod clock;
 mod crc;
 pub mod election;
 pub mod events;
+pub mod exposure_sync;
 pub mod fault;
 pub mod fleet_ctrl;
 pub mod frame;
@@ -78,6 +79,16 @@ pub use events::{
     EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,
     EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
     event_severity, event_subsystem,
+};
+pub use exposure_sync::{
+    AWB_GAIN_MAX_Q8_8, AWB_GAIN_MIN_Q8_8, EXP_ACK_ANTI_FLICKER_UNSUPPORTED, EXP_ACK_CLAMP_AWB,
+    EXP_ACK_CLAMP_EXPOSURE, EXP_ACK_CLAMP_GAIN, EXP_ACK_CLAMP_MASK, EXP_ACK_FLAGS_MASK,
+    EXP_ACK_SENSOR_FAULT, EXP_ACK_STALE_EPOCH, EXP_ACK_WRONG_COORDINATOR, EXP_FLAG_FORCE_APPLY,
+    EXP_LOCK_ANTI_FLICKER, EXP_LOCK_AWB, EXP_LOCK_EXPOSURE, EXP_LOCK_FLAGS_MASK, EXP_LOCK_GAIN,
+    EXPOSURE_ACK_LEN, EXPOSURE_ACK_MAGIC, EXPOSURE_GAIN_MAX_Q8_8, EXPOSURE_GAIN_MIN_Q8_8,
+    EXPOSURE_MAX_US, EXPOSURE_MIN_US, EXPOSURE_Q8_8_ONE, EXPOSURE_SYNC_LEN, EXPOSURE_SYNC_MAGIC,
+    EXPOSURE_SYNC_VERSION, ExposureAckFrame, ExposureAckStatus, ExposureSyncError,
+    ExposureSyncFrame,
 };
 pub use fault::{
     FaultError, FaultSeverity, FleetHealthAggregator, FleetHealthEvent, FleetHealthStats,
