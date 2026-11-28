@@ -324,6 +324,11 @@ impl<const N: usize> MeshBeaconSubscriber<N> {
         &self.table
     }
 
+    /// Mutable reference to the underlying [`McuPeerTable`] for direct fault-failover integration.
+    pub fn table_mut(&mut self) -> &mut McuPeerTable<N> {
+        &mut self.table
+    }
+
     /// Underlying [`McuPeerTableStats`].
     #[must_use]
     pub const fn table_stats(&self) -> McuPeerTableStats {

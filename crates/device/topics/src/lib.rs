@@ -41,6 +41,7 @@ mod batch;
 pub mod calib;
 mod clock;
 mod events;
+pub mod fault;
 pub mod fleet_ctrl;
 mod health;
 mod identity;
@@ -64,6 +65,7 @@ pub use calib::{
 };
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
 pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
+pub use fault::{FleetFaultSubscriber, McuFaultPubStats, McuFaultPublisher};
 pub use fleet_ctrl::{
     FleetControlAgent, FleetControlAgentStats, FleetControlMaster, FleetControlMasterStats,
     TimeSyncClient, TimeSyncClientConfig, TimeSyncClientStats, TimeSyncMaster, TimeSyncMasterStats,
@@ -99,6 +101,11 @@ pub use orion_wire::events::{
     EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,
     EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
     event_severity, event_subsystem,
+};
+pub use orion_wire::fault::{
+    FaultError, FaultSeverity, FleetHealthAggregator, FleetHealthEvent, FleetHealthStats,
+    MCU_FAULT_DETAIL_LEN, MCU_FAULT_LEN, MCU_FAULT_MAGIC, MCU_FAULT_VERSION, McuFaultCode,
+    McuFaultFrame, PeerFaultRecord, fault_triggers_failover,
 };
 pub use orion_wire::fleet_ctrl::{
     CameraPipelineConfig, ClockSyncFilter, ClockSyncFilterConfig, ClockSyncFilterStats,
