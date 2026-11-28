@@ -46,6 +46,8 @@ mod fleet_motion_drive_soak;
 mod fleet_ota_clock_soak;
 #[path = "fleet_ota_delta_soak.rs"]
 mod fleet_ota_delta_soak;
+#[path = "fleet_ota_rollout_soak.rs"]
+mod fleet_ota_rollout_soak;
 #[path = "fleet_perception_vo_soak.rs"]
 mod fleet_perception_vo_soak;
 #[path = "fleet_power_brownout_soak.rs"]
