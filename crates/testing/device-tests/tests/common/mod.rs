@@ -21,6 +21,7 @@ pub mod power_soak;
 pub mod preview_soak;
 pub mod sector_ota_soak;
 pub mod trigger_sync_soak;
+pub mod vision_sync_soak;
 
 use std::fmt;
 use std::fs::File;

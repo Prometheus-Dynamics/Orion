@@ -68,6 +68,8 @@ mod fleet_trigger_sync_soak;
 mod fleet_usbfs_budget_soak;
 #[path = "fleet_vision_fusion_soak.rs"]
 mod fleet_vision_fusion_soak;
+#[path = "fleet_vision_sync_soak.rs"]
+mod fleet_vision_sync_soak;
 #[path = "ota_ports.rs"]
 mod ota_ports;
 #[path = "socket.rs"]
