@@ -56,6 +56,8 @@ mod fleet_perception_vo_soak;
 mod fleet_power_brownout_soak;
 #[path = "fleet_preview_stream_soak.rs"]
 mod fleet_preview_stream_soak;
+#[path = "fleet_relay_mux_soak.rs"]
+mod fleet_relay_mux_soak;
 #[path = "fleet_robotics_autonomy_soak.rs"]
 mod fleet_robotics_autonomy_soak;
 #[path = "fleet_sector_ota_soak.rs"]
