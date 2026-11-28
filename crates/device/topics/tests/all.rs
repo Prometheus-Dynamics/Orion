@@ -36,6 +36,8 @@ mod mesh;
 mod motion;
 #[path = "ota_delta.rs"]
 mod ota_delta;
+#[path = "ota_rollout.rs"]
+mod ota_rollout;
 #[path = "param.rs"]
 mod param;
 #[path = "perception.rs"]

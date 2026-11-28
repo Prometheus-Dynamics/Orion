@@ -53,6 +53,7 @@ mod latest;
 pub mod mesh;
 pub mod motion;
 mod ota_delta;
+pub mod ota_rollout;
 mod param;
 pub mod perception;
 pub mod power;
@@ -109,6 +110,10 @@ pub use motion::{
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
 pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, delta_reject};
+pub use ota_rollout::{
+    FleetOtaRolloutCoordinator, OtaRolloutSubscriber, RolloutCoordStats, RolloutPhaseEvent,
+    RolloutPlan, RolloutRxOutcome, RolloutSubStats,
+};
 pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
 pub use perception::{
     ColorBlobPublisher, ColorBlobSubscriber, DeadReckoningConfig, DeadReckoningIntegrator,
