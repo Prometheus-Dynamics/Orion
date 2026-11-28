@@ -24,6 +24,8 @@ mod fleet_directory_soak;
 mod fleet_event_replay_soak;
 #[path = "fleet_fanin.rs"]
 mod fleet_fanin;
+#[path = "fleet_fault_failover_soak.rs"]
+mod fleet_fault_failover_soak;
 #[path = "fleet_full_mission_soak.rs"]
 mod fleet_full_mission_soak;
 #[path = "fleet_hotplug.rs"]
