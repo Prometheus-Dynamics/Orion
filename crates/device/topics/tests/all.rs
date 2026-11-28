@@ -34,6 +34,8 @@ mod param;
 mod perception;
 #[path = "power.rs"]
 mod power;
+#[path = "preview.rs"]
+mod preview;
 #[path = "robotics.rs"]
 mod robotics;
 #[path = "stream.rs"]
