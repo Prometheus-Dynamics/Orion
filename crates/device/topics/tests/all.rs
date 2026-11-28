@@ -18,6 +18,8 @@ mod events;
 mod fault;
 #[path = "fleet_ctrl.rs"]
 mod fleet_ctrl;
+#[path = "fused_pose.rs"]
+mod fused_pose;
 #[path = "health.rs"]
 mod health;
 #[path = "identity.rs"]

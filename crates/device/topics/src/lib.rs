@@ -44,6 +44,7 @@ mod clock;
 mod events;
 pub mod fault;
 pub mod fleet_ctrl;
+pub mod fused_pose;
 mod health;
 mod identity;
 mod latest;
@@ -76,6 +77,10 @@ pub use fault::{FleetFaultSubscriber, McuFaultPubStats, McuFaultPublisher};
 pub use fleet_ctrl::{
     FleetControlAgent, FleetControlAgentStats, FleetControlMaster, FleetControlMasterStats,
     TimeSyncClient, TimeSyncClientConfig, TimeSyncClientStats, TimeSyncMaster, TimeSyncMasterStats,
+};
+pub use fused_pose::{
+    ConsensusPose, FleetPoseAggregator, FleetPoseConfig, FleetPoseStats, FusedPosePubStats,
+    FusedPosePublisher,
 };
 pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
 pub use identity::{IdentityAnnounceConfig, IdentityAnnouncer, IdentityAnnouncerStats};
@@ -131,6 +136,11 @@ pub use orion_wire::fleet_ctrl::{
     FleetControlAck, FleetControlCmd, FleetControlStatus, FleetCtrlError, TIME_SYNC_LEN,
     TIME_SYNC_MAGIC, TIME_SYNC_VERSION, TS_FLAG_LOCKED, TS_FLAG_STRATUM_MASTER, TS_FLAGS_MASK,
     TS_STRATUM_UNSYNCED, TimeSyncBeacon, TimeSyncKind, TimeSyncSample,
+};
+pub use orion_wire::fused_pose::{
+    FLAG_CLOCK_LOCKED, FLAG_COPLANAR_CONSENSUS, FLAG_EXTRINSICS_APPLIED, FLAG_LOW_AMBIGUITY,
+    FLAG_MULTI_TAG, FUSED_POSE_LEN, FUSED_POSE_Q15_ONE, FusedPoseError, FusedPoseObservationFrame,
+    validate_pose_observation,
 };
 pub use orion_wire::health::{
     HEALTH_BEACON_LEN, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_LOW_MEM,
