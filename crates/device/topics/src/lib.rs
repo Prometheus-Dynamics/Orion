@@ -54,6 +54,7 @@ pub mod perception;
 pub mod power;
 pub mod preview;
 pub mod robotics;
+pub mod sector_ota;
 mod spec;
 mod stream;
 mod subscriptions;
@@ -201,6 +202,12 @@ pub use orion_wire::robotics::{
     RADAR_MAX_FOV_CDEG, RADAR_MAX_SECTORS, RADAR_NO_RETURN_MM, RADAR_VERSION, RoboticsError,
     radar_frame_len,
 };
+pub use orion_wire::sector_ota::{
+    MemSectorFlash, OTA_ACK_LEN, OTA_CHUNK_MAX_WIRE_LEN, OTA_SECTOR_BYTES, OtaDeltaAck,
+    OtaDeltaAckStatus, OtaDeltaChunkFrame, OtaDeltaChunkHeader, OtaDeltaError, OtaDeltaEvent,
+    OtaDeltaRxStats, SectorDeltaPlan, SectorFlashBackend, SectorOp, SectorPlanEntry,
+    plan_sector_delta,
+};
 pub use orion_wire::vision::{
     MAX_TAG_HAMMING, QUAT_Q14_ONE, TAG_OBS_LEN, TagObservation, TagObservationIter, VISION_CRC_LEN,
     VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VISION_FLAG_TRUNCATED, VISION_HEADER_LEN,
@@ -223,6 +230,9 @@ pub use robotics::{
     FieldPosePublisher, FieldPoseSubscriber, ObstacleRadarPublisher, ObstacleRadarSubscriber,
     RoboticsPubStats, RoboticsSubStats, SafetyConfig, SafetyReason, SafetyState,
     SafetyStopWatchdog, SafetyWatchdogStats, safety_fault,
+};
+pub use sector_ota::{
+    SectorOtaPubStats, SectorOtaPublisher, SectorOtaSubStats, SectorOtaSubscriber,
 };
 pub use spec::{Field, TopicSpec};
 pub use stream::{FrameStreamRx, FrameStreamTx, FrameStreamTxStats};

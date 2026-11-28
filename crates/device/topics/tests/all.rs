@@ -38,6 +38,8 @@ mod power;
 mod preview;
 #[path = "robotics.rs"]
 mod robotics;
+#[path = "sector_ota.rs"]
+mod sector_ota;
 #[path = "stream.rs"]
 mod stream;
 #[path = "subscriptions.rs"]
