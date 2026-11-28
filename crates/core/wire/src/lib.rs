@@ -40,6 +40,7 @@ pub mod sector_ota;
 pub mod socket;
 mod source;
 pub mod stream;
+pub mod trigger_sync;
 pub mod vision;
 
 pub use batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
@@ -200,6 +201,13 @@ pub use sector_ota::{
     ota_chunk_wire_len, ota_full_chunk_mask, plan_sector_delta,
 };
 pub use stream::{StreamDecoder, StreamEncoder, encode_frame, encode_message, max_encoded_len};
+pub use trigger_sync::{
+    FLAG_HOLD_AWB, FLAG_LOCK_EXPOSURE, FLAG_LOCK_GAIN, FLAG_STROBE, TRIGGER_ACK_LEN,
+    TRIGGER_ACK_MAGIC, TRIGGER_FLAGS_MASK, TRIGGER_GAIN_Q8_ONE, TRIGGER_MAX_EXPOSURE_US,
+    TRIGGER_MAX_GAIN_Q8, TRIGGER_MIN_EXPOSURE_US, TRIGGER_MIN_GAIN_Q8, TRIGGER_SYNC_LEN,
+    TRIGGER_SYNC_MAGIC, TRIGGER_SYNC_VERSION, TriggerAckFrame, TriggerAckStatus, TriggerSyncError,
+    TriggerSyncFrame,
+};
 pub use vision::{
     MAX_TAG_HAMMING, QUAT_Q14_ONE, TAG_OBS_LEN, TagObservation, TagObservationIter, VISION_CRC_LEN,
     VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VISION_FLAG_TRUNCATED, VISION_HEADER_LEN,
