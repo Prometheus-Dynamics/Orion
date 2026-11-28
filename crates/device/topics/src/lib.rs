@@ -41,6 +41,7 @@ mod batch;
 pub mod calib;
 pub mod calibration;
 mod clock;
+pub mod election;
 mod events;
 pub mod fault;
 pub mod fleet_ctrl;
@@ -72,6 +73,9 @@ pub use calibration::{
     CalibrationSubscriber,
 };
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
+pub use election::{
+    CoordinatorRole, ElectorConfig, ElectorEvent, ElectorStats, FleetCoordinatorElector,
+};
 pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
 pub use fault::{FleetFaultSubscriber, McuFaultPubStats, McuFaultPublisher};
 pub use fleet_ctrl::{
@@ -114,6 +118,10 @@ pub use orion_wire::calibration::{
 pub use orion_wire::clock::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
     SyncRequest, SyncSample,
+};
+pub use orion_wire::election::{
+    COORDINATOR_LEASE_LEN, COORDINATOR_VOTE_ACK_LEN, CoordinatorLeaseFrame, CoordinatorLeaseState,
+    CoordinatorVoteAckFrame, CoordinatorVoteStatus, ElectionError,
 };
 pub use orion_wire::events::{
     EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,

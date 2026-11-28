@@ -1,0 +1,582 @@
+//! Incoming lease/vote processing and transport polling for [`FleetCoordinatorElector`].
+
+use orion_device_core::Link;
+use orion_msg_topics::SampleFlags;
+use orion_wire::election::{
+    COORDINATOR_LEASE_LEN, COORDINATOR_VOTE_ACK_LEN, CoordinatorLeaseFrame, CoordinatorLeaseState,
+    CoordinatorVoteAckFrame, CoordinatorVoteStatus, ELECT_HEALTH_CLOCK_LOCKED,
+    ELECT_HEALTH_FAULTED, ELECT_HEALTH_OK, ElectionError, candidate_outranks,
+};
+
+use crate::{PublishError, TopicState, Topics};
+
+use super::{ACK_RING_CAP, CoordinatorRole, ElectorEvent, FleetCoordinatorElector, LEASE_RING_CAP};
+
+impl<const MAX_PEERS: usize> FleetCoordinatorElector<MAX_PEERS> {
+    /// Decodes and processes an incoming `"EL"` v1 [`CoordinatorLeaseFrame`] fail-closed, queuing
+    /// the exact `"EA"` v1 [`CoordinatorVoteAckFrame`] response.
+    ///
+    /// # Errors
+    ///
+    /// [`ElectionError`].
+    pub fn ingest_lease(
+        &mut self,
+        payload: &[u8],
+        now_ms: u32,
+    ) -> Result<Option<ElectorEvent>, ElectionError> {
+        let frame = match CoordinatorLeaseFrame::decode(payload) {
+            Ok(f) => f,
+            Err(err) => {
+                self.stats.bad_frames = self.stats.bad_frames.wrapping_add(1);
+                return Err(err);
+            }
+        };
+        self.stats.leases_rx = self.stats.leases_rx.wrapping_add(1);
+        if frame.candidate_peer_id == self.self_peer_id {
+            return Ok(None);
+        }
+
+        if frame.state == CoordinatorLeaseState::StepDown {
+            if frame.term >= self.current_term {
+                if frame.term > self.current_term {
+                    self.current_term = frame.term;
+                    self.voted_for = None;
+                }
+                if self.handoff_wait_peer == Some(frame.candidate_peer_id) {
+                    self.handoff_wait_peer = None;
+                    if let Some(ev) = self.maybe_promote(now_ms, frame.timestamp_us) {
+                        return Ok(Some(ev));
+                    }
+                }
+                if self.elected_peer_id == Some(frame.candidate_peer_id) {
+                    self.elected_peer_id = None;
+                    self.elected_priority = 0;
+                    return Ok(Some(ElectorEvent::SteppedDown {
+                        peer_id: frame.candidate_peer_id,
+                        term: frame.term,
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+
+        // Rule 1: Refuse faulted candidates fail-closed.
+        if (frame.health_flags & ELECT_HEALTH_FAULTED) != 0
+            || self.is_peer_faulted(frame.candidate_peer_id)
+        {
+            self.stats.denied_faulted = self.stats.denied_faulted.wrapping_add(1);
+            self.enqueue_ack(CoordinatorVoteAckFrame {
+                voter_peer_id: self.self_peer_id,
+                elected_peer_id: self.elected_peer_id.unwrap_or(0),
+                term: self.current_term.max(1),
+                candidate_id: frame.candidate_peer_id,
+                status: CoordinatorVoteStatus::DeniedFaulted,
+                echo_ts_us: frame.timestamp_us,
+            });
+            return Ok(None);
+        }
+
+        // Rule 2: Strictly reject stale terms (anti-split-brain invariant!).
+        if frame.term < self.current_term {
+            self.stats.denied_stale_term = self.stats.denied_stale_term.wrapping_add(1);
+            self.enqueue_ack(CoordinatorVoteAckFrame {
+                voter_peer_id: self.self_peer_id,
+                elected_peer_id: self.elected_peer_id.unwrap_or(0),
+                term: self.current_term,
+                candidate_id: frame.candidate_peer_id,
+                status: CoordinatorVoteStatus::DeniedStaleTerm,
+                echo_ts_us: frame.timestamp_us,
+            });
+            return Ok(None);
+        }
+
+        // Rule 3: Higher term — yield if candidate outranks us (or we are faulted), else assert
+        // priority dominance via DeniedLowerPriority and bully-preempt cleanly with zero
+        // split-brain (waiting for the lower-priority peer's Granted/StepDown before promoting).
+        if frame.term > self.current_term {
+            let self_outranks = !self.self_faulted
+                && candidate_outranks(
+                    self.self_priority,
+                    self.self_peer_id,
+                    frame.priority,
+                    frame.candidate_peer_id,
+                );
+            if self_outranks {
+                self.current_term = frame.term;
+                self.voted_for = None;
+                self.stats.denied_lower_priority = self.stats.denied_lower_priority.wrapping_add(1);
+                self.enqueue_ack(CoordinatorVoteAckFrame {
+                    voter_peer_id: self.self_peer_id,
+                    elected_peer_id: self.elected_peer_id.unwrap_or(self.self_peer_id),
+                    term: self.current_term,
+                    candidate_id: frame.candidate_peer_id,
+                    status: CoordinatorVoteStatus::DeniedLowerPriority,
+                    echo_ts_us: frame.timestamp_us,
+                });
+                // If we are not currently Coordinator (and not following a superior peer),
+                // immediately claim `frame.term + 1` waiting for `frame.candidate_peer_id` to
+                // step down/grant so we deterministically win without waiting for lease expiry!
+                let superior_active = self.elected_peer_id.is_some_and(|eid| {
+                    eid != self.self_peer_id
+                        && eid != frame.candidate_peer_id
+                        && !self.is_peer_faulted(eid)
+                        && candidate_outranks(
+                            self.elected_priority,
+                            eid,
+                            self.self_priority,
+                            self.self_peer_id,
+                        )
+                });
+                if !self.is_coordinator() && !superior_active {
+                    self.start_claim(now_ms, frame.timestamp_us);
+                    self.handoff_wait_peer = Some(frame.candidate_peer_id);
+                }
+                return Ok(None);
+            }
+
+            if self.is_coordinator() {
+                let old_term = self.current_term;
+                self.stats.step_downs = self.stats.step_downs.wrapping_add(1);
+                let sd = CoordinatorLeaseFrame {
+                    candidate_peer_id: self.self_peer_id,
+                    term: old_term,
+                    priority: self.self_priority,
+                    lease_ttl_ms: 0,
+                    health_flags: if self.self_faulted {
+                        ELECT_HEALTH_FAULTED
+                    } else {
+                        ELECT_HEALTH_OK
+                    },
+                    state: CoordinatorLeaseState::StepDown,
+                    timestamp_us: frame.timestamp_us,
+                };
+                self.enqueue_lease(sd);
+            }
+            self.current_term = frame.term;
+            self.role = CoordinatorRole::Follower;
+            self.handoff_wait_peer = None;
+            self.voted_for = Some((frame.term, frame.candidate_peer_id));
+            self.elected_peer_id = Some(frame.candidate_peer_id);
+            self.elected_priority = frame.priority;
+            self.lease_expiry_ms = now_ms.saturating_add(frame.lease_ttl_ms);
+            self.stats.votes_granted = self.stats.votes_granted.wrapping_add(1);
+            self.enqueue_ack(CoordinatorVoteAckFrame {
+                voter_peer_id: self.self_peer_id,
+                elected_peer_id: frame.candidate_peer_id,
+                term: frame.term,
+                candidate_id: frame.candidate_peer_id,
+                status: CoordinatorVoteStatus::Granted,
+                echo_ts_us: frame.timestamp_us,
+            });
+            return Ok(Some(ElectorEvent::Following {
+                peer_id: frame.candidate_peer_id,
+                term: frame.term,
+            }));
+        }
+
+        // Rule 4: Same term (`frame.term == self.current_term`) — strict one-vote-per-term rule!
+        if self.voted_for == Some((frame.term, frame.candidate_peer_id))
+            || (frame.state == CoordinatorLeaseState::Renew
+                && (self.elected_peer_id == Some(frame.candidate_peer_id)
+                    || (!self.is_coordinator()
+                        && candidate_outranks(
+                            frame.priority,
+                            frame.candidate_peer_id,
+                            self.self_priority,
+                            self.self_peer_id,
+                        ))))
+        {
+            self.role = CoordinatorRole::Follower;
+            self.handoff_wait_peer = None;
+            self.voted_for = Some((frame.term, frame.candidate_peer_id));
+            self.elected_peer_id = Some(frame.candidate_peer_id);
+            self.elected_priority = frame.priority;
+            self.lease_expiry_ms = now_ms.saturating_add(frame.lease_ttl_ms);
+            self.stats.votes_granted = self.stats.votes_granted.wrapping_add(1);
+            self.enqueue_ack(CoordinatorVoteAckFrame {
+                voter_peer_id: self.self_peer_id,
+                elected_peer_id: frame.candidate_peer_id,
+                term: frame.term,
+                candidate_id: frame.candidate_peer_id,
+                status: CoordinatorVoteStatus::Granted,
+                echo_ts_us: frame.timestamp_us,
+            });
+            return Ok(None);
+        }
+
+        // A peer that has not yet granted a remote vote in this term (either unvoted, or a
+        // Candidate holding only its own self-vote) yields immediately to a strictly higher-ranked
+        // candidate in the same term — enabling 1-RTT bully convergence while preserving the
+        // strict one-remote-vote-per-term zero-split-brain invariant.
+        let only_self_or_none = self.voted_for.is_none()
+            || (self.role == CoordinatorRole::Candidate
+                && self.voted_for == Some((frame.term, self.self_peer_id)));
+        let can_grant_same_term = only_self_or_none
+            && (self.self_faulted
+                || candidate_outranks(
+                    frame.priority,
+                    frame.candidate_peer_id,
+                    self.self_priority,
+                    self.self_peer_id,
+                ));
+        if can_grant_same_term {
+            self.role = CoordinatorRole::Follower;
+            self.handoff_wait_peer = None;
+            self.voted_for = Some((frame.term, frame.candidate_peer_id));
+            self.elected_peer_id = Some(frame.candidate_peer_id);
+            self.elected_priority = frame.priority;
+            self.lease_expiry_ms = now_ms.saturating_add(frame.lease_ttl_ms);
+            self.stats.votes_granted = self.stats.votes_granted.wrapping_add(1);
+            self.enqueue_ack(CoordinatorVoteAckFrame {
+                voter_peer_id: self.self_peer_id,
+                elected_peer_id: frame.candidate_peer_id,
+                term: frame.term,
+                candidate_id: frame.candidate_peer_id,
+                status: CoordinatorVoteStatus::Granted,
+                echo_ts_us: frame.timestamp_us,
+            });
+            return Ok(Some(ElectorEvent::Following {
+                peer_id: frame.candidate_peer_id,
+                term: frame.term,
+            }));
+        }
+
+        self.stats.denied_lower_priority = self.stats.denied_lower_priority.wrapping_add(1);
+        self.enqueue_ack(CoordinatorVoteAckFrame {
+            voter_peer_id: self.self_peer_id,
+            elected_peer_id: self.elected_peer_id.unwrap_or(self.self_peer_id),
+            term: self.current_term,
+            candidate_id: frame.candidate_peer_id,
+            status: CoordinatorVoteStatus::DeniedLowerPriority,
+            echo_ts_us: frame.timestamp_us,
+        });
+        Ok(None)
+    }
+
+    /// Decodes and processes an incoming `"EA"` v1 [`CoordinatorVoteAckFrame`] fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// [`ElectionError`].
+    pub fn ingest_vote_ack(
+        &mut self,
+        payload: &[u8],
+        now_ms: u32,
+    ) -> Result<Option<ElectorEvent>, ElectionError> {
+        let ack = match CoordinatorVoteAckFrame::decode(payload) {
+            Ok(a) => a,
+            Err(err) => {
+                self.stats.bad_frames = self.stats.bad_frames.wrapping_add(1);
+                return Err(err);
+            }
+        };
+        self.stats.votes_rx = self.stats.votes_rx.wrapping_add(1);
+        if ack.voter_peer_id == self.self_peer_id || ack.candidate_id != self.self_peer_id {
+            return Ok(None);
+        }
+
+        match ack.status {
+            CoordinatorVoteStatus::Granted => {
+                if self.role == CoordinatorRole::Candidate && ack.term == self.current_term {
+                    self.record_vote(ack.voter_peer_id);
+                    if self.handoff_wait_peer == Some(ack.voter_peer_id) {
+                        self.handoff_wait_peer = None;
+                    }
+                    return Ok(self.maybe_promote(now_ms, ack.echo_ts_us));
+                }
+            }
+            CoordinatorVoteStatus::DeniedStaleTerm | CoordinatorVoteStatus::DeniedLowerPriority => {
+                if ack.term > self.current_term {
+                    self.current_term = ack.term;
+                    self.role = CoordinatorRole::Follower;
+                    self.voted_for = None;
+                    self.handoff_wait_peer = None;
+                    if ack.elected_peer_id != 0 && !self.is_peer_faulted(ack.elected_peer_id) {
+                        self.elected_peer_id = Some(ack.elected_peer_id);
+                        self.lease_expiry_ms = now_ms.saturating_add(self.cfg.lease_ttl_ms);
+                    }
+                }
+            }
+            CoordinatorVoteStatus::DeniedFaulted => {
+                if self.role == CoordinatorRole::Candidate {
+                    self.role = CoordinatorRole::Follower;
+                    self.handoff_wait_peer = None;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Emits the next queued 32-byte `"EL"` v1 lease frame when open, subscribed, and free.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`].
+    pub fn poll_lease_wanted<const N: usize, const TX: usize>(
+        &mut self,
+        topics: &mut Topics<N>,
+        link: &mut Link<TX>,
+        target: (usize, u16),
+        host_time_ns: u64,
+    ) -> Result<bool, PublishError> {
+        self.poll_lease_inner(topics, link, target, host_time_ns, true)
+    }
+
+    /// Emits the next queued 32-byte `"EL"` v1 lease frame when open and free.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`].
+    pub fn poll_lease<const N: usize, const TX: usize>(
+        &mut self,
+        topics: &mut Topics<N>,
+        link: &mut Link<TX>,
+        target: (usize, u16),
+        host_time_ns: u64,
+    ) -> Result<bool, PublishError> {
+        self.poll_lease_inner(topics, link, target, host_time_ns, false)
+    }
+
+    /// Emits the next queued 32-byte `"EA"` v1 vote ACK frame when open, subscribed, and free.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`].
+    pub fn poll_vote_ack_wanted<const N: usize, const TX: usize>(
+        &mut self,
+        topics: &mut Topics<N>,
+        link: &mut Link<TX>,
+        target: (usize, u16),
+        host_time_ns: u64,
+    ) -> Result<bool, PublishError> {
+        self.poll_ack_inner(topics, link, target, host_time_ns, true)
+    }
+
+    /// Emits the next queued 32-byte `"EA"` v1 vote ACK frame when open and free.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`].
+    pub fn poll_vote_ack<const N: usize, const TX: usize>(
+        &mut self,
+        topics: &mut Topics<N>,
+        link: &mut Link<TX>,
+        target: (usize, u16),
+        host_time_ns: u64,
+    ) -> Result<bool, PublishError> {
+        self.poll_ack_inner(topics, link, target, host_time_ns, false)
+    }
+
+    fn poll_lease_inner<const N: usize, const TX: usize>(
+        &mut self,
+        topics: &mut Topics<N>,
+        link: &mut Link<TX>,
+        (topic, field): (usize, u16),
+        host_time_ns: u64,
+        require_subscriber: bool,
+    ) -> Result<bool, PublishError> {
+        if self.lease_len == 0 {
+            return Ok(false);
+        }
+        if !topic_ready(topics, topic, require_subscriber)? || !link.is_free() {
+            return Ok(false);
+        }
+        let Some(frame) = self.lease_ring[self.lease_head] else {
+            return Ok(false);
+        };
+        topics.publish_bytes_flagged_with(
+            link,
+            topic,
+            field,
+            (host_time_ns, SampleFlags::NONE),
+            COORDINATOR_LEASE_LEN,
+            |dst| {
+                frame
+                    .encode(dst)
+                    .ok()
+                    .filter(|&n| n == COORDINATOR_LEASE_LEN)
+                    .map(|_| ())
+            },
+        )?;
+        self.lease_ring[self.lease_head] = None;
+        self.lease_head = (self.lease_head + 1) & (LEASE_RING_CAP - 1);
+        self.lease_len -= 1;
+        self.stats.leases_sent = self.stats.leases_sent.wrapping_add(1);
+        Ok(true)
+    }
+
+    fn poll_ack_inner<const N: usize, const TX: usize>(
+        &mut self,
+        topics: &mut Topics<N>,
+        link: &mut Link<TX>,
+        (topic, field): (usize, u16),
+        host_time_ns: u64,
+        require_subscriber: bool,
+    ) -> Result<bool, PublishError> {
+        if self.ack_len == 0 {
+            return Ok(false);
+        }
+        if !topic_ready(topics, topic, require_subscriber)? || !link.is_free() {
+            return Ok(false);
+        }
+        let Some(ack) = self.ack_ring[self.ack_head] else {
+            return Ok(false);
+        };
+        topics.publish_bytes_flagged_with(
+            link,
+            topic,
+            field,
+            (host_time_ns, SampleFlags::NONE),
+            COORDINATOR_VOTE_ACK_LEN,
+            |dst| {
+                ack.encode(dst)
+                    .ok()
+                    .filter(|&n| n == COORDINATOR_VOTE_ACK_LEN)
+                    .map(|_| ())
+            },
+        )?;
+        self.ack_ring[self.ack_head] = None;
+        self.ack_head = (self.ack_head + 1) & (ACK_RING_CAP - 1);
+        self.ack_len -= 1;
+        self.stats.votes_sent = self.stats.votes_sent.wrapping_add(1);
+        Ok(true)
+    }
+
+    pub(super) fn step_down_inner(
+        &mut self,
+        now_ms: u32,
+        timestamp_us: u64,
+        faulted: bool,
+    ) -> ElectorEvent {
+        let term = self.current_term.max(1);
+        self.role = CoordinatorRole::Follower;
+        self.handoff_wait_peer = None;
+        if self.elected_peer_id == Some(self.self_peer_id) {
+            self.elected_peer_id = None;
+            self.elected_priority = 0;
+        }
+        self.last_tx_ms = now_ms;
+        self.stats.step_downs = self.stats.step_downs.wrapping_add(1);
+        self.enqueue_lease(CoordinatorLeaseFrame {
+            candidate_peer_id: self.self_peer_id,
+            term,
+            priority: self.self_priority,
+            lease_ttl_ms: 0,
+            health_flags: if faulted {
+                ELECT_HEALTH_FAULTED
+            } else {
+                ELECT_HEALTH_OK
+            },
+            state: CoordinatorLeaseState::StepDown,
+            timestamp_us,
+        });
+        ElectorEvent::SteppedDown {
+            peer_id: self.self_peer_id,
+            term,
+        }
+    }
+
+    pub(super) fn maybe_promote(&mut self, now_ms: u32, timestamp_us: u64) -> Option<ElectorEvent> {
+        if self.role == CoordinatorRole::Candidate
+            && !self.self_faulted
+            && self.votes_count >= self.cfg.quorum_size
+            && self.handoff_wait_peer.is_none()
+        {
+            self.role = CoordinatorRole::Coordinator;
+            self.elected_peer_id = Some(self.self_peer_id);
+            self.elected_priority = self.self_priority;
+            self.last_tx_ms = now_ms;
+            self.stats.elections_won = self.stats.elections_won.wrapping_add(1);
+            let renew = self.make_lease_frame(CoordinatorLeaseState::Renew, timestamp_us);
+            self.enqueue_lease(renew);
+            return Some(ElectorEvent::Elected {
+                peer_id: self.self_peer_id,
+                term: self.current_term,
+                votes: self.votes_count as u8,
+            });
+        }
+        None
+    }
+
+    pub(super) fn make_lease_frame(
+        &self,
+        state: CoordinatorLeaseState,
+        timestamp_us: u64,
+    ) -> CoordinatorLeaseFrame {
+        CoordinatorLeaseFrame {
+            candidate_peer_id: self.self_peer_id,
+            term: self.current_term.max(1),
+            priority: self.self_priority,
+            lease_ttl_ms: self.cfg.lease_ttl_ms,
+            health_flags: ELECT_HEALTH_OK | ELECT_HEALTH_CLOCK_LOCKED,
+            state,
+            timestamp_us,
+        }
+    }
+
+    fn record_vote(&mut self, voter: u32) {
+        if self.votes_received[..self.votes_count].contains(&voter) {
+            return;
+        }
+        if self.votes_count < MAX_PEERS {
+            self.votes_received[self.votes_count] = voter;
+            self.votes_count += 1;
+        }
+    }
+
+    pub(super) fn insert_faulted(&mut self, peer_id: u32) {
+        let mut free = None;
+        for (i, &id) in self.faulted_peers.iter().enumerate() {
+            if id == peer_id {
+                return;
+            }
+            if id == 0 && free.is_none() {
+                free = Some(i);
+            }
+        }
+        if let Some(i) = free {
+            self.faulted_peers[i] = peer_id;
+        }
+    }
+
+    pub(super) fn clear_faulted(&mut self, peer_id: u32) {
+        for slot in &mut self.faulted_peers {
+            if *slot == peer_id {
+                *slot = 0;
+            }
+        }
+    }
+
+    pub(super) fn enqueue_lease(&mut self, frame: CoordinatorLeaseFrame) {
+        if self.lease_len == LEASE_RING_CAP {
+            self.lease_head = (self.lease_head + 1) & (LEASE_RING_CAP - 1);
+            self.lease_len -= 1;
+        }
+        let tail = (self.lease_head + self.lease_len) & (LEASE_RING_CAP - 1);
+        self.lease_ring[tail] = Some(frame);
+        self.lease_len += 1;
+    }
+
+    fn enqueue_ack(&mut self, ack: CoordinatorVoteAckFrame) {
+        if self.ack_len == ACK_RING_CAP {
+            self.ack_head = (self.ack_head + 1) & (ACK_RING_CAP - 1);
+            self.ack_len -= 1;
+        }
+        let tail = (self.ack_head + self.ack_len) & (ACK_RING_CAP - 1);
+        self.ack_ring[tail] = Some(ack);
+        self.ack_len += 1;
+    }
+}
+
+fn topic_ready<const N: usize>(
+    topics: &Topics<N>,
+    topic: usize,
+    require_subscriber: bool,
+) -> Result<bool, PublishError> {
+    match topics.state(topic) {
+        None => Err(PublishError::NoSuchTopic),
+        Some(TopicState::Refused { .. }) => Err(PublishError::NotOpen),
+        Some(TopicState::Declaring(_)) => Ok(false),
+        Some(TopicState::Open { subscribers, .. }) => Ok(!require_subscriber || subscribers > 0),
+    }
+}
