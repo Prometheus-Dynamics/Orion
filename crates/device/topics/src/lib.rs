@@ -67,6 +67,7 @@ mod stream;
 mod subscriptions;
 pub mod trigger_sync;
 pub mod vision;
+pub mod vision_health;
 pub mod vision_sync;
 mod wire_exports;
 
@@ -156,6 +157,12 @@ pub use trigger_sync::{
 pub use vision::{
     FusedSnapshot, FusionConfig, FusionReject, FusionStats, MultiCamFusionBuffer, StoredCamFrame,
     VisionPubStats, VisionPublisher, VisionSubStats, VisionSubscriber,
+};
+pub use vision_health::{
+    FleetVisionHealthAggregator, TrackedVisionHealthNode, VH_CAUSE_BUS_MISMATCH, VH_CAUSE_CRC_ERR,
+    VH_CAUSE_LOOP_BREACH, VH_CAUSE_LOOP_WARN, VH_CAUSE_THERMAL_FAULT, VH_CAUSE_THERMAL_WARN,
+    VH_CAUSE_VSYNC_SLIP, VisionHealthAggStats, VisionHealthClass, VisionHealthIngestOutcome,
+    VisionHealthPolicy, VisionHealthReporter, VisionHealthReporterStats, VisionHealthSample,
 };
 pub use vision_sync::{
     FleetVisionSummary, FleetVisionSync, FleetVisionTracker, TrackedVisionNode,
