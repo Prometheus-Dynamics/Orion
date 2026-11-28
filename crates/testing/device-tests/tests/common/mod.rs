@@ -22,6 +22,7 @@ pub mod preview_soak;
 pub mod relay_mux_soak;
 pub mod sector_ota_soak;
 pub mod trigger_sync_soak;
+pub mod vision_health_soak;
 pub mod vision_sync_soak;
 
 use std::fmt;
