@@ -6,6 +6,7 @@
 pub mod autonomy;
 pub mod calib_soak;
 pub mod delta;
+pub mod fleet_ctrl_soak;
 pub mod mesh_soak;
 pub mod motion_soak;
 pub mod perception_soak;
