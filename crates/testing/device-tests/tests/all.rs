@@ -22,6 +22,8 @@ mod fleet_camera_fanout;
 mod fleet_clock_ctrl_soak;
 #[path = "fleet_directory_soak.rs"]
 mod fleet_directory_soak;
+#[path = "fleet_election_failover_soak.rs"]
+mod fleet_election_failover_soak;
 #[path = "fleet_event_replay_soak.rs"]
 mod fleet_event_replay_soak;
 #[path = "fleet_fanin.rs"]
