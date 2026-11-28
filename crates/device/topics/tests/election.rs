@@ -328,3 +328,44 @@ fn fleet_coordinator_elector_allocates_zero_heap_in_steady_state() {
     assert_eq!(coord.stats().bad_frames, 0);
     assert_eq!(foll.stats().bad_frames, 0);
 }
+
+#[test]
+fn straggler_higher_term_claim_converges_immediately_without_livelock() {
+    let mut rig = open_rig();
+    let cfg = ElectorConfig {
+        lease_ttl_ms: 2_000,
+        renew_period_ms: 250,
+        claim_retry_ms: 35,
+        quorum_size: 3,
+    };
+    let mut peers = [
+        FleetCoordinatorElector::<8>::new(101, 400, cfg),
+        FleetCoordinatorElector::<8>::new(102, 300, cfg),
+        FleetCoordinatorElector::<8>::new(103, 200, cfg),
+        FleetCoordinatorElector::<8>::new(104, 200, cfg),
+        FleetCoordinatorElector::<8>::new(105, 100, cfg),
+    ];
+    let mut scratch = [0_u8; TX];
+
+    // Peers 101..104 elect 101 in term=1 while straggler 105 is delayed and bumps to term=2.
+    peers[0].start_claim(10, 10_000);
+    deliver_all(&mut peers[..4], &mut rig, 10, &mut scratch);
+    assert_eq!(peers[0].role(), CoordinatorRole::Coordinator);
+    assert_eq!(peers[0].current_term(), 1);
+
+    // Straggler 105 starts claiming term=1 then retries to term=2 before hearing 101.
+    peers[4].start_claim(10, 10_000);
+    peers[4].start_claim(45, 45_000);
+    assert_eq!(peers[4].current_term(), 2);
+
+    // Deliver 105's higher-term Claim(term=2) across the fleet: active Coordinator 101 must
+    // immediately emit Renew(term=2) so 105 yields to Follower(101) in 1 RTT (no term runaway)!
+    deliver_all(&mut peers, &mut rig, 50, &mut scratch);
+    assert_eq!(peers[0].role(), CoordinatorRole::Coordinator);
+    assert_eq!(peers[0].current_term(), 2);
+    for p in &peers {
+        assert_eq!(p.elected_peer_id(), Some(101));
+        assert_eq!(p.current_term(), 2);
+    }
+    assert_eq!(peers[4].role(), CoordinatorRole::Follower);
+}

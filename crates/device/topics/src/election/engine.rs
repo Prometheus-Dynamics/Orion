@@ -127,9 +127,21 @@ impl<const MAX_PEERS: usize> FleetCoordinatorElector<MAX_PEERS> {
                             self.self_peer_id,
                         )
                 });
-                if !self.is_coordinator() && !superior_active {
+                if self.is_coordinator() {
+                    // Immediately re-broadcast `Renew` at the newly adopted term so a slower
+                    // lower-priority candidate yields to `Follower` instead of bumping terms
+                    // faster than `renew_period_ms`.
+                    self.last_tx_ms = now_ms;
+                    let renew =
+                        self.make_lease_frame(CoordinatorLeaseState::Renew, frame.timestamp_us);
+                    self.enqueue_lease(renew);
+                } else if !superior_active {
                     self.start_claim(now_ms, frame.timestamp_us);
-                    self.handoff_wait_peer = Some(frame.candidate_peer_id);
+                    if frame.state == CoordinatorLeaseState::Renew
+                        || self.elected_peer_id == Some(frame.candidate_peer_id)
+                    {
+                        self.handoff_wait_peer = Some(frame.candidate_peer_id);
+                    }
                 }
                 return Ok(None);
             }
@@ -250,6 +262,19 @@ impl<const MAX_PEERS: usize> FleetCoordinatorElector<MAX_PEERS> {
             status: CoordinatorVoteStatus::DeniedLowerPriority,
             echo_ts_us: frame.timestamp_us,
         });
+        if !self.self_faulted
+            && !self.is_coordinator()
+            && frame.state == CoordinatorLeaseState::Renew
+            && candidate_outranks(
+                self.self_priority,
+                self.self_peer_id,
+                frame.priority,
+                frame.candidate_peer_id,
+            )
+        {
+            self.start_claim(now_ms, frame.timestamp_us);
+            self.handoff_wait_peer = Some(frame.candidate_peer_id);
+        }
         Ok(None)
     }
 
