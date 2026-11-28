@@ -29,6 +29,16 @@ pub use orion_wire::events::{
     EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
     event_severity, event_subsystem,
 };
+pub use orion_wire::exposure_sync::{
+    AWB_GAIN_MAX_Q8_8, AWB_GAIN_MIN_Q8_8, EXP_ACK_ANTI_FLICKER_UNSUPPORTED, EXP_ACK_CLAMP_AWB,
+    EXP_ACK_CLAMP_EXPOSURE, EXP_ACK_CLAMP_GAIN, EXP_ACK_CLAMP_MASK, EXP_ACK_FLAGS_MASK,
+    EXP_ACK_SENSOR_FAULT, EXP_ACK_STALE_EPOCH, EXP_ACK_WRONG_COORDINATOR, EXP_FLAG_FORCE_APPLY,
+    EXP_LOCK_ANTI_FLICKER, EXP_LOCK_AWB, EXP_LOCK_EXPOSURE, EXP_LOCK_FLAGS_MASK, EXP_LOCK_GAIN,
+    EXPOSURE_ACK_LEN, EXPOSURE_ACK_MAGIC, EXPOSURE_GAIN_MAX_Q8_8, EXPOSURE_GAIN_MIN_Q8_8,
+    EXPOSURE_MAX_US, EXPOSURE_MIN_US, EXPOSURE_Q8_8_ONE, EXPOSURE_SYNC_LEN, EXPOSURE_SYNC_MAGIC,
+    EXPOSURE_SYNC_VERSION, ExposureAckFrame, ExposureAckStatus, ExposureSyncError,
+    ExposureSyncFrame,
+};
 pub use orion_wire::fault::{
     FaultError, FaultSeverity, FleetHealthAggregator, FleetHealthEvent, FleetHealthStats,
     MCU_FAULT_DETAIL_LEN, MCU_FAULT_LEN, MCU_FAULT_MAGIC, MCU_FAULT_VERSION, McuFaultCode,

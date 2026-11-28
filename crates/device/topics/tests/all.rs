@@ -16,6 +16,8 @@ mod clock;
 mod election;
 #[path = "events.rs"]
 mod events;
+#[path = "exposure_sync.rs"]
+mod exposure_sync;
 #[path = "fault.rs"]
 mod fault;
 #[path = "fleet_ctrl.rs"]

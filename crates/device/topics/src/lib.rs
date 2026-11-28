@@ -43,6 +43,7 @@ pub mod calibration;
 mod clock;
 pub mod election;
 mod events;
+pub mod exposure_sync;
 pub mod fault;
 pub mod fleet_ctrl;
 pub mod fused_pose;
@@ -79,6 +80,11 @@ pub use election::{
     CoordinatorRole, ElectorConfig, ElectorEvent, ElectorStats, FleetCoordinatorElector,
 };
 pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
+pub use exposure_sync::{
+    AppliedExposureState, ExposureCycleSummary, ExposurePubStats, ExposureRxOutcome,
+    ExposureSubStats, ExposureSyncPublisher, ExposureSyncSettings, ExposureSyncSubscriber,
+    SensorExposureCaps,
+};
 pub use fault::{FleetFaultSubscriber, McuFaultPubStats, McuFaultPublisher};
 pub use fleet_ctrl::{
     FleetControlAgent, FleetControlAgentStats, FleetControlMaster, FleetControlMasterStats,
