@@ -26,6 +26,8 @@ mod fleet_directory_soak;
 mod fleet_election_failover_soak;
 #[path = "fleet_event_replay_soak.rs"]
 mod fleet_event_replay_soak;
+#[path = "fleet_exposure_sync_soak.rs"]
+mod fleet_exposure_sync_soak;
 #[path = "fleet_fanin.rs"]
 mod fleet_fanin;
 #[path = "fleet_fault_failover_soak.rs"]
