@@ -41,6 +41,7 @@ mod batch;
 pub mod calib;
 pub mod calibration;
 mod clock;
+pub mod diag_alert;
 pub mod election;
 mod events;
 pub mod exposure_sync;
@@ -77,6 +78,10 @@ pub use calibration::{
     CalibrationSubscriber,
 };
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
+pub use diag_alert::{
+    AlertAckOutcome, AlertAggStats, AlertReporter, AlertReporterStats, FleetAlertAggregator,
+    FleetAlertSummary,
+};
 pub use election::{
     CoordinatorRole, ElectorConfig, ElectorEvent, ElectorStats, FleetCoordinatorElector,
 };
