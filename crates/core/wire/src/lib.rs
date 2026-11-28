@@ -31,6 +31,7 @@ pub mod packet;
 pub mod param;
 pub mod perception;
 pub mod power;
+pub mod preview;
 pub mod robotics;
 pub mod socket;
 mod source;
@@ -147,6 +148,13 @@ pub use power::{
     POWER_FLAG_VALID, POWER_FLAGS_MASK, POWER_SOC_MAX_PERMILLE, POWER_SOC_UNKNOWN,
     POWER_STATUS_LEN, POWER_STATUS_MAGIC, POWER_STATUS_VERSION, PowerBudgetPolicy, PowerError,
     PowerStatusFrame, PowerTier,
+};
+pub use preview::{
+    PREVIEW_CHUNK_CRC_LEN, PREVIEW_CHUNK_HEADER_LEN, PREVIEW_CHUNK_MAGIC,
+    PREVIEW_CHUNK_MAX_PAYLOAD, PREVIEW_CHUNK_MAX_WIRE_LEN, PREVIEW_CHUNK_VERSION,
+    PREVIEW_MAX_CHUNKS, PreviewChunkFrame, PreviewChunkHeader, PreviewChunker, PreviewCodec,
+    PreviewError, PreviewFrame, PreviewReassembler, PreviewRxStats, compute_preview_chunk_count,
+    preview_chunk_wire_len, preview_seq_newer,
 };
 pub use robotics::{
     FIELD_POSE_LEN, FIELD_POSE_MAGIC, FIELD_POSE_VERSION, FieldPoseFrame, MAX_ANGLE_CDEG,
