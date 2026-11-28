@@ -62,3 +62,5 @@ mod topics;
 mod trigger_sync;
 #[path = "vision.rs"]
 mod vision;
+#[path = "vision_sync.rs"]
+mod vision_sync;

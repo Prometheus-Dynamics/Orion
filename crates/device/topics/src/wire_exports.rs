@@ -179,3 +179,10 @@ pub use orion_wire::vision::{
     VISION_MAGIC, VISION_MAX_TAGS, VISION_VERSION, VisionError, VisionFrameHeader, VisionFrameView,
     VisionFrameWriter, vision_frame_len,
 };
+pub use orion_wire::vision_sync::{
+    VISION_SYNC_ACK_LEN, VISION_SYNC_ACK_MAGIC, VISION_SYNC_FLAG_POSE_VALID,
+    VISION_SYNC_FLAGS_MASK, VISION_SYNC_LEN, VISION_SYNC_MAGIC, VISION_SYNC_MAX_FPS_X10,
+    VISION_SYNC_MAX_LAT_US, VISION_SYNC_MAX_NODES, VISION_SYNC_MAX_REPROJ_X100,
+    VISION_SYNC_VERSION, VisionSyncAckFrame, VisionSyncAckStatus, VisionSyncAnnounceFrame,
+    VisionSyncError,
+};

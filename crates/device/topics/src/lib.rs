@@ -66,6 +66,7 @@ mod stream;
 mod subscriptions;
 pub mod trigger_sync;
 pub mod vision;
+pub mod vision_sync;
 mod wire_exports;
 
 pub use batch::{BatchStats, SampleBatch};
@@ -150,6 +151,10 @@ pub use trigger_sync::{
 pub use vision::{
     FusedSnapshot, FusionConfig, FusionReject, FusionStats, MultiCamFusionBuffer, StoredCamFrame,
     VisionPubStats, VisionPublisher, VisionSubStats, VisionSubscriber,
+};
+pub use vision_sync::{
+    FleetVisionSummary, FleetVisionSync, FleetVisionTracker, TrackedVisionNode,
+    VisionSyncAckOutcome, VisionSyncClientStats, VisionTelemetry, VisionTrackerStats,
 };
 pub use wire_exports::*;
 
