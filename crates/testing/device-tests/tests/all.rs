@@ -42,6 +42,8 @@ mod fleet_ota_delta_soak;
 mod fleet_perception_vo_soak;
 #[path = "fleet_power_brownout_soak.rs"]
 mod fleet_power_brownout_soak;
+#[path = "fleet_preview_stream_soak.rs"]
+mod fleet_preview_stream_soak;
 #[path = "fleet_robotics_autonomy_soak.rs"]
 mod fleet_robotics_autonomy_soak;
 #[path = "fleet_soak.rs"]

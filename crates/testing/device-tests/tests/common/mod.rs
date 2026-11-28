@@ -12,6 +12,7 @@ pub mod mesh_soak;
 pub mod motion_soak;
 pub mod perception_soak;
 pub mod power_soak;
+pub mod preview_soak;
 
 use std::fmt;
 use std::fs::File;
