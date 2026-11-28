@@ -61,7 +61,9 @@ pub mod sector_ota;
 mod spec;
 mod stream;
 mod subscriptions;
+pub mod trigger_sync;
 pub mod vision;
+mod wire_exports;
 
 pub use batch::{BatchStats, SampleBatch};
 pub use calib::{
@@ -100,149 +102,6 @@ pub use motion::{
 };
 pub use orion_device_core::{RETRY_MS, Request, SendError};
 pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
-pub use orion_wire::batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
-pub use orion_wire::calib::{
-    CALIB_ACCEL_BIAS_MAX_MG, CALIB_ACK_LEN, CALIB_ACK_MAGIC, CALIB_ACK_VERSION,
-    CALIB_FLAG_CLOCK_LOCKED, CALIB_FLAG_FACTORY, CALIB_FLAG_FIELD, CALIB_FLAG_FORCE_APPLY,
-    CALIB_FLAGS_MASK, CALIB_GYRO_BIAS_MAX_MDPS, CALIB_IMU_SCALE_MAX_Q14, CALIB_IMU_SCALE_MIN_Q14,
-    CALIB_KIND_UNKNOWN, CALIB_Q14_ONE, CalibAck, CalibAckStatus, CalibError, CalibPayload,
-    CalibSensorKind, CameraExtrinsicsCalib, CameraIntrinsicsCalib, ImuBiasCalib, SENSOR_CALIB_LEN,
-    SENSOR_CALIB_MAGIC, SENSOR_CALIB_VERSION, SensorCalibRecord,
-};
-pub use orion_wire::calibration::{
-    CALIB_Q15_ONE, CALIB_SRC_CLOCK_LOCKED, CALIB_SRC_EXTRINSICS_VALID, CALIB_SRC_FACTORY,
-    CALIB_SRC_FIELD_BOARD, CALIB_SRC_SELF_CAL, CAMERA_CALIB_ACK_LEN, CAMERA_CALIB_LEN,
-    CalibrationAckFrame, CalibrationAckStatus, CalibrationError, CameraCalibrationFrame,
-    validate_calibration_frame,
-};
-pub use orion_wire::clock::{
-    CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,
-    SyncRequest, SyncSample,
-};
-pub use orion_wire::election::{
-    COORDINATOR_LEASE_LEN, COORDINATOR_VOTE_ACK_LEN, CoordinatorLeaseFrame, CoordinatorLeaseState,
-    CoordinatorVoteAckFrame, CoordinatorVoteStatus, ElectionError,
-};
-pub use orion_wire::events::{
-    EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,
-    EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
-    event_severity, event_subsystem,
-};
-pub use orion_wire::fault::{
-    FaultError, FaultSeverity, FleetHealthAggregator, FleetHealthEvent, FleetHealthStats,
-    MCU_FAULT_DETAIL_LEN, MCU_FAULT_LEN, MCU_FAULT_MAGIC, MCU_FAULT_VERSION, McuFaultCode,
-    McuFaultFrame, PeerFaultRecord, fault_triggers_failover,
-};
-pub use orion_wire::fleet_ctrl::{
-    CameraPipelineConfig, ClockSyncFilter, ClockSyncFilterConfig, ClockSyncFilterStats,
-    FCTRL_EXPOSURE_MAX_US, FCTRL_EXPOSURE_MIN_US, FCTRL_FIELD_AE, FCTRL_FIELD_DICT,
-    FCTRL_FIELD_EXPOSURE, FCTRL_FIELD_GAIN, FCTRL_FIELD_PIPELINE, FCTRL_FIELD_TAG_SIZE,
-    FCTRL_FIELDS_ALL, FCTRL_FLAG_FORCE_APPLY, FCTRL_FLAG_PERSIST, FCTRL_FLAGS_MASK,
-    FCTRL_GAIN_MAX_Q8, FCTRL_GAIN_MIN_Q8, FCTRL_GAIN_Q8_ONE, FCTRL_TAG_SIZE_MAX_MM,
-    FCTRL_TAG_SIZE_MIN_MM, FLEET_CTRL_ACK_LEN, FLEET_CTRL_ACK_MAGIC, FLEET_CTRL_ACK_VERSION,
-    FLEET_CTRL_CMD_LEN, FLEET_CTRL_CMD_MAGIC, FLEET_CTRL_CMD_VERSION, FiducialDict,
-    FleetControlAck, FleetControlCmd, FleetControlStatus, FleetCtrlError, TIME_SYNC_LEN,
-    TIME_SYNC_MAGIC, TIME_SYNC_VERSION, TS_FLAG_LOCKED, TS_FLAG_STRATUM_MASTER, TS_FLAGS_MASK,
-    TS_STRATUM_UNSYNCED, TimeSyncBeacon, TimeSyncKind, TimeSyncSample,
-};
-pub use orion_wire::fused_pose::{
-    FLAG_CLOCK_LOCKED, FLAG_COPLANAR_CONSENSUS, FLAG_EXTRINSICS_APPLIED, FLAG_LOW_AMBIGUITY,
-    FLAG_MULTI_TAG, FUSED_POSE_LEN, FUSED_POSE_Q15_ONE, FusedPoseError, FusedPoseObservationFrame,
-    validate_pose_observation,
-};
-pub use orion_wire::health::{
-    HEALTH_BEACON_LEN, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_LOW_MEM,
-    HEALTH_FLAG_OTA_PENDING, HEALTH_FLAG_STREAMING, HEALTH_FLAG_THERMAL_WARN, HealthBeacon,
-    HealthError, PeerHealthConfig, PeerHealthEvent, PeerHealthMonitor, PeerHealthSnapshot,
-    PeerHealthState, TEMP_UNAVAILABLE, health_reset,
-};
-pub use orion_wire::identity::{
-    CAP_CAMERA, CAP_CLOCKSYNC, CAP_DISPLAY, CAP_HEALTH, CAP_OTA, CAP_PARAMS, CAP_TELEMETRY,
-    CAP_TOUCH, CAP_VISION, CAP_WEB, DESCRIPTOR_LEN, DescriptorError, FleetDirectory,
-    FleetDirectoryConfig, FleetEntry, FleetEvent, FleetNodeState, NodeDescriptor, SERIAL_MAX_LEN,
-    chip_arch,
-};
-pub use orion_wire::media::{
-    MEDIA_CHUNK_HEADER_LEN, MEDIA_FLAG_DELTA, MEDIA_FLAG_KEYFRAME, MEDIA_HEADER_LEN,
-    MEDIA_MIN_CHUNK_BYTES, MediaChunkView, MediaDropReason, MediaError, MediaFrameHeader,
-    MediaReassembler, MediaRxEvent, MediaRxStats, MediaSegmenter,
-};
-pub use orion_wire::mesh::{
-    DENSE_TAG_2D_LEN, DENSE_TAG_BATCH_MAGIC, DENSE_TAG_BATCH_MAX_LEN, DENSE_TAG_BATCH_VERSION,
-    DENSE_TAG_FLAG_CLOCK_LOCKED, DENSE_TAG_FLAG_EXPOSURE_VALID, DENSE_TAG_FLAG_MULTI_FAMILY,
-    DENSE_TAG_FLAG_TRUNCATED, DENSE_TAG_FLAGS_MASK, DENSE_TAG_HEADER_LEN, DENSE_TAG_MAX_DETECTIONS,
-    DENSE_TAG_POSE_LEN, DenseTag2d, DenseTagBatchFrame, DenseTagBatchHeader, DenseTagBatchView,
-    DenseTagEntry, DenseTagIter, DenseTagPose, MCU_PEER_BEACON_LEN, MCU_PEER_BEACON_MAGIC,
-    MCU_PEER_BEACON_VERSION, MESH_CAP_CAMERA, MESH_CAP_CLOCKSYNC, MESH_CAP_DISPLAY,
-    MESH_CAP_GATEWAY, MESH_CAP_OTA, MESH_CAP_TELEMETRY, MESH_CAP_VISION, MESH_CAP_WEB_UI,
-    MESH_CAPS_MASK, MESH_CRC_LEN, MESH_DEFAULT_PEERS, MESH_DEFAULT_PRIORITY,
-    MESH_FLAG_CLOCK_LOCKED, MESH_FLAG_DEGRADED, MESH_FLAG_PRIMARY_CLAIM, MESH_FLAG_STREAMING,
-    MESH_FLAGS_MASK, McuPeerBeacon, McuPeerEntry, McuPeerTable, McuPeerTableConfig,
-    McuPeerTableStats, McuTransportKind, MeshError, PeerTableEvent, dense_tag_batch_len,
-    tag_family,
-};
-pub use orion_wire::motion::{
-    DRIVE_TWIST_LEN, DRIVE_TWIST_MAGIC, DRIVE_TWIST_VERSION, DriveTwistCommand,
-    IMU_FLAG_ACCEL_VALID, IMU_FLAG_ATTITUDE_VALID, IMU_FLAG_CALIBRATED, IMU_FLAG_CLOCK_LOCKED,
-    IMU_FLAG_GYRO_VALID, IMU_FLAG_TEMP_VALID, IMU_FLAG_VALID, IMU_FLAGS_MASK, IMU_ODOM_LEN,
-    IMU_ODOM_MAGIC, IMU_ODOM_VERSION, ImuOdometryFrame, MOTION_MAX_ANGLE_CDEG, MotionError,
-    TWIST_FLAG_ACTIVE, TWIST_FLAG_BRAKE, TWIST_FLAG_CLOCK_LOCKED, TWIST_FLAGS_MASK,
-};
-pub use orion_wire::ota_delta::{
-    CopyBlock, DEFAULT_BLOCK_SIZE, DELTA_ACK_LEN, DELTA_BEGIN_LEN, DELTA_CHUNK_HEADER_LEN,
-    DELTA_COMMIT_LEN, DELTA_COPY_BLOCK_LEN, DELTA_WRITE_HEADER_LEN, DeltaAck, DeltaBegin,
-    DeltaCommit, DeltaError, DeltaFrame, DeltaPlanSummary, DeltaStatus, MAX_BLOCK_SIZE,
-    MIN_BLOCK_SIZE, OTA_DELTA_ACK_MAGIC, OTA_DELTA_MAGIC, OTA_DELTA_VERSION, PlannedOp, WriteBlock,
-    WriteChunk, block_size_shift, diff_blocks,
-};
-pub use orion_wire::param::{
-    PARAM_ACK_LEN, PARAM_ENTRY_MAX_LEN, PARAM_FLAG_SNAPSHOT, PARAM_HEADER_LEN, ParamAck,
-    ParamEntry, ParamError, ParamSetReader, ParamSetWriter, ParamStatus, ParamType, ParamValue,
-};
-pub use orion_wire::perception::{
-    BLOB_FLAG_CLOCK_LOCKED, BLOB_FLAG_EXPOSURE_VALID, BLOB_FLAG_TRUNCATED, BLOB_FLAGS_MASK,
-    BLOB_OBS_LEN, BlobObservation, BlobObservationIter, COLOR_BLOB_HEADER_LEN, COLOR_BLOB_MAGIC,
-    COLOR_BLOB_MAX_BLOBS, COLOR_BLOB_VERSION, ColorBlobHeader, ColorBlobView, ColorBlobWriter,
-    PERCEPTION_CRC_LEN, PERCEPTION_MAX_ANGLE_CDEG, PerceptionError, VISUAL_ODOM_LEN,
-    VISUAL_ODOM_MAGIC, VISUAL_ODOM_VERSION, VO_FLAG_CLOCK_LOCKED, VO_FLAG_KEYFRAME,
-    VO_FLAG_LOW_TEXTURE, VO_FLAG_SCALE_VALID, VO_FLAG_VALID, VO_FLAGS_MASK, VO_Q12_ONE,
-    VisualOdometryFrame, color_blob_frame_len,
-};
-pub use orion_wire::power::{
-    BUDGET_FLAG_CLOCK_LOCKED, BUDGET_FLAG_DERATE_DRIVE, BUDGET_FLAG_SHED_PREVIEW,
-    BUDGET_FLAG_SHUTDOWN_IMMINENT, BUDGET_FLAG_THERMAL_LIMIT, BUDGET_FLAGS_MASK, POWER_BUDGET_LEN,
-    POWER_BUDGET_MAGIC, POWER_BUDGET_VERSION, POWER_FLAG_BROWNOUT_WARN, POWER_FLAG_CHARGING,
-    POWER_FLAG_CLOCK_LOCKED, POWER_FLAG_OVERCURRENT, POWER_FLAG_SOC_VALID, POWER_FLAG_THERMAL_WARN,
-    POWER_FLAG_VALID, POWER_FLAGS_MASK, POWER_SOC_MAX_PERMILLE, POWER_SOC_UNKNOWN,
-    POWER_STATUS_LEN, POWER_STATUS_MAGIC, POWER_STATUS_VERSION, PowerBudgetPolicy, PowerError,
-    PowerStatusFrame, PowerTier,
-};
-pub use orion_wire::preview::{
-    PREVIEW_CHUNK_CRC_LEN, PREVIEW_CHUNK_HEADER_LEN, PREVIEW_CHUNK_MAGIC,
-    PREVIEW_CHUNK_MAX_PAYLOAD, PREVIEW_CHUNK_MAX_WIRE_LEN, PREVIEW_CHUNK_VERSION,
-    PREVIEW_MAX_CHUNKS, PreviewChunkFrame, PreviewChunkHeader, PreviewChunker, PreviewCodec,
-    PreviewError, PreviewFrame, PreviewReassembler, PreviewRxStats, compute_preview_chunk_count,
-    preview_chunk_wire_len, preview_seq_newer,
-};
-pub use orion_wire::robotics::{
-    FIELD_POSE_LEN, FIELD_POSE_MAGIC, FIELD_POSE_VERSION, FieldPoseFrame, MAX_ANGLE_CDEG,
-    ObstacleRadarFrame, POSE_FLAG_CLOCK_LOCKED, POSE_FLAG_MULTI_CAM, POSE_FLAG_VALID,
-    POSE_FLAG_VEL_VALID, RADAR_CRC_LEN, RADAR_HEADER_LEN, RADAR_INVALID_MM, RADAR_MAGIC,
-    RADAR_MAX_FOV_CDEG, RADAR_MAX_SECTORS, RADAR_NO_RETURN_MM, RADAR_VERSION, RoboticsError,
-    radar_frame_len,
-};
-pub use orion_wire::sector_ota::{
-    MemSectorFlash, OTA_ACK_LEN, OTA_CHUNK_MAX_WIRE_LEN, OTA_SECTOR_BYTES, OtaDeltaAck,
-    OtaDeltaAckStatus, OtaDeltaChunkFrame, OtaDeltaChunkHeader, OtaDeltaError, OtaDeltaEvent,
-    OtaDeltaRxStats, SectorDeltaPlan, SectorFlashBackend, SectorOp, SectorPlanEntry,
-    plan_sector_delta,
-};
-pub use orion_wire::vision::{
-    MAX_TAG_HAMMING, QUAT_Q14_ONE, TAG_OBS_LEN, TagObservation, TagObservationIter, VISION_CRC_LEN,
-    VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VISION_FLAG_TRUNCATED, VISION_HEADER_LEN,
-    VISION_MAGIC, VISION_MAX_TAGS, VISION_VERSION, VisionError, VisionFrameHeader, VisionFrameView,
-    VisionFrameWriter, vision_frame_len,
-};
 pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, delta_reject};
 pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
 pub use perception::{
@@ -268,10 +127,15 @@ pub use stream::{FrameStreamRx, FrameStreamTx, FrameStreamTxStats};
 pub use subscriptions::{
     Sample, SubscribeSpec, SubscriptionHeard, SubscriptionState, Subscriptions,
 };
+pub use trigger_sync::{
+    FleetTriggerScheduler, TriggerCaptureEvent, TriggerCycleSummary, TriggerRxOutcome,
+    TriggerSchedStats, TriggerScheduleConfig, TriggerSubStats, TriggerSyncSubscriber,
+};
 pub use vision::{
     FusedSnapshot, FusionConfig, FusionReject, FusionStats, MultiCamFusionBuffer, StoredCamFrame,
     VisionPubStats, VisionPublisher, VisionSubStats, VisionSubscriber,
 };
+pub use wire_exports::*;
 
 use orion_device_core::codec::{Reader, Writer};
 use orion_device_core::{Link, Requests};

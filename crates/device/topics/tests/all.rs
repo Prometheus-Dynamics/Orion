@@ -52,5 +52,7 @@ mod stream;
 mod subscriptions;
 #[path = "topics.rs"]
 mod topics;
+#[path = "trigger_sync.rs"]
+mod trigger_sync;
 #[path = "vision.rs"]
 mod vision;
