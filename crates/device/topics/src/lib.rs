@@ -59,6 +59,7 @@ mod param;
 pub mod perception;
 pub mod power;
 pub mod preview;
+pub mod relay_mux;
 pub mod robotics;
 pub mod sector_ota;
 mod spec;
@@ -131,6 +132,10 @@ pub use power::{
     PowerPubStats, PowerPublisher, PowerSubStats, PowerSubscriber,
 };
 pub use preview::{PreviewPubStats, PreviewPublisher, PreviewSubscriber};
+pub use relay_mux::{
+    FleetRelayMux, RelayAckOutcome, RelayMuxConfig, RelayMuxStats, RelaySinkEndpoint,
+    RelaySinkEndpointStats, RelaySinkSnapshot, RelaySinkState,
+};
 pub use robotics::{
     FieldPosePublisher, FieldPoseSubscriber, ObstacleRadarPublisher, ObstacleRadarSubscriber,
     RoboticsPubStats, RoboticsSubStats, SafetyConfig, SafetyReason, SafetyState,

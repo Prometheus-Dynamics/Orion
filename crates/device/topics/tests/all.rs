@@ -48,6 +48,8 @@ mod perception;
 mod power;
 #[path = "preview.rs"]
 mod preview;
+#[path = "relay_mux.rs"]
+mod relay_mux;
 #[path = "robotics.rs"]
 mod robotics;
 #[path = "sector_ota.rs"]
