@@ -38,6 +38,7 @@ pub mod param;
 pub mod perception;
 pub mod power;
 pub mod preview;
+pub mod relay_mux;
 pub mod robotics;
 pub mod sector_ota;
 pub mod socket;
@@ -218,6 +219,14 @@ pub use preview::{
     PREVIEW_MAX_CHUNKS, PreviewChunkFrame, PreviewChunkHeader, PreviewChunker, PreviewCodec,
     PreviewError, PreviewFrame, PreviewReassembler, PreviewRxStats, compute_preview_chunk_count,
     preview_chunk_wire_len, preview_seq_newer,
+};
+pub use relay_mux::{
+    RELAY_ACK_LEN, RELAY_ACK_MAGIC, RELAY_CRC_LEN, RELAY_FLAG_COALESCED, RELAY_FLAG_END_OF_FRAME,
+    RELAY_FLAG_KEYFRAME, RELAY_FLAGS_MASK, RELAY_FRAME_HEADER_LEN, RELAY_FRAME_MAGIC,
+    RELAY_FRAME_MAX_WIRE_LEN, RELAY_FRAME_OVERHEAD, RELAY_MAX_CHUNKS, RELAY_MAX_DIM,
+    RELAY_MAX_LAT_US, RELAY_MAX_PAYLOAD, RELAY_MUX_VERSION, RELAY_SINK_BROADCAST, RelayAckFrame,
+    RelayAckStatus, RelayCodec, RelayFrameHeader, RelayFrameView, RelayMuxError,
+    decode_relay_frame, encode_relay_frame, relay_frame_wire_len,
 };
 pub use robotics::{
     FIELD_POSE_LEN, FIELD_POSE_MAGIC, FIELD_POSE_VERSION, FieldPoseFrame, MAX_ANGLE_CDEG,
