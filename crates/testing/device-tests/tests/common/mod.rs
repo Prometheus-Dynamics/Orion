@@ -5,6 +5,7 @@
 
 pub mod autonomy;
 pub mod calib_soak;
+pub mod calibration_soak;
 pub mod delta;
 pub mod fault_soak;
 pub mod fleet_ctrl_soak;

@@ -14,6 +14,8 @@ mod firmware;
 mod fleet_backpressure;
 #[path = "fleet_calib_sync_soak.rs"]
 mod fleet_calib_sync_soak;
+#[path = "fleet_calibration_sync_soak.rs"]
+mod fleet_calibration_sync_soak;
 #[path = "fleet_camera_fanout.rs"]
 mod fleet_camera_fanout;
 #[path = "fleet_clock_ctrl_soak.rs"]
