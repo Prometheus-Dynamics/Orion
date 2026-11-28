@@ -33,6 +33,7 @@ pub mod perception;
 pub mod power;
 pub mod preview;
 pub mod robotics;
+pub mod sector_ota;
 pub mod socket;
 mod source;
 pub mod stream;
@@ -162,6 +163,14 @@ pub use robotics::{
     POSE_FLAG_VEL_VALID, RADAR_CRC_LEN, RADAR_HEADER_LEN, RADAR_INVALID_MM, RADAR_MAGIC,
     RADAR_MAX_FOV_CDEG, RADAR_MAX_SECTORS, RADAR_NO_RETURN_MM, RADAR_VERSION, RoboticsError,
     radar_frame_len,
+};
+pub use sector_ota::{
+    MemSectorFlash, OTA_ACK_LEN, OTA_CHUNK_CRC_LEN, OTA_CHUNK_HEADER_LEN, OTA_CHUNK_MAX_PAYLOAD,
+    OTA_CHUNK_MAX_WIRE_LEN, OTA_SECTOR_ACK_MAGIC, OTA_SECTOR_BYTES, OTA_SECTOR_MAGIC,
+    OTA_SECTOR_MAX_CHUNKS, OTA_SECTOR_VERSION, OtaDeltaAck, OtaDeltaAckStatus, OtaDeltaChunkFrame,
+    OtaDeltaChunkHeader, OtaDeltaError, OtaDeltaEvent, OtaDeltaReceiver, OtaDeltaRxStats,
+    SectorDeltaPlan, SectorFlashBackend, SectorOp, SectorPlanEntry, compute_ota_chunk_count,
+    ota_chunk_wire_len, ota_full_chunk_mask, plan_sector_delta,
 };
 pub use stream::{StreamDecoder, StreamEncoder, encode_frame, encode_message, max_encoded_len};
 pub use vision::{
