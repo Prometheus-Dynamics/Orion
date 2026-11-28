@@ -39,6 +39,7 @@
 
 mod batch;
 pub mod calib;
+pub mod calibration;
 mod clock;
 mod events;
 pub mod fault;
@@ -64,6 +65,10 @@ pub use batch::{BatchStats, SampleBatch};
 pub use calib::{
     CalibPubStats, CalibPublisher, CalibReceiver, CalibRxStats, CalibSyncManager, CalibSyncState,
     CalibSyncStats,
+};
+pub use calibration::{
+    CalibrationPubStats, CalibrationPublisher, CalibrationRxOutcome, CalibrationSubStats,
+    CalibrationSubscriber,
 };
 pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
 pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
@@ -94,6 +99,12 @@ pub use orion_wire::calib::{
     CALIB_KIND_UNKNOWN, CALIB_Q14_ONE, CalibAck, CalibAckStatus, CalibError, CalibPayload,
     CalibSensorKind, CameraExtrinsicsCalib, CameraIntrinsicsCalib, ImuBiasCalib, SENSOR_CALIB_LEN,
     SENSOR_CALIB_MAGIC, SENSOR_CALIB_VERSION, SensorCalibRecord,
+};
+pub use orion_wire::calibration::{
+    CALIB_Q15_ONE, CALIB_SRC_CLOCK_LOCKED, CALIB_SRC_EXTRINSICS_VALID, CALIB_SRC_FACTORY,
+    CALIB_SRC_FIELD_BOARD, CALIB_SRC_SELF_CAL, CAMERA_CALIB_ACK_LEN, CAMERA_CALIB_LEN,
+    CalibrationAckFrame, CalibrationAckStatus, CalibrationError, CameraCalibrationFrame,
+    validate_calibration_frame,
 };
 pub use orion_wire::clock::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, SYNC_REPLY_MAX_LEN, SYNC_REQUEST_MAX_LEN, SyncReply,

@@ -8,6 +8,8 @@ static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::syst
 mod batch;
 #[path = "calib.rs"]
 mod calib;
+#[path = "calibration.rs"]
+mod calibration;
 #[path = "clock.rs"]
 mod clock;
 #[path = "events.rs"]
