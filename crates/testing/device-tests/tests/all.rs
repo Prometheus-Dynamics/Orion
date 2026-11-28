@@ -56,6 +56,8 @@ mod fleet_robotics_autonomy_soak;
 mod fleet_sector_ota_soak;
 #[path = "fleet_soak.rs"]
 mod fleet_soak;
+#[path = "fleet_trigger_sync_soak.rs"]
+mod fleet_trigger_sync_soak;
 #[path = "fleet_usbfs_budget_soak.rs"]
 mod fleet_usbfs_budget_soak;
 #[path = "fleet_vision_fusion_soak.rs"]
