@@ -9,6 +9,7 @@ pub mod calibration_soak;
 pub mod delta;
 pub mod fault_soak;
 pub mod fleet_ctrl_soak;
+pub mod fused_pose_soak;
 pub mod mesh_soak;
 pub mod motion_soak;
 pub mod perception_soak;

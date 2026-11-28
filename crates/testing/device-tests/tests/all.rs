@@ -30,6 +30,8 @@ mod fleet_fanin;
 mod fleet_fault_failover_soak;
 #[path = "fleet_full_mission_soak.rs"]
 mod fleet_full_mission_soak;
+#[path = "fleet_fused_pose_soak.rs"]
+mod fleet_fused_pose_soak;
 #[path = "fleet_hotplug.rs"]
 mod fleet_hotplug;
 #[path = "fleet_mesh_dense_tags_soak.rs"]
