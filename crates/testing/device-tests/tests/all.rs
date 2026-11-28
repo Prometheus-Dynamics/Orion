@@ -26,6 +26,8 @@ mod fleet_fanin;
 mod fleet_full_mission_soak;
 #[path = "fleet_hotplug.rs"]
 mod fleet_hotplug;
+#[path = "fleet_mesh_dense_tags_soak.rs"]
+mod fleet_mesh_dense_tags_soak;
 #[path = "fleet_motion_drive_soak.rs"]
 mod fleet_motion_drive_soak;
 #[path = "fleet_ota_clock_soak.rs"]
