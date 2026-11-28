@@ -31,6 +31,7 @@ pub mod media;
 pub mod mesh;
 pub mod motion;
 pub mod ota_delta;
+pub mod ota_rollout;
 pub mod packet;
 pub mod param;
 pub mod perception;
@@ -165,6 +166,15 @@ pub use ota_delta::{
     DeltaCommit, DeltaError, DeltaFrame, DeltaPlanSummary, DeltaStatus, MAX_BLOCK_SIZE,
     MIN_BLOCK_SIZE, OTA_DELTA_ACK_MAGIC, OTA_DELTA_MAGIC, OTA_DELTA_VERSION, PlannedOp, WriteBlock,
     WriteChunk, block_size_shift, diff_blocks,
+};
+pub use ota_rollout::{
+    OTA_ROLLOUT_ACK_LEN, OTA_ROLLOUT_ACK_MAGIC, OTA_ROLLOUT_LEN, OTA_ROLLOUT_MAGIC,
+    OTA_ROLLOUT_MAX_BOOT_ATTEMPT, OTA_ROLLOUT_MAX_DEADLINE_MS, OTA_ROLLOUT_MAX_HEALTHY_TICKS,
+    OTA_ROLLOUT_MIN_DEADLINE_MS, OTA_ROLLOUT_MIN_HEALTHY_TICKS, OTA_ROLLOUT_VERSION,
+    OtaRolloutAckFrame, OtaRolloutDirectiveFrame, OtaRolloutError, OtaRolloutPhase, OtaSlotState,
+    ROLLOUT_FAULT_BROWNOUT, ROLLOUT_FAULT_CAMERA, ROLLOUT_FAULT_FLASH, ROLLOUT_FAULT_LINK,
+    ROLLOUT_FAULT_MASK, ROLLOUT_FAULT_STALE_EPOCH, ROLLOUT_FAULT_WATCHDOG,
+    ROLLOUT_FAULT_WRONG_COORDINATOR, ROLLOUT_HW_FAULT_MASK,
 };
 pub use packet::{CanLinkIds, Reassembler, Segment, SegmentMtu, Segmenter};
 pub use param::{
