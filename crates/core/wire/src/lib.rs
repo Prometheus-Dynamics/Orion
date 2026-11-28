@@ -17,6 +17,7 @@ pub mod calib;
 pub mod clock;
 mod crc;
 pub mod events;
+pub mod fault;
 pub mod fleet_ctrl;
 pub mod frame;
 pub mod health;
@@ -55,6 +56,11 @@ pub use events::{
     EVENT_BATCH_HEADER_LEN, EVENT_BATCH_MAGIC, EVENT_BATCH_MAX_RECORDS, EVENT_BATCH_VERSION,
     EVENT_RECORD_LEN, EventBatchReader, EventBatchWriter, EventError, EventRecord, EventRing,
     event_severity, event_subsystem,
+};
+pub use fault::{
+    FaultError, FaultSeverity, FleetHealthAggregator, FleetHealthEvent, FleetHealthStats,
+    MCU_FAULT_DETAIL_LEN, MCU_FAULT_LEN, MCU_FAULT_MAGIC, MCU_FAULT_VERSION, McuFaultCode,
+    McuFaultFrame, PeerFaultRecord, fault_triggers_failover,
 };
 pub use fleet_ctrl::{
     CameraPipelineConfig, ClockSyncFilter, ClockSyncFilterConfig, ClockSyncFilterStats,

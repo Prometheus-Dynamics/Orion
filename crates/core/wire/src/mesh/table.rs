@@ -41,6 +41,8 @@ pub struct McuPeerEntry {
     pub updates: u32,
     /// Number of reboots detected (`uptime_s` rollback) for this peer.
     pub reboots: u32,
+    /// True while an active critical camera/pipeline fault demotes this peer in election.
+    pub faulted: bool,
 }
 
 /// Lifecycle and election events emitted by [`McuPeerTable`].
@@ -133,9 +135,14 @@ impl McuPeerTableStats {
 type ElectionScore = (u8, u8, u8, u8, u32);
 
 #[inline]
-const fn camera_host_score(b: &McuPeerBeacon) -> ElectionScore {
+const fn camera_host_score(entry: &McuPeerEntry) -> ElectionScore {
+    let b = &entry.beacon;
     (
-        if b.is_degraded() { 0 } else { 1 },
+        if entry.faulted || b.is_degraded() {
+            0
+        } else {
+            1
+        },
         b.priority,
         if b.has_cap(MESH_CAP_VISION) { 1 } else { 0 },
         b.transport.rank(),
@@ -328,6 +335,7 @@ impl<const N: usize> McuPeerTable<N> {
             entry.updates = entry.updates.wrapping_add(1);
             if beacon.uptime_s < prev_uptime {
                 entry.reboots = entry.reboots.wrapping_add(1);
+                entry.faulted = false;
                 self.stats.reboots = self.stats.reboots.wrapping_add(1);
                 on_event(PeerTableEvent::Rebooted {
                     slot: idx,
@@ -349,6 +357,7 @@ impl<const N: usize> McuPeerTable<N> {
                 last_seen_ms: now_ms,
                 updates: 1,
                 reboots: 0,
+                faulted: false,
             });
             self.stats.joins = self.stats.joins.wrapping_add(1);
             on_event(PeerTableEvent::Joined {
@@ -411,6 +420,29 @@ impl<const N: usize> McuPeerTable<N> {
         removed
     }
 
+    /// Marks `node_id` as critically faulted (`faulted = true`) or recovered (`faulted = false`),
+    /// immediately re-running deterministic primary camera-host election without waiting for
+    /// lease expiry. Returns `true` if `node_id` was present in the table.
+    pub fn set_peer_faulted(
+        &mut self,
+        node_id: u32,
+        faulted: bool,
+        mut on_event: impl FnMut(PeerTableEvent),
+    ) -> bool {
+        let mut found = false;
+        for entry in self.slots.iter_mut().flatten() {
+            if entry.beacon.node_id == node_id {
+                entry.faulted = faulted;
+                found = true;
+                break;
+            }
+        }
+        if found {
+            self.reelect_primary(&mut on_event);
+        }
+        found
+    }
+
     fn reelect_primary(&mut self, on_event: &mut impl FnMut(PeerTableEvent)) {
         let prev_node_id = self.primary_camera_node_id();
 
@@ -422,7 +454,7 @@ impl<const N: usize> McuPeerTable<N> {
             if !entry.beacon.is_camera_capable() {
                 continue;
             }
-            let score = camera_host_score(&entry.beacon);
+            let score = camera_host_score(entry);
             if best.is_none_or(|(_, best_score, _)| score > best_score) {
                 best = Some((idx, score, entry.beacon.node_id));
             }
