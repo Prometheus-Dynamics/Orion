@@ -21,6 +21,7 @@ pub mod events;
 pub mod fault;
 pub mod fleet_ctrl;
 pub mod frame;
+pub mod fused_pose;
 pub mod health;
 pub mod identity;
 pub mod kind;
@@ -88,6 +89,14 @@ pub use fleet_ctrl::{
 pub use frame::{
     CRC_LEN, FRAME_OVERHEAD, FrameError, FrameHeader, FrameView, HEADER_LEN, INTERFACE_LEVEL,
     INTERFACE_REVISION, OUTBOX_BYTES, PROTOCOL_VERSION, frame_len, seq_newer,
+};
+pub use fused_pose::{
+    FLAG_CLOCK_LOCKED, FLAG_COPLANAR_CONSENSUS, FLAG_EXTRINSICS_APPLIED, FLAG_LOW_AMBIGUITY,
+    FLAG_MULTI_TAG, FUSED_POSE_FLAGS_MASK, FUSED_POSE_LEN, FUSED_POSE_MAGIC,
+    FUSED_POSE_MAX_AMBIGUITY_MILLI, FUSED_POSE_MAX_COORD_UM, FUSED_POSE_MAX_REPROJ_UPX,
+    FUSED_POSE_Q15_NORM_SQ_TARGET, FUSED_POSE_Q15_NORM_SQ_TOL, FUSED_POSE_Q15_ONE,
+    FUSED_POSE_VERSION, FusedPoseError, FusedPoseObservationFrame, div_round_i64_u32, isqrt_u64,
+    validate_pose_observation,
 };
 pub use health::{
     HEALTH_BEACON_LEN, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_LOW_MEM,
