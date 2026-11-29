@@ -113,8 +113,9 @@ The work is a pre-planned list of PRs into `next`.
   auto-off only as a configured policy, backoff state visible. Access paths are never backed off.
 - One bad connection, peer, provider or link never takes the rest down.
 - `unsafe` only in `crates/core/measure`, the CRC
-  instructions in `crates/core/wire/src/crc.rs`, `crates/client/capi` and `crates/device/*` ports, with
-  a `SAFETY` comment on each block.
+  instructions in `crates/core/wire/src/crc.rs`, `crates/client/capi`, `crates/device/*` ports, and
+  the test executor's process spawn (`crates/testing/sample-executor/src/spawn.rs`), with a
+  `SAFETY` comment on each block. `scripts/check-boundaries.sh` holds the list.
 - Everything is behind features. Lean is the default. A recovery build has no node logic.
 - Breaking other repositories is fine. They are not built here and they catch up afterward.
 - Hardware you can't reach is marked `untested on board`. Don't hold work back for a board run.

@@ -150,9 +150,10 @@ One wire on every carrier, using the rules the link protocol already has:
 - Recorded bytes in tests pin every kind.
 - Protocol version 1.
 
-rkyv leaves the codebase. A daemon loading plugins built elsewhere cannot live with "same build or
-refused". Hot data no longer goes through messages, so decode speed on control messages stops
-mattering.
+rkyv leaves the codebase: its archives hold only between two sides of the same build. The graph
+runtime loads plugins built elsewhere, whose values cross in a form each declares and the host
+checks at load, with no build fingerprint; Orion's messages must hold across builds the same way.
+Hot data no longer goes through messages, so decode speed on control messages stops mattering.
 
 | Carrier | Form |
 | --- | --- |
@@ -477,9 +478,10 @@ queues everywhere; no timer on a data path; nothing on the wire names a kind of 
 
 ## Board management
 
-Update, slots, confirm, rollback, reboot, USB and board identity are the device library's: it
-plans them as drivers that add their actions to Orion's open list, with a long-job form for an
-update, so Orion has no board knowledge. Orion's part is built and kept ready:
+Update, slots, confirm, rollback, reboot, USB and board identity are the device library's. It has
+them as drivers whose actions join Orion's open list: `system.slots/1` (install, a trial boot,
+confirm, the default) and `system.reboot/1`, with an install as a long job. Orion has no board
+knowledge. Orion's part is built and kept ready:
 
 - **The open action list** (E10): a driver's actions are registered like any program's, with
   a policy, and reached from any node.
@@ -489,9 +491,8 @@ update, so Orion has no board knowledge. Orion's part is built and kept ready:
 - **Files delivered** (E15): an image is put on the board once and written straight to a
   receiver, in chunks it can take.
 
-What the device library has to settle is its own: a slot confirmed only when the update action
-answers again, drivers working with files and boot config, and SSH and the USB flasher as the
-way back from a broken slot.
+How a trial is confirmed, how slots are laid out and booted, and the way back from a broken
+slot are the device library's, in its own slots guide.
 
 ## Open
 
