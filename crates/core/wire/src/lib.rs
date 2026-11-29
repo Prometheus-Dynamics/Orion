@@ -34,6 +34,7 @@ pub mod mesh;
 pub mod motion;
 pub mod ota_delta;
 pub mod ota_rollout;
+pub mod ota_staging;
 pub mod pacing;
 pub mod packet;
 pub mod param;
@@ -199,6 +200,15 @@ pub use ota_rollout::{
     ROLLOUT_FAULT_BROWNOUT, ROLLOUT_FAULT_CAMERA, ROLLOUT_FAULT_FLASH, ROLLOUT_FAULT_LINK,
     ROLLOUT_FAULT_MASK, ROLLOUT_FAULT_STALE_EPOCH, ROLLOUT_FAULT_WATCHDOG,
     ROLLOUT_FAULT_WRONG_COORDINATOR, ROLLOUT_HW_FAULT_MASK,
+};
+pub use ota_staging::{
+    OM_FLAG_FORCE_REWRITE, OM_FLAG_REQUIRE_ALL_NODES, OM_FLAG_URGENT, OM_FLAGS_MASK,
+    OTA_CHUNK_MAGIC, OTA_MANIFEST_LEN, OTA_MANIFEST_MAGIC, OTA_MISSING_WINDOW_BITS,
+    OTA_STAGING_ACK_LEN, OTA_STAGING_ACK_MAGIC, OTA_STAGING_CHUNK_HEADER_LEN,
+    OTA_STAGING_CHUNK_MAX_PAYLOAD, OTA_STAGING_CHUNK_MAX_WIRE_LEN, OTA_STAGING_CHUNK_OVERHEAD,
+    OTA_STAGING_CRC_LEN, OTA_STAGING_VERSION, OTA_TARGET_BROADCAST, OtaAckFrame, OtaChunkFrame,
+    OtaChunkHeader, OtaChunkView, OtaManifestFrame, OtaStagingError, OtaStagingPhase,
+    OtaStagingStatus, decode_ota_chunk, encode_ota_chunk, ota_staging_chunk_wire_len,
 };
 pub use pacing::{
     PACING_ACK_LEN, PACING_ACK_MAGIC, PACING_CMD_LEN, PACING_CMD_MAGIC, PACING_EXPOSURE_HI_US,
