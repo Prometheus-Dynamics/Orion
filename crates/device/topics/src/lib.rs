@@ -56,6 +56,7 @@ pub mod mesh;
 pub mod motion;
 mod ota_delta;
 pub mod ota_rollout;
+pub mod ota_staging;
 pub mod pacing;
 mod param;
 pub mod perception;
@@ -128,6 +129,11 @@ pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, 
 pub use ota_rollout::{
     FleetOtaRolloutCoordinator, OtaRolloutSubscriber, RolloutCoordStats, RolloutPhaseEvent,
     RolloutPlan, RolloutRxOutcome, RolloutSubStats,
+};
+pub use ota_staging::{
+    FleetOtaStagingCoordinator, OtaAckIngestOutcome, OtaChunkIngestOutcome, OtaCoordStats,
+    OtaCoordinatorConfig, OtaManifestIngestOutcome, OtaNodeSnapshot, OtaNodeStager,
+    OtaRolloutState, OtaRolloutSummary, OtaStagerState, OtaStagerStats, OtaStagingCoordError,
 };
 pub use pacing::{
     FleetPacingCoordinator, PacingAckOutcome, PacingActiveState, PacingCmdOutcome,

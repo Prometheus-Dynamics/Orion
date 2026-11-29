@@ -42,6 +42,8 @@ mod motion;
 mod ota_delta;
 #[path = "ota_rollout.rs"]
 mod ota_rollout;
+#[path = "ota_staging.rs"]
+mod ota_staging;
 #[path = "pacing.rs"]
 mod pacing;
 #[path = "param.rs"]
