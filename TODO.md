@@ -308,6 +308,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I142](docs/prs/I142.md) the gate's lanes say when they ran, fuzzing has a budget of runs, and a killed copy cleans up (wave 19; needs I141)
 - [x] [I143](docs/prs/I143.md) shipped binaries hold no Cargo home path, and the size key drops it (wave 19; needs I142)
 - [x] [I144](docs/prs/I144.md) the shm crates at 1a89c101 (wave 19; needs I143)
+- [x] [I145](docs/prs/I145.md) the shm crates at f84a02fc (wave 19; needs I144)
 - [ ] [I103](docs/prs/I103.md) Each network listener says what it is doing; a root set wrong is refused alone; a shell with security off over the network; the `mut` warning (wave 19; needs I104)
 - [ ] [I105](docs/prs/I105.md) V6-LINK-LOCAL-WAY-IN: a board is found and reached over link-local IPv6 (wave 19; needs I103)
 - [ ] [I95](docs/prs/I95.md) HANDLER-INDEXING: indexing and slicing on what a peer sends, read through (wave 19; needs I105)
