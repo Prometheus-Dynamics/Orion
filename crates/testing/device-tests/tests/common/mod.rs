@@ -16,6 +16,7 @@ pub mod fused_pose_soak;
 pub mod mesh_soak;
 pub mod motion_soak;
 pub mod ota_rollout_soak;
+pub mod pacing_soak;
 pub mod perception_soak;
 pub mod power_soak;
 pub mod preview_soak;
