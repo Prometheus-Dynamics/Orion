@@ -8,6 +8,7 @@ pub mod calib_soak;
 pub mod calibration_soak;
 pub mod delta;
 pub mod diag_alert_soak;
+pub mod diag_snapshot_soak;
 pub mod election_soak;
 pub mod exposure_sync_soak;
 pub mod fault_soak;
