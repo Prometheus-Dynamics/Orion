@@ -742,6 +742,9 @@ what to change.
   changed from 98fbe0c2. No code, wire or interface changes.
 - **I145.** The shm crates (one git repository) are pinned at f84a02fc. Under shm/ nothing
   changed from 1a89c101. No code, wire or interface changes.
+- **I146.** The shm crates (one git repository) are pinned at 4142842c. Under shm/ one method
+  was added (`BufferWriter::publish_other`), which Orion does not call. No code, wire or
+  interface changes.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 
