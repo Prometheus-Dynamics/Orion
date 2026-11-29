@@ -42,6 +42,7 @@ pub mod calib;
 pub mod calibration;
 mod clock;
 pub mod diag_alert;
+pub mod diag_snapshot;
 pub mod election;
 mod events;
 pub mod exposure_sync;
@@ -85,6 +86,11 @@ pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
 pub use diag_alert::{
     AlertAckOutcome, AlertAggStats, AlertReporter, AlertReporterStats, FleetAlertAggregator,
     FleetAlertSummary,
+};
+pub use diag_snapshot::{
+    DiagNodeResponder, DiagQueryOutcome, DiagReplyIngestOutcome, DiagResponderStats,
+    DiagRouterConfig, DiagRouterError, DiagRouterStats, DiagSweepReceipt, DiagSweepSummary,
+    FleetDiagRouter, FleetDiagSnapshotRouter,
 };
 pub use election::{
     CoordinatorRole, ElectorConfig, ElectorEvent, ElectorStats, FleetCoordinatorElector,

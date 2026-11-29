@@ -31,6 +31,13 @@ pub use orion_wire::diag_alert::{
     DIAG_TEMP_MIN_CX10, DIAG_TEMP_UNAVAILABLE, DiagAlertAckFrame, DiagAlertError,
     DiagAlertReportFrame,
 };
+pub use orion_wire::diag_snapshot::{
+    DIAG_CRC_LEN, DIAG_KIND_COUNT, DIAG_QUERY_LEN, DIAG_QUERY_MAGIC, DIAG_REPLY_HEADER_LEN,
+    DIAG_REPLY_MAGIC, DIAG_REPLY_MAX_PAYLOAD, DIAG_REPLY_MAX_WIRE_LEN, DIAG_REPLY_OVERHEAD,
+    DIAG_SNAPSHOT_VERSION, DIAG_TARGET_BROADCAST, DQ_FLAG_REQUIRE_FRESH, DQ_FLAG_URGENT,
+    DQ_FLAGS_MASK, DiagQueryFrame, DiagReplyFrame, DiagReplyHeader, DiagReplyStatus, DiagReplyView,
+    DiagSnapshotError, DiagSnapshotKind, decode_diag_reply, diag_reply_wire_len, encode_diag_reply,
+};
 pub use orion_wire::election::{
     COORDINATOR_LEASE_LEN, COORDINATOR_VOTE_ACK_LEN, CoordinatorLeaseFrame, CoordinatorLeaseState,
     CoordinatorVoteAckFrame, CoordinatorVoteStatus, ElectionError,

@@ -14,6 +14,8 @@ mod calibration;
 mod clock;
 #[path = "diag_alert.rs"]
 mod diag_alert;
+#[path = "diag_snapshot.rs"]
+mod diag_snapshot;
 #[path = "election.rs"]
 mod election;
 #[path = "events.rs"]
