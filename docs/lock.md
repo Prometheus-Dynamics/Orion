@@ -738,6 +738,8 @@ what to change.
 - **I143.** Shipped binaries are built with the Cargo home's path remapped to /cargo-home
   (scripts/shipped-remap.sh), so the same crates in any home build the same bytes. The size key
   no longer holds the home's path. No code, wire or interface changes.
+- **I144.** The shm crates (one git repository) are pinned at 1a89c101. Under shm/ nothing
+  changed from 98fbe0c2. No code, wire or interface changes.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 
