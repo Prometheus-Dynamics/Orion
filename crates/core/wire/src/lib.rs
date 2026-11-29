@@ -33,6 +33,7 @@ pub mod mesh;
 pub mod motion;
 pub mod ota_delta;
 pub mod ota_rollout;
+pub mod pacing;
 pub mod packet;
 pub mod param;
 pub mod perception;
@@ -190,6 +191,13 @@ pub use ota_rollout::{
     ROLLOUT_FAULT_BROWNOUT, ROLLOUT_FAULT_CAMERA, ROLLOUT_FAULT_FLASH, ROLLOUT_FAULT_LINK,
     ROLLOUT_FAULT_MASK, ROLLOUT_FAULT_STALE_EPOCH, ROLLOUT_FAULT_WATCHDOG,
     ROLLOUT_FAULT_WRONG_COORDINATOR, ROLLOUT_HW_FAULT_MASK,
+};
+pub use pacing::{
+    PACING_ACK_LEN, PACING_ACK_MAGIC, PACING_CMD_LEN, PACING_CMD_MAGIC, PACING_EXPOSURE_HI_US,
+    PACING_HEADROOM_HI_US, PACING_MAX_SLICES, PACING_PERIOD_HI_US, PACING_PERIOD_LO_US,
+    PACING_VERSION, PACING_VTS_HI, PC_FLAG_REQUIRE_ACK, PC_FLAG_SAFE_EXPOSURE_FIRST,
+    PC_FLAG_URGENT, PC_FLAGS_MASK, PacingAckFrame, PacingAckStatus, PacingAction,
+    PacingCommandFrame, PacingError,
 };
 pub use packet::{CanLinkIds, Reassembler, Segment, SegmentMtu, Segmenter};
 pub use param::{
