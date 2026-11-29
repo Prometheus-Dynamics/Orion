@@ -40,6 +40,8 @@ mod motion;
 mod ota_delta;
 #[path = "ota_rollout.rs"]
 mod ota_rollout;
+#[path = "pacing.rs"]
+mod pacing;
 #[path = "param.rs"]
 mod param;
 #[path = "perception.rs"]
