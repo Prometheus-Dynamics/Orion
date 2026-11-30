@@ -1,7 +1,8 @@
 //! The other boards heard on the local network, as `orion/boards` says them: what each
 //! announces of itself, and how far this board's keys know it.
 //!
-//! One line a board: its name, its addresses, its port, its key's fingerprint, its cluster,
+//! One line a board: its name, its addresses (a link-local IPv6 one with the interface it was
+//! heard on, `fe80::1%eth0`), its port, its key's fingerprint, its cluster,
 //! what it is doing, its security switch, its clock, how this board's keys know it, and how
 //! long ago it was last heard. A value it does not say is `-`.
 //!
@@ -228,7 +229,15 @@ mod tests {
             port: 9200,
             addresses: addresses
                 .iter()
-                .map(|a| a.parse().expect("an address"))
+                .map(|a| {
+                    let (ip, zone) = a
+                        .split_once('%')
+                        .map_or((*a, None), |(ip, zone)| (ip, Some(zone.to_owned())));
+                    orion_mdns::At {
+                        ip: ip.parse().expect("an address"),
+                        zone,
+                    }
+                })
                 .collect(),
             txt,
             heard: now.checked_sub(Duration::from_millis(ago)).expect("then"),
@@ -241,7 +250,7 @@ mod tests {
         timed.push(b"clock=synced".to_vec());
         let text = said(
             vec![
-                found("arm", timed, &["10.0.0.3", "fe80::1"], 1200),
+                found("arm", timed, &["10.0.0.3", "fe80::1%usb0"], 1200),
                 found("zed instance", odd, &[], 7),
             ],
             0,
@@ -254,7 +263,7 @@ mod tests {
             text,
             format!(
                 "{HEADER}\
-                 arm 10.0.0.3,fe80::1 9200 {fingerprint} lab running on synced discovered 1200\n\
+                 arm 10.0.0.3,fe80::1%usb0 9200 {fingerprint} lab running on synced discovered 1200\n\
                  zed_instance - 9200 {fingerprint} two_words_and_a_tab running on - unreadable 7\n"
             )
         );

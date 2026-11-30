@@ -756,6 +756,11 @@ what to change.
   refused root says why (**Add**). No wire changes; level 7.
 - **I148.** `scripts/gate.sh` exits 2 before it starts when git's index lists a file the
   worktree does not have, naming it. No interface changes; no wire changes; level 7.
+- **I105a.** `orion_mdns::At` and `GROUP_V6` (**Add**). `Found::addresses` is `Vec<At>`, and
+  `Browser::interfaces` takes `(index, name)` pairs (**Change**). The responder speaks IPv6 in
+  `ff02::fb` as well, on every interface with an IPv6 address, and announces link-local
+  addresses again, on their own interface (**Change**). `orion/boards` lists a link-local
+  address with its zone, `fe80::2%eth0` (**Change**). No wire changes; level 7.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

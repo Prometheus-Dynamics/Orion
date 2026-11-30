@@ -1237,8 +1237,12 @@ listens on, or every one, and the interfaces it is kept to, if any):
 
 A way in that listens on the loopback address alone is not announced, and a board with no way
 in announces nothing, not even its name. Each interface is answered with its own addresses
-(A, and AAAA where it has them). Link-local IPv6 (`fe80::/10`) is not announced: an address
-without its interface cannot be dialled from another machine as it is said.
+(A, and AAAA where it has them, its link-local `fe80::` one among them). It speaks IPv4 in
+`224.0.0.251` where the interface has an IPv4 address, and IPv6 in `ff02::fb` where it has an
+IPv6 one, link-local included: a link with IPv6 alone, as a direct cable with no DHCP and IPv4
+link-local off has, is answered and browsed all the same. A link-local address means something
+only on its link, so the boards a board hears are listed with the interface each such address
+came in on as its zone: `fe80::1%eth0`.
 
 **The `_orion._tcp` TXT record** is the one peers and clients browse. Its instance is the
 board's name; what to connect to is in its SRV record and the host's addresses.
@@ -1301,7 +1305,8 @@ Nothing is connected to and nothing is trusted because of it.
   key, so this keeps pinned boards listed; it does not make the list true.
 - **`orion/boards`**, made when it is read, one line a board, by name, under a line naming the
   columns: `name addresses port key cluster state security clock trust heard_ms_ago`. A value
-  the board does not say is `-`; addresses are `,` between; a value with a space or a control
+  the board does not say is `-`; addresses are `,` between, a link-local one with its zone
+  (`fe80::2%eth0`, the interface it was heard on); a value with a space or a control
   character has `_` for it. `key` is the fingerprint of the announced key. Last, when boards
   were not kept: `not listed: N announcements of boards past the 64 kept`.
 - **`trust`**, how this board's keys know the board, asked each time the file is made: with

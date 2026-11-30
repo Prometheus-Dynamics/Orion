@@ -187,9 +187,13 @@ async fn scenario() {
     sh("ip link set lo up");
     sh("ip link add bda type veth peer name bdb");
     sh("ip addr add 10.80.1.1/24 dev bda && ip addr add 10.80.1.2/24 dev bdb");
-    // IPv6 crosses too: one fixed address each, usable at once. The kernel makes each a
-    // link-local address as well, which is never announced, whatever the build's features.
+    // IPv6 crosses too: one fixed address each and one link-local each, usable at once. The
+    // link-local one is announced too, and listed with the interface it was heard on.
+    for end in ["bda", "bdb"] {
+        sh(&format!("ip link set {end} addrgenmode none"));
+    }
     sh("ip -6 addr add fd80:1::1/64 dev bda nodad && ip -6 addr add fd80:1::2/64 dev bdb nodad");
+    sh("ip -6 addr add fe80::1/64 dev bda nodad && ip -6 addr add fe80::2/64 dev bdb nodad");
     sh("ip link set bda up && ip link set bdb up");
     for interface in ["all", "bda", "bdb"] {
         sh(&format!(
@@ -263,7 +267,8 @@ async fn scenario() {
         lines[0],
         "# name addresses port key cluster state security clock trust heard_ms_ago"
     );
-    let line = format!("arm 10.80.1.2,fd80:1::2 9201 {arm_key} bench running on - open ");
+    let line =
+        format!("arm 10.80.1.2,fd80:1::2,fe80::2%bda 9201 {arm_key} bench running on - open ");
     assert!(lines[1].starts_with(&line), "{said}");
 
     // On the board with security on: as its keys know the other.

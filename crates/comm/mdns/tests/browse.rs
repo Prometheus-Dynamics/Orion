@@ -1,13 +1,13 @@
 //! The browse without sockets: what it asks and when, and what it keeps of what it hears,
 //! heard from a real responder where one will do.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use orion_mdns::packet::{Data, FLUSH, IN, Message, Name, PTR, Question, Record, UNICAST};
 use orion_mdns::{
-    AGAIN, ASK, Announce, Browser, Interface, KEEP, MOST, MOST_ADDRESSES, MOST_TXT, ORION, Reach,
-    Responder, Send, Service,
+    AGAIN, ASK, Announce, At, Browser, Interface, KEEP, MOST, MOST_ADDRESSES, MOST_TXT, ORION,
+    Reach, Responder, Send, Service,
 };
 
 fn name(text: &str) -> Name {
@@ -92,7 +92,7 @@ fn asker() -> SocketAddr {
 /// second was.
 fn browsing(start: Instant) -> (Browser, Message, Instant) {
     let mut browser = Browser::new(ORION, 7);
-    browser.interfaces(&[2], start);
+    browser.interfaces(&[(2, "eth0".to_owned())], start);
     let mut asked = asks(&mut browser, start, start + Duration::from_secs(2));
     assert_eq!(
         asked.len(),
@@ -117,6 +117,11 @@ fn browsing(start: Instant) -> (Browser, Message, Instant) {
 }
 
 /// A response saying all an instance has: `instance` at `host`, with `txt`, living `ttl`.
+/// The addresses found, without their zones.
+fn ips(addresses: &[At]) -> Vec<IpAddr> {
+    addresses.iter().map(|at| at.ip).collect()
+}
+
 fn told(instance: &str, host: &str, last: u8, txt: &[&[u8]], ttl: u32) -> Message {
     let service = name("_orion._tcp.local");
     let instance = service.under(instance.as_bytes()).expect("a name");
@@ -188,7 +193,7 @@ fn a_board_that_answers_the_question_is_found_with_where_it_is_and_what_it_says(
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].instance, "cam");
     assert_eq!(found[0].port, 9200);
-    assert_eq!(found[0].addresses, [IpAddr::from([10, 0, 0, 2])]);
+    assert_eq!(ips(&found[0].addresses), [IpAddr::from([10, 0, 0, 2])]);
     assert_eq!(
         found[0].txt,
         [b"v=2".to_vec(), b"id=cam".to_vec(), b"clock=unset".to_vec()]
@@ -281,7 +286,7 @@ fn the_question_is_asked_once_a_minute_and_put_off_when_another_asks_it() {
 
     // An interface that goes is not asked on; one that comes is, shortly, and once more
     // though another asks in between: this one has heard nothing there yet.
-    browser.interfaces(&[4], due);
+    browser.interfaces(&[(4, "eth1".to_owned())], due);
     let first = asks(&mut browser, due, due + Duration::from_millis(120));
     assert_eq!(first.len(), 1, "{first:?}");
     let at = first[0].0;
@@ -377,7 +382,10 @@ fn an_address_is_of_the_host_its_instance_names_and_goes_when_it_says_so() {
     let mut stray = told("arm", "arm.local", 7, &[b"v=2"], 4500);
     stray.answers.retain(|r| matches!(r.data, Data::A(_)));
     browser.heard(2, &stray, at);
-    assert_eq!(browser.found()[0].addresses, [IpAddr::from([10, 0, 0, 2])]);
+    assert_eq!(
+        ips(&browser.found()[0].addresses),
+        [IpAddr::from([10, 0, 0, 2])]
+    );
 
     // A second address, and the first said to be gone.
     let mut moved = told("cam", "cam.local", 5, &[b"v=2"], 4500);
@@ -385,11 +393,17 @@ fn an_address_is_of_the_host_its_instance_names_and_goes_when_it_says_so() {
     (gone.ttl, gone.data) = (0, Data::A([10, 0, 0, 2]));
     moved.answers.push(gone);
     browser.heard(2, &moved, at);
-    assert_eq!(browser.found()[0].addresses, [IpAddr::from([10, 0, 0, 5])]);
+    assert_eq!(
+        ips(&browser.found()[0].addresses),
+        [IpAddr::from([10, 0, 0, 5])]
+    );
 
     // The instance on another host: the old host's addresses are not kept for it.
     browser.heard(2, &told("cam", "other.local", 8, &[b"v=2"], 4500), at);
-    assert_eq!(browser.found()[0].addresses, [IpAddr::from([10, 0, 0, 8])]);
+    assert_eq!(
+        ips(&browser.found()[0].addresses),
+        [IpAddr::from([10, 0, 0, 8])]
+    );
 }
 
 #[test]
@@ -419,7 +433,7 @@ fn a_known_board_has_a_place_when_all_are_taken_and_takes_it_from_one_that_is_no
     let found = browser.found();
     assert_eq!(found.len(), MOST);
     let cam = found.iter().find(|f| f.instance == "cam").expect("kept");
-    assert_eq!(cam.addresses, [IpAddr::from([10, 0, 0, 3])]);
+    assert_eq!(ips(&cam.addresses), [IpAddr::from([10, 0, 0, 3])]);
     assert_eq!(cam.port, 9200);
     assert!(
         !names(&browser).contains(&"fake0".to_owned()),
@@ -439,4 +453,31 @@ fn a_known_board_has_a_place_when_all_are_taken_and_takes_it_from_one_that_is_no
     browser.heard(2, &told("more", "more.local", 5, &[b"pk=ours"], 4500), late);
     assert!(!names(&browser).contains(&"more".to_owned()));
     assert_eq!(browser.refused(), refused + 1);
+}
+
+/// A link-local IPv6 address is found with the name of the interface it was heard on, its
+/// zone, and any other address with none. The same link-local address heard on two links is
+/// two addresses; any other address heard on two is one.
+#[test]
+fn a_link_local_address_is_found_with_the_interface_it_was_heard_on() {
+    let at = Instant::now();
+    let mut browser = Browser::new(ORION, 7);
+    browser.interfaces(&[(2, "eth0".to_owned()), (3, "usb0".to_owned())], at);
+    let mut heard = told("cam", "cam.local", 2, &[b"v=2"], 4500);
+    for v6 in ["fe80::1", "2001:db8::1"] {
+        heard.additional.push(Record {
+            name: name("cam.local"),
+            class: IN | FLUSH,
+            ttl: 4500,
+            data: Data::Aaaa(v6.parse::<Ipv6Addr>().expect("an address").octets()),
+        });
+    }
+    browser.heard(2, &heard, at);
+    browser.heard(3, &heard, at);
+    let found = browser.found();
+    let said: Vec<String> = found[0].addresses.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        said,
+        ["10.0.0.2", "fe80::1%eth0", "2001:db8::1", "fe80::1%usb0"]
+    );
 }

@@ -21,6 +21,8 @@ mod respond;
 mod socket;
 
 use std::cell::RefCell;
+use std::io;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -30,11 +32,11 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 use tracing::{info, warn};
 
-pub use browse::{AGAIN, ASK, Browser, Found, KEEP, Known, MOST, MOST_ADDRESSES, MOST_TXT};
+pub use browse::{AGAIN, ASK, At, Browser, Found, KEEP, Known, MOST, MOST_ADDRESSES, MOST_TXT};
 pub use respond::{
     Announce, HOST_TTL, Interface, OTHER_TTL, PORT, Reach, Responder, Send, Service,
 };
-pub use socket::{GROUP, interfaces};
+pub use socket::{GROUP, GROUP_V6, interfaces};
 
 /// The `_orion._tcp` service.
 pub const ORION: &str = "_orion._tcp";
@@ -122,22 +124,46 @@ pub fn tag(key: &[u8; 32]) -> String {
 /// Where the responder answers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
-    /// The interfaces by name; none is every one that is up, with an IPv4 address.
+    /// The interfaces by name; none is every one that is up, with an address.
     pub interfaces: Vec<String>,
 }
 
-/// A socket on one interface, and what reads it.
+/// The sockets on one interface, a family each, and what reads them.
 struct Open {
     index: u32,
     name: String,
+    /// Which families the interface had addresses of when they were opened: a socket of one
+    /// that could not be opened is not tried again until they change.
+    families: (bool, bool),
+    v4: Option<Socket>,
+    v6: Option<Socket>,
+}
+
+/// A socket, and what reads it.
+struct Socket {
     socket: Rc<UdpSocket>,
     reader: JoinHandle<()>,
 }
 
-impl Drop for Open {
+impl Drop for Socket {
     fn drop(&mut self) {
         self.reader.abort();
     }
+}
+
+impl Open {
+    /// Whether they were opened for `interface` as it is: the same, with addresses of the
+    /// same families.
+    fn fits(&self, interface: &Interface) -> bool {
+        self.index == interface.index
+            && self.name == interface.name
+            && self.families == families(interface)
+    }
+}
+
+/// Which families `interface` has addresses of: IPv4, IPv6.
+fn families(interface: &Interface) -> (bool, bool) {
+    (!interface.v4.is_empty(), !interface.v6.is_empty())
 }
 
 /// What a reader hands on: the interface, the sender, the message.
@@ -272,7 +298,8 @@ pub async fn run(
                 responder.retell(retell.kind, txt, Instant::now().into_std());
             }
             if let Some(boards) = &boards {
-                let there: Vec<u32> = open.iter().map(|on| on.index).collect();
+                let there: Vec<(u32, String)> =
+                    open.iter().map(|on| (on.index, on.name.clone())).collect();
                 boards
                     .0
                     .borrow_mut()
@@ -339,9 +366,23 @@ async fn deliver(open: &[Open], send: &Send) {
         return;
     };
     let bytes = send.message.write();
-    let to = send.to.unwrap_or_else(socket::group);
-    // Not sent (the interface going, a full queue): it is asked again, or announced again.
-    let _ = on.socket.send_to(&bytes, to).await;
+    // To the group: through each family's socket there is, to that family's group. To one
+    // address: through the socket of its family, in the scope of this interface.
+    let to: Vec<(Option<&Socket>, SocketAddr)> = match send.to {
+        None => vec![
+            (on.v4.as_ref(), socket::group()),
+            (on.v6.as_ref(), socket::group_v6(on.index)),
+        ],
+        Some(to @ SocketAddr::V4(_)) => vec![(on.v4.as_ref(), to)],
+        Some(to @ SocketAddr::V6(_)) => vec![(on.v6.as_ref(), socket::scoped(to, on.index))],
+    };
+    for (through, to) in to {
+        if let Some(through) = through {
+            // Not sent (the interface going, a full queue): it is asked again, or announced
+            // again.
+            let _ = through.socket.send_to(&bytes, to).await;
+        }
+    }
 }
 
 /// Looks at the interfaces: opens a socket on each new one, and lets go of those gone.
@@ -365,34 +406,54 @@ fn look(
     };
     // Only where something can be reached: elsewhere, not even a socket.
     let seen: Vec<Interface> = seen.into_iter().filter(|i| responder.reaches(i)).collect();
-    open.retain(|on| {
-        seen.iter()
-            .any(|s| s.index == on.index && s.name == on.name)
-    });
+    open.retain(|on| seen.iter().any(|s| on.fits(s)));
     let mut answered = Vec::new();
-    for each in seen {
+    for mut each in seen {
         let index = each.index;
         if !open.iter().any(|on| on.index == index) {
-            match socket::open(&each.name, index) {
+            let mut say = |family: &str, error: io::Error| {
+                let words = format!("mDNS: not on {} ({family}): {error}", each.name);
+                if told.as_ref() != Some(&words) {
+                    warn!("{words}");
+                    *told = Some(words);
+                }
+            };
+            let mut socket = |made: io::Result<UdpSocket>, family: &str| match made {
                 Ok(socket) => {
                     let socket = Rc::new(socket);
                     let reader =
                         tokio::task::spawn_local(read(index, socket.clone(), tell.clone()));
-                    open.push(Open {
-                        index,
-                        name: each.name.clone(),
-                        socket,
-                        reader,
-                    });
+                    Some(Socket { socket, reader })
                 }
                 Err(error) => {
-                    let words = format!("mDNS: not on {}: {error}", each.name);
-                    if told.as_ref() != Some(&words) {
-                        warn!("{words}");
-                        *told = Some(words);
-                    }
-                    continue;
+                    say(family, error);
+                    None
                 }
+            };
+            let v4 = (!each.v4.is_empty())
+                .then(|| socket(socket::open(&each.name, index), "IPv4"))
+                .flatten();
+            let v6 = (!each.v6.is_empty())
+                .then(|| socket(socket::open_v6(&each.name, index), "IPv6"))
+                .flatten();
+            if v4.is_none() && v6.is_none() {
+                continue;
+            }
+            open.push(Open {
+                index,
+                name: each.name.clone(),
+                families: families(&each),
+                v4,
+                v6,
+            });
+        }
+        // What it has no socket for, it does not say it is at.
+        if let Some(on) = open.iter().find(|on| on.index == index) {
+            if on.v4.is_none() {
+                each.v4.clear();
+            }
+            if on.v6.is_none() {
+                each.v6.clear();
             }
         }
         answered.push(each);

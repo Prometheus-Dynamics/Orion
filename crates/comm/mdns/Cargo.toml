@@ -13,7 +13,8 @@ repository.workspace = true
 test = false
 
 [dependencies]
-if-addrs = { version = "0.15.0", default-features = false }
+# link-local: a link with IPv6 alone has only its fe80 address to announce.
+if-addrs = { version = "0.15.0", default-features = false, features = ["link-local"] }
 orion-identity = { path = "../../core/identity" }
 rustix = { version = "1", default-features = false, features = ["std", "net"] }
 tokio = { workspace = true, features = ["net", "time", "sync", "rt", "macros"] }
