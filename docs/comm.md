@@ -959,11 +959,19 @@ There is no metrics endpoint. What a dashboard or a tool wants to know about the
 
 | Topic | Fields |
 | --- | --- |
-| `orion.host` | `uptime_s`, `mem_total_kb`, `mem_available_kb`, `cpu_percent`, `temperature_c` |
+| `orion.host` | `uptime_s`, `mem_total_kb`, `mem_available_kb`, `cpu_percent`, `temperature_c`, `load_1`, `load_5`, `load_15`, then `cpu<N>_percent` for each core and `temp_<sensor>_c` for each temperature sensor |
 | `orion.comm` | `sessions`, `opened`, `rejected`, `requests`, `refused`, `unknown`, `dropped`, `panics`, `topics`, `ring_bytes` |
 | `orion.state.<part>` | `state` (0 starting, 1 running, 2 retrying, 3 off), `failures`, `restarts`, `retry_at_ms` |
 
 Every field is eight bytes, an integer or a float, little-endian.
+
+`orion.host`'s fields are fixed when the comm core starts, from what the board has.
+`cpu_percent` is the whole processor; `cpu0_percent` and on are each core, at most 16 of them.
+`load_1`, `load_5` and `load_15` are the kernel's load averages. Each thermal zone, at most 8,
+is a field of its own, named by its type in lowercase letters, digits and `_`: `cpu-thermal`
+is `temp_cpu_thermal_c`. A zone with no type, or with a type an earlier zone has, is named by
+its number: `temp2_c`. `temperature_c` is the hottest zone. Zones are looked for as
+`thermal_zone0` to `thermal_zone63`; the kernel numbers them from 0, lowest free first.
 
 Nothing is sampled while nobody watches. `orion.host` and `orion.comm` are read only while they
 have a subscriber: the first gets a reading at once, then one every interval, and only the fields

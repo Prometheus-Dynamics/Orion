@@ -787,6 +787,12 @@ what to change.
   browser client are unchanged.
 - **I151.** `Orion::subscribe` and `subscribe_back` are not inlined into their callers. No
   interface changes; no wire changes; level 8.
+- **I107.** `orion.host` appends `load_1`, `load_5`, `load_15`, then `cpu<N>_percent` per
+  core (up to 16) and `temp_<sensor>_c` per thermal zone (up to 8), fixed at start; the first
+  five fields keep their indices (**Add**). `temperature_c` looks at `thermal_zone0` to
+  `thermal_zone63` (**Change**: any zone listed). `orion-self-status`: `HostShape`,
+  `HostSource::shape` (default: none), `HostSample.load`, `.cores`, `.zones`, `MAX_CORES`,
+  `MAX_ZONES` (**Add**). No wire changes; level 8.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

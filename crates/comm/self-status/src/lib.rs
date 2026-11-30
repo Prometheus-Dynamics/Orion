@@ -5,7 +5,7 @@
 //!
 //! | Topic | Fields |
 //! | --- | --- |
-//! | `orion.host` | `uptime_s`, `mem_total_kb`, `mem_available_kb`, `cpu_percent`, `temperature_c` |
+//! | `orion.host` | `uptime_s`, `mem_total_kb`, `mem_available_kb`, `cpu_percent`, `temperature_c`, `load_1`, `load_5`, `load_15`, then `cpu<N>_percent` for each core (up to 16) and `temp_<sensor>_c` for each temperature sensor (up to 8) |
 //! | `orion.comm` | `sessions`, `opened`, `rejected`, `requests`, `refused`, `unknown`, `dropped`, `panics`, `topics`, `ring_bytes`, `quiet` (local sessions kept though unheard past the idle time) |
 //! | `orion.state.<part>` | `state`, `failures`, `restarts`, `retry_at_ms` |
 //!
@@ -34,7 +34,7 @@ use orion_supervise::{State, Status};
 use shm_ring::{FieldId, SampleTime};
 use tokio::sync::Notify;
 
-pub use host::{HostSample, HostSource, ProcSource};
+pub use host::{HostSample, HostShape, HostSource, MAX_CORES, MAX_ZONES, ProcSource};
 
 /// The topic of the board's vital signs.
 pub const HOST_TOPIC: &str = "orion.host";
@@ -43,13 +43,69 @@ pub const COMM_TOPIC: &str = "orion.comm";
 /// What the topic of a part's state starts with.
 pub const STATE_PREFIX: &str = "orion.state.";
 
-const HOST_FIELDS: [(&str, FieldType, &str); 5] = [
+const HOST_FIELDS: [(&str, FieldType, &str); 8] = [
     ("uptime_s", FieldType::Int, "s"),
     ("mem_total_kb", FieldType::Int, "kB"),
     ("mem_available_kb", FieldType::Int, "kB"),
     ("cpu_percent", FieldType::Float, "%"),
     ("temperature_c", FieldType::Float, "C"),
+    ("load_1", FieldType::Float, ""),
+    ("load_5", FieldType::Float, ""),
+    ("load_15", FieldType::Float, ""),
 ];
+/// The most fields `orion.host` has: the fixed ones, each core and each sensor.
+const HOST_MAX: usize = HOST_FIELDS.len() + host::MAX_CORES + host::MAX_ZONES;
+
+/// Each core's field name, `cpu<N>_percent`, for a host of `shape`.
+fn core_names(shape: &HostShape) -> Vec<String> {
+    (0..shape.cores.min(host::MAX_CORES))
+        .map(|core| format!("cpu{core}_percent"))
+        .collect()
+}
+
+/// `orion.host`'s fields: the fixed ones, then a figure per core, then one per sensor.
+fn host_fields<'a>(
+    cores: &'a [String],
+    shape: &'a HostShape,
+) -> Vec<(&'a str, FieldType, &'static str)> {
+    let mut fields: Vec<(&str, FieldType, &str)> = HOST_FIELDS.to_vec();
+    for name in cores {
+        fields.push((name, FieldType::Float, "%"));
+    }
+    for name in shape.zones.iter().take(host::MAX_ZONES) {
+        fields.push((name, FieldType::Float, "C"));
+    }
+    fields
+}
+
+/// A reading as `orion.host`'s values, in the order of [`host_fields`] for `shape`.
+fn host_reading(sample: &HostSample, shape: &HostShape) -> [Option<[u8; 8]>; HOST_MAX] {
+    let float = |value: Option<f64>| value.map(f64::to_le_bytes);
+    let mut values = [None; HOST_MAX];
+    values[..HOST_FIELDS.len()].copy_from_slice(&[
+        int(sample.uptime_s),
+        int(sample.mem_total_kb),
+        int(sample.mem_available_kb),
+        float(sample.cpu_percent),
+        float(sample.temperature_c),
+        float(sample.load[0]),
+        float(sample.load[1]),
+        float(sample.load[2]),
+    ]);
+    let cores = shape.cores.min(host::MAX_CORES);
+    for (value, core) in values[HOST_FIELDS.len()..]
+        .iter_mut()
+        .zip(&sample.cores[..cores])
+    {
+        *value = float(*core);
+    }
+    let zones = shape.zones.len().min(host::MAX_ZONES);
+    let after = HOST_FIELDS.len() + cores;
+    for (value, zone) in values[after..].iter_mut().zip(&sample.zones[..zones]) {
+        *value = float(*zone);
+    }
+    values
+}
 const COMM_FIELDS: [&str; 11] = [
     "sessions",
     "opened",
@@ -95,7 +151,7 @@ impl Values {
     /// Publishes the fields of `values` that differ from what was last published. A `None` is
     /// a field with no value now, which is left as it was.
     fn publish(&mut self, values: &[Option<[u8; 8]>]) {
-        let mut changed: [(FieldId, &[u8]); 16] = [(FieldId(0), &[]); 16];
+        let mut changed: [(FieldId, &[u8]); HOST_MAX] = [(FieldId(0), &[]); HOST_MAX];
         let mut count = 0;
         for (index, value) in values.iter().enumerate() {
             if let Some(value) = value
@@ -179,10 +235,10 @@ impl SelfStatus {
         interval: Duration,
     ) -> Result<Self, Error> {
         let topics = broker.topics();
-        let mut host_values = Values::new(
-            declare(&topics, HOST_TOPIC, &HOST_FIELDS)?,
-            HOST_FIELDS.len(),
-        );
+        let shape = host.shape();
+        let cores = core_names(&shape);
+        let declared = host_fields(&cores, &shape);
+        let mut host_values = Values::new(declare(&topics, HOST_TOPIC, &declared)?, declared.len());
         let comm_fields = COMM_FIELDS.map(|name| (name, FieldType::Int, ""));
         let mut comm_values = Values::new(
             declare(&topics, COMM_TOPIC, &comm_fields)?,
@@ -221,13 +277,7 @@ impl SelfStatus {
                 if host_watched {
                     counted.set(counted.get() + 1);
                     let sample = host.sample();
-                    host_values.publish(&[
-                        int(sample.uptime_s),
-                        int(sample.mem_total_kb),
-                        int(sample.mem_available_kb),
-                        sample.cpu_percent.map(f64::to_le_bytes),
-                        sample.temperature_c.map(f64::to_le_bytes),
-                    ]);
+                    host_values.publish(&host_reading(&sample, &shape));
                 }
                 if comm_watched {
                     let stats = comm.stats();

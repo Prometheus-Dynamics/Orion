@@ -64,7 +64,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6642000
+ORION_HOST=6646000
 CAPI_HOST=746000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
@@ -77,6 +77,12 @@ CAPI_HOST=746000
 # (.text): orion_topics +6.0 KB (subscribe moved there from orion: -4.1 KB), orion_ctl +3.3 KB
 # (client calls inlined into topic read and watch), orion_outbound +1.3 KB (the plan),
 # shm_ring +0.9 KB (a second Reader::next). liborion_c.so 745,216, +2,528: 745,000 to 746,000.
+# Raised at I107 for gap 5, more of the board's vital signs, 2026-11-30 (docs/prs/I107.md has
+# the table): orion for this machine 6,645,632 measured, +7,096 over I151 after cuts of 9,280
+# (a sort over (number, path) monomorphized: -6,928; thermal zones tried by number, not
+# listed: -2,032; value packing and borrowed names: -320); limit 6,642,000 to 6,646,000,
+# granted. orion for aarch64 5,590,712, +3,896: 5,590,000 to 5,591,000, granted. Measured and
+# not kept: sensors named by number only, -896, which left this machine over its limit anyway.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,
@@ -147,7 +153,7 @@ CAPI_HOST=746000
 # change to code it shares with orion. It is still built and held to its limit here on every
 # change for this machine, its tests run in the gate, and a release measures it for a board.
 BOARDS=(
-    "aarch64-unknown-linux-musl     2770000          5590000   every     release"
+    "aarch64-unknown-linux-musl     2770000          5591000   every     release"
     "armv7-unknown-linux-musleabihf 2810000          5350000   release"
     "riscv64gc-unknown-linux-musl   3040000          5690000   release"
 )

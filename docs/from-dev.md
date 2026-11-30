@@ -188,7 +188,7 @@ can stop: the bridge's resources take their actions directly.
 
 | On `dev` | On `next` | |
 | --- | --- | --- |
-| `query_observability()`, `HostMetricsSnapshot` | the topic `orion.host`: `uptime_s`, `mem_total_kb`, `mem_available_kb`, `cpu_percent`, `temperature_c`. Read only while someone subscribes | **gap** for what it lacks: busy per core, load averages, a reading for each temperature sensor |
+| `query_observability()`, `HostMetricsSnapshot` | the topic `orion.host`: uptime, memory, `cpu_percent` and per core, the load averages, the hottest temperature and each sensor (bounded: 16 cores, 8 sensors). Read only while someone subscribes | changed |
 | `host.*` status keys | the same topic | changed |
 | `NodeObservabilitySnapshot`: revisions, ready and configured peers | `orion.comm` (sessions, requests, panics), `orion.state.<part>`, and `sync_peers()` for where sync with each other board is | changed |
 | `NodeRecord.clock` | the hello fact `clock` (`Node::clock`: `synced` or `unset`) and the topic `orion.time` | changed |
@@ -265,8 +265,8 @@ decided.
    milliseconds, the last N of each field, or what came after a cursor, sent first and flagged
    `HISTORY`; a reconnect carries on from the subscriber's cursor. Python, C and the browser
    client do not ask for it yet.
-5. **More of the board's vital signs.** `orion.host` has one CPU figure and one temperature;
-   `dev` had per-core, load averages and each sensor.
+5. **More of the board's vital signs: closed.** `orion.host` has busy per core (up to 16),
+   the load averages and each temperature sensor (up to 8), each a field.
 6. **The discovery list for a client: closed.** `boards()` and `orion node boards`, watched
    by `orion.boards`. It lists what is heard; enrolling a board from it is not built.
 7. **A subscription to every topic under a prefix.** A program lists the resources and
