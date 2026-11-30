@@ -754,6 +754,8 @@ what to change.
   root no longer stops node logic: it is refused alone, and the hello fact `files` has a line for it
   (**Change**: the fact may have several lines, up to 1,024 bytes). `orion file fetch` from a
   refused root says why (**Add**). No wire changes; level 7.
+- **I148.** `scripts/gate.sh` exits 2 before it starts when git's index lists a file the
+  worktree does not have, naming it. No interface changes; no wire changes; level 7.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

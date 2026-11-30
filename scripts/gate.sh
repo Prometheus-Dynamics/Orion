@@ -24,6 +24,22 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # The one nice level for all heavy work (scripts/work-env.sh): everything the gate starts runs
 # at it, nothing lower.
 . scripts/work-env.sh
+
+# index_matches_worktree: fails, naming them, if git's index lists files the worktree does not
+# have. The gate's tools take their list of files from git (`ls-files --cached --others`, so
+# untracked files are in it and edits are read as they stand), and a file deleted but not
+# staged is one no commit would have: they would fail on it minutes in, or read a tree that is
+# never committed. Staged, the deletion is as the commit will be. Edits not staged are not
+# refused: scripts/measure-change.sh plants its changes so.
+index_matches_worktree() {
+  local missing
+  missing="$(git ls-files --deleted)" || return 1
+  [ -n "$missing" ] || return 0
+  echo "gate: git's index lists files the worktree does not have; stage the deletions (git add -A, or git rm) and gate again:" >&2
+  printf '%s\n' "$missing" | sed 's/^/  /' >&2
+  return 1
+}
+index_matches_worktree || exit 2
 at_gate_nice
 part=""
 declare -A dropped=()

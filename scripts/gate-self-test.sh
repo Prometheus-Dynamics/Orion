@@ -96,5 +96,26 @@ if compgen -G "$work/git/orion-lane-records/once-*" > /dev/null; then
   fail "a red once command was stamped as passed"
 fi
 
+# A file deleted but not staged stops the gate before it starts, naming the file; an edit not
+# staged, an untracked file and a staged deletion do not.
+sed -n "/^index_matches_worktree() {/,/^}/p" "$gate" > "$work/index.sh"
+[ -s "$work/index.sh" ] || fail "no index_matches_worktree() in $gate"
+(
+  set -e
+  cd "$work" && git init -q tree && cd tree
+  printf 'one\n' > kept.rs && printf 'two\n' > gone.rs
+  git add -A && git -c user.name=t -c user.email=t@t commit -qm planted
+  printf 'edited\n' > kept.rs && printf 'new\n' > new.rs
+  bash -c ". '$work/index.sh'; index_matches_worktree" 2> "$work/index.out" || echo "red with an edit and an untracked file"
+  rm gone.rs
+  if bash -c ". '$work/index.sh'; index_matches_worktree" 2> "$work/index.out"; then
+    echo "green with a deletion not staged"
+  fi
+  grep -qx '  gone.rs' "$work/index.out" || echo "the deletion not named"
+  git rm -q --cached gone.rs
+  bash -c ". '$work/index.sh'; index_matches_worktree" 2> "$work/index.out" || echo "red with the deletion staged"
+) > "$work/index.fails" 2>&1 || echo "the index case could not run" >> "$work/index.fails"
+while read -r why; do fail "index_matches_worktree: $why"; done < "$work/index.fails"
+
 [ "$failures" -eq 0 ] || exit 1
 echo "gate self-test passed"
