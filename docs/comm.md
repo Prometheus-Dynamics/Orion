@@ -209,7 +209,7 @@ offered by the comm core.
 | `orion/log` | `log.window_bytes` | yes | the newest lines of the comm core's log, whole |
 | `orion/settings` | 64 KiB | no | each setting that was set, `name = value    # file` or `# environment`; the value of one whose name may hold a secret (its last part ends in `key`, or it says secret, password or token) is `(left out)` |
 | `orion/last-good.carriers` | 16 KiB | no | the record of the last good start, as recovery reads it |
-| `orion/state` | 4 KiB | no | `running` or `flasher`; in recovery, `recovery` and a line `why: …` |
+| `orion/state` | 4 KiB | no | `running` or `flasher`; in recovery, `recovery` and a line `why: …`; running, a line for each network listener ("Where it listens", below) |
 | `orion/sessions` | 64 KiB | yes | one line a session: its number, name, principal, roles, level, `local` or `remote`, and since when it has been quiet |
 | `orion/version` | 4 KiB | no | the version, protocol, interface revision and level, and `kinds_sha256`, the digest of every kind's number, concept and name |
 | `orion/boards` | 64 KiB | no | the other boards heard on the local network, one line each ("The boards heard", below); only where the board is announced (`mdns`) |
@@ -856,6 +856,12 @@ comes late or changes, or a link-local fallback, with nothing to listen on again
   says nothing. So each listener looks every 5 seconds whether its interface's name still has
   the index it was kept to; when it has another, or none, it says so at warn, by the name, and
   listens again as above, with no restart.
+- **Said.** Each listener logs at info when it opens, at start and each time again:
+  `network: eth0: open on 0.0.0.0:9200` (`network: open on …` with no `peer.interface`). And
+  `orion/state` has a line for each, saying what it is doing as the file is made:
+  `network: eth0 open on 0.0.0.0:9200`, `network: usb0 waiting (<why it cannot open>)`, or
+  `network: usb0 waiting (the interface went, or was made again)`. That file is held for 60
+  seconds, as above.
 - **IPv4.** `0.0.0.0` listens for IPv4 alone. IPv6 on the same interfaces would take a second
   listener on each, on `[::]` with `IPV6_V6ONLY` so the two do not clash, and a second address
   to say where; there is none.

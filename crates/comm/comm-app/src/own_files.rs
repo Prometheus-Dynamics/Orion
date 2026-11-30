@@ -8,7 +8,8 @@
 //! - `orion/last-good.carriers`: the record of the last good start, as recovery reads it;
 //! - `orion/state`: `running`, `flasher`, or `recovery` and why, and the clock's state when the
 //!   time sync measures it (`clock: not set (sources tried: ...)`), and the settings that
-//!   were given and are not read (`settings not read: a, b`), and how many requests have
+//!   were given and are not read (`settings not read: a, b`), what each network listener is
+//!   doing (`network: eth0 open on 0.0.0.0:9200`, `later.rs`), and how many requests have
 //!   made a service panic and been contained (`panics contained: 0`);
 //! - `orion/sessions`: who is connected, as what;
 //! - `orion/boards`: the other boards heard on the local network (`boards.rs`), where the
@@ -23,7 +24,7 @@ use orion_server::{Comm, Sessions};
 use sha2::{Digest, Sha256};
 
 use crate::CommSettings;
-use crate::heard::Heard;
+use crate::later::Later;
 
 const PREFIX: &str = "orion/";
 
@@ -45,7 +46,7 @@ pub(crate) fn running(
     comm: &Comm,
     settings: &CommSettings,
     clock: Option<Line>,
-    heard: &Heard,
+    later: &Later,
 ) -> Result<FileOffersService, crate::StartError> {
     #[allow(unused_mut)]
     let mut state = format!("{}\n{}", settings.board_state.word(), unread(settings));
@@ -55,11 +56,11 @@ pub(crate) fn running(
     }
     let mut files = OrionFiles::new(Some(settings), state);
     files.clock = clock;
+    files.later = Some(later.clone());
     #[cfg(feature = "announce")]
-    if settings.mdns {
-        files.heard = Some(heard.clone());
+    {
+        files.boards = settings.mdns;
     }
-    let _ = heard;
     match files.service(comm, Some(settings)) {
         (service, None) => Ok(service),
         (_, Some(why)) => Err(crate::error::failed("offers.file", why)),
@@ -120,8 +121,10 @@ pub(crate) struct OrionFiles {
     state: String,
     /// The clock's line, after the rest.
     clock: Option<Line>,
-    /// The boards heard, where the board is announced.
-    heard: Option<Heard>,
+    /// What is said later: the boards heard, and lines of `orion/state`. None in recovery.
+    later: Option<Later>,
+    /// Whether `orion/boards` is offered: only where the board is announced.
+    boards: bool,
 }
 
 impl OrionFiles {
@@ -143,7 +146,8 @@ impl OrionFiles {
             ),
             state,
             clock: None,
-            heard: None,
+            later: None,
+            boards: false,
         }
     }
 
@@ -190,7 +194,7 @@ impl OwnFiles for OrionFiles {
             name("sessions", SESSIONS_BYTES, true),
             name("version", VERSION_BYTES, false),
         ];
-        if self.heard.is_some() {
+        if self.boards {
             names.push(name("boards", BOARDS_BYTES, false));
         }
         names
@@ -213,17 +217,19 @@ impl OwnFiles for OrionFiles {
             }
             "state" => {
                 let clock = self.clock.as_ref().map(|line| (line.0)());
+                let lines = self.later.as_ref().map(Later::lines);
                 // Always said, none too: a board can be asked whether one ever was.
                 format!(
-                    "{}{}panics contained: {}\n",
+                    "{}{}{}panics contained: {}\n",
                     self.state,
                     clock.unwrap_or_default(),
+                    lines.unwrap_or_default(),
                     sessions.panics()
                 )
             }
             "sessions" => sessions_text(sessions),
-            "boards" if self.heard.is_some() => {
-                let heard = self.heard.as_ref().and_then(Heard::said);
+            "boards" if self.boards => {
+                let heard = self.later.as_ref().and_then(Later::boards_said);
                 // Not announced after all (nothing to announce): nothing is heard either.
                 heard.unwrap_or_else(|| "# nothing is announced here, so nothing is heard\n".into())
             }

@@ -19,11 +19,11 @@ mod carriers;
 #[cfg(feature = "offers")]
 mod configured;
 mod error;
-#[cfg(any(feature = "offers", feature = "announce"))]
-mod heard;
 #[cfg(feature = "ssh")]
 mod helper;
 pub mod last_good;
+#[cfg(any(feature = "tcp", feature = "announce", feature = "offers"))]
+mod later;
 #[cfg(feature = "login-helper")]
 pub mod login_helper;
 #[cfg(feature = "tcp")]
@@ -218,10 +218,10 @@ impl CommCore {
         let line = clock.clone().map(own_files::Line::clock);
         #[cfg(all(feature = "offers", not(feature = "time")))]
         let line = None;
-        #[cfg(any(feature = "offers", feature = "announce"))]
-        let heard = heard::Heard::default();
+        #[cfg(any(feature = "tcp", feature = "announce", feature = "offers"))]
+        let later = later::Later::default();
         #[cfg(feature = "offers")]
-        comm.add_service(own_files::running(&comm, &settings, line, &heard)?);
+        comm.add_service(own_files::running(&comm, &settings, line, &later)?);
         // Devices on links, each a resource with what it declared and registered.
         #[cfg(feature = "devices")]
         let devices = {
@@ -362,7 +362,7 @@ impl CommCore {
             if settings.config.peer_listen.is_some() {
                 parts.push("network");
             }
-            network::open(&settings, &tcp_options, &comm, &mut tasks)?
+            network::open(&settings, &tcp_options, &comm, &mut tasks, &later)?
         };
         #[cfg(not(feature = "tcp"))]
         let peer_addr = match settings.config.peer_listen {
@@ -555,7 +555,7 @@ impl CommCore {
             announcing: None,
         };
         #[cfg(feature = "announce")]
-        announce::start(&settings, &mut core, &heard);
+        announce::start(&settings, &mut core, &later);
         last_good::write(&settings);
         info!(node = %node, security = ?security, "comm core started: {}", core.summary());
         Ok(core)

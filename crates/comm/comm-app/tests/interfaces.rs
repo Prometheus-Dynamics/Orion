@@ -152,6 +152,31 @@ fn naming(log: &orion_log::Window, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// `orion/state`, fetched from the comm core on `socket`, on a thread that may block.
+#[cfg(feature = "offers")]
+async fn state(socket: &Path) -> String {
+    use orion_connect::{Address, Client, Options, Session};
+    let socket = socket.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let session = Session::connect(&Address::Local(socket), "watcher", Options::default())
+            .expect("connect");
+        let files = orion_files::Files::new(&Client::new(session));
+        let mut into = std::io::Cursor::new(Vec::new());
+        let transfer = files
+            .fetch("orion/state", &mut into, 0, |_, _| {})
+            .expect("orion/state");
+        assert_eq!(
+            transfer.state,
+            orion_files::FileState::Committed,
+            "{}",
+            transfer.detail
+        );
+        String::from_utf8(into.into_inner()).expect("text")
+    })
+    .await
+    .expect("fetched")
+}
+
 fn inside() {
     orion_log::install();
     let log = orion_log::Window::new(orion_log::WINDOW_BYTES);
@@ -211,6 +236,29 @@ fn inside() {
         ip("link del orion0");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!takes(at(0, PEER)).await, "orion0 is gone");
+        // What each listener is doing, in `orion/state`, read once (it is kept a minute):
+        // open, waiting for the one gone, waiting for the one never there.
+        #[cfg(feature = "offers")]
+        {
+            let state = state(core.socket()).await;
+            let network: Vec<&str> = state
+                .lines()
+                .filter(|line| line.starts_with("network: "))
+                .collect();
+            assert_eq!(network.len(), 4, "a line each: {state}");
+            for open in ["orion1", "obare"] {
+                let line = format!("network: {open} open on 0.0.0.0:{PEER}");
+                assert!(network.contains(&line.as_str()), "{line}: {state}");
+            }
+            let gone = "network: orion0 waiting (the interface went, or was made again)";
+            assert!(network.contains(&gone), "{gone}: {state}");
+            assert!(
+                network
+                    .iter()
+                    .any(|line| line.starts_with("network: onever waiting (")),
+                "onever waiting: {state}"
+            );
+        }
         make("orion0", 0);
         taken_within(at(0, PEER), Duration::from_secs(10)).await;
         taken_within(at(0, SSH), Duration::from_secs(10)).await;
@@ -225,6 +273,16 @@ fn inside() {
         taken_within(at(3, PEER), Duration::from_secs(10)).await;
         taken_within(at(3, SSH), Duration::from_secs(10)).await;
         told_within(at(3, TIME), Duration::from_secs(10)).await;
+        // The log says each listener open, by its interface: orion0 at start and when it
+        // came back, onever once it came.
+        let opened = |name: &str| {
+            let line = format!("network: {name}: open on 0.0.0.0:{PEER}");
+            naming(&log, &line).len()
+        };
+        assert_eq!(opened("orion0"), 2, "{:#?}", naming(&log, "network: "));
+        for name in ["orion1", "obare", "onever"] {
+            assert_eq!(opened(name), 1, "{name}: {:#?}", naming(&log, "network: "));
+        }
         drop(core);
     });
     println!("{DONE}");

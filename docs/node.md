@@ -433,7 +433,13 @@ slot, and as many devices as it is run for.
 
 The image lets clients reach directories of its choosing, its roots, and nothing else. Each is
 one line of the settings, `files.root.<name> = <directory> rw` (or `ro`); the environment's
-`ORION_FILES_ROOT_<NAME>` says the same. A name is 1 to 32 of `a-z`, `0-9`, `-` and `_`. A file
+`ORION_FILES_ROOT_<NAME>` says the same. A name is 1 to 32 of `a-z`, `0-9`, `-` and `_` (a `.` in
+the key reads as `_`). Each line is read on its own: one that is not a root (a name that is not
+one, a path that is not whole, a mode neither `rw` nor `ro`) is refused, the rest are offered,
+node logic logs `files: root <name> refused: <why>` at error once at start, and the board's
+hello fact `files` has that line, one a root. `orion file fetch` from a refused root says it
+after its own error (`the board says: root cache refused: "relative" is not a whole path`),
+not only that nothing offers it. A file
 in a root is `roots/<name>/<path>`, in the namespace that push and fetch already use, and is
 reached the same way with security on or off: the switch decides who, the roots decide where.
 `orion-file-roots`.
@@ -450,7 +456,7 @@ reached the same way with security on or off: the switch decides who, the roots 
   does not set it. Node logic looks once at start, at the store and each root. Where the call
   is refused it logs an error, every push, fetch and listing in a root says `openat2 is
   refused here (a unit with RestrictSUIDSGID=yes does that): nothing under a root or the store
-  can be opened`, and the board's hello carries it as the fact `files`. What the setting
+  can be opened`, and the board's hello carries it as the first line of the fact `files`. What the setting
   guarded is not left open: node logic never sets a mode from what a client sends, and has no
   chmod. A file it makes is `0666` less the umask and a directory `0777` less the umask; a
   directory in a setgid root gets its setgid bit from the root, by the kernel.

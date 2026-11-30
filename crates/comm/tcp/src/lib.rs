@@ -51,7 +51,7 @@ use orion_net_handshake::{
 
 mod listen;
 
-pub use listen::{Listen, Retry, kept, still_kept};
+pub use listen::{Listen, Retry, Watched, kept, still_kept};
 
 /// The roles a connection over the network may ask for.
 const NETWORK_ROLES: Roles = Roles::CLIENT.and(Roles::PEER);

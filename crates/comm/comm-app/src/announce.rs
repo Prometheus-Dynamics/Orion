@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::CommSettings;
-use crate::heard::Heard;
+use crate::later::Later;
 
 #[path = "boards.rs"]
 mod boards;
@@ -117,14 +117,14 @@ pub(crate) fn withheld(settings: &CommSettings) -> Option<String> {
 /// Starts the responder for `core`, unless `mdns = false` or there is nothing to announce.
 /// Each way in is announced only on the interfaces it can be reached on: one listening on the
 /// loopback address alone is not announced at all.
-pub(crate) fn start(settings: &CommSettings, core: &mut crate::CommCore, heard: &Heard) {
-    core.announcing = started(settings, core, heard);
+pub(crate) fn start(settings: &CommSettings, core: &mut crate::CommCore, later: &Later) {
+    core.announcing = started(settings, core, later);
     if core.announcing.is_some() {
         core.parts.push("mdns");
     }
 }
 
-fn started(settings: &CommSettings, core: &crate::CommCore, heard: &Heard) -> Option<Announcing> {
+fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Option<Announcing> {
     if !settings.mdns {
         return None;
     }
@@ -215,7 +215,7 @@ fn started(settings: &CommSettings, core: &crate::CommCore, heard: &Heard) -> Op
     let secured = settings.config.security_view.security != orion_config::Security::Off;
     boards.known(boards::known(keys.clone(), secured));
     let (list, pinned) = (boards.clone(), keys.clone());
-    heard.from(move || boards::text(&list, &pinned, secured, std::time::Instant::now()));
+    later.boards(move || boards::text(&list, &pinned, secured, std::time::Instant::now()));
     #[cfg(feature = "self-status")]
     if let Ok(mut counts) = core.status().counts(BOARDS_TOPIC, &BOARDS_FIELDS) {
         counts.publish(&[0, 0]);

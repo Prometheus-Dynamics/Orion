@@ -260,6 +260,8 @@ impl CommSettings {
                 ));
             }
         };
+        // Changed after only where a shell is built in.
+        #[cfg_attr(not(feature = "shell"), allow(unused_mut))]
         let mut settings = Self {
             board_state,
             state_require_mount: source.get("state.require_mount", false)?,

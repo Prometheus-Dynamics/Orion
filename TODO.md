@@ -311,7 +311,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I145](docs/prs/I145.md) the shm crates at f84a02fc (wave 19; needs I144)
 - [x] [I146](docs/prs/I146.md) the shm crates at 4142842c (wave 19; needs I145)
 - [x] [I147](docs/prs/I147.md) the shm crates at cef3018e (wave 19; needs I146)
-- [ ] [I103](docs/prs/I103.md) Each network listener says what it is doing; a root set wrong is refused alone; a shell with security off over the network; the `mut` warning (wave 19; needs I104)
+- [x] [I103](docs/prs/I103.md) Each network listener says what it is doing; a root set wrong is refused alone; a shell with security off over the network; the `mut` warning (wave 19; needs I104)
 - [ ] [I105](docs/prs/I105.md) V6-LINK-LOCAL-WAY-IN: a board is found and reached over link-local IPv6 (wave 19; needs I103)
 - [ ] [I95](docs/prs/I95.md) HANDLER-INDEXING: indexing and slicing on what a peer sends, read through (wave 19; needs I105)
 - [ ] [I106](docs/prs/I106.md) Gap 4's shape: history for a remote subscriber (wave 19; needs I95)

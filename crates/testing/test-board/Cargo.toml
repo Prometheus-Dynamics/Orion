@@ -28,6 +28,8 @@ workspace = true
 # Node logic made slow on purpose, for the tests here only: a dev-dependency's features stay out
 # of every build but this crate's tests.
 orion-node-app = { path = "../../node/node-app", features = ["slow"] }
+# `orion file fetch`, as a person asks.
+orion-ctl = { path = "../../client/ctl" }
 orion-msg-records = { path = "../../core/msg-records" }
 orion-msg-workloads = { path = "../../core/msg-workloads" }
 orion-file-store = { path = "../../node/file-store" }

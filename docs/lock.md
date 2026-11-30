@@ -747,6 +747,13 @@ what to change.
   interface changes.
 - **I147.** The shm crates (one git repository) are pinned at cef3018e. Under shm/ nothing
   changed from 4142842c. No code, wire or interface changes.
+- **I103.** `orion_tcp::Watched` and `TcpCarrier::watch` (**Add**); a listener logs at info when it
+  opens (**Add**), and `orion/state` gains a `network:` line for each (**Add**).
+  `orion_file_roots::from_source` returns the roots and those refused, and never fails (**Change**);
+  `Refused` and `NodeSettings::roots_refused` (**Add**). A `files.root.<name>` line that is not a
+  root no longer stops node logic: it is refused alone, and the hello fact `files` has a line for it
+  (**Change**: the fact may have several lines, up to 1,024 bytes). `orion file fetch` from a
+  refused root says why (**Add**). No wire changes; level 7.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 
