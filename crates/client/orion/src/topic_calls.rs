@@ -38,6 +38,7 @@ impl Orion {
     /// # Errors
     ///
     /// If the comm core refuses.
+    #[inline(never)]
     pub fn subscribe(&self, topic: &str) -> Result<topics::Subscriber, Error> {
         Ok(self.topics.subscribe(topic, &[])?)
     }
@@ -49,6 +50,7 @@ impl Orion {
     /// # Errors
     ///
     /// If the comm core refuses.
+    #[inline(never)]
     pub fn subscribe_back(
         &self,
         topic: &str,

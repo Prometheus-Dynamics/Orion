@@ -785,6 +785,8 @@ what to change.
   (**Add**). A subscriber that asked for history and reconnects is sent what it had not read
   (**Change**: it started from now). `orion topic watch --back MS` (**Add**). Python, C and the
   browser client are unchanged.
+- **I151.** `Orion::subscribe` and `subscribe_back` are not inlined into their callers. No
+  interface changes; no wire changes; level 8.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

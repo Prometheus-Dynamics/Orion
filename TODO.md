@@ -319,7 +319,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I150](docs/prs/I150.md) SIZE-FIX: I105b's size break, cut back, and the size lane run before a push (wave 19; needs I105b)
 - [x] [I95](docs/prs/I95.md) HANDLER-INDEXING: indexing and slicing on what a peer sends, read through (wave 19; needs I105b)
 - [x] [I106](docs/prs/I106.md) Gap 4: history for a remote subscriber, and a cursor to carry on from (wave 19; needs I95)
-- [ ] [I151](docs/prs/I151.md) `#[inline(never)]` on the client calls ctl uses, kept if smaller (I106's +3.3 KB in ctl; wave 19; needs I106)
+- [x] [I151](docs/prs/I151.md) `#[inline(never)]` on the facade's subscribe calls: `orion` 2,816 bytes smaller (wave 19; needs I106)
 - [ ] [I107](docs/prs/I107.md) Gap 5: more of the board's vital signs (wave 19; needs I106)
 - [ ] [I108](docs/prs/I108.md) The browser tests bounded by usable time, not wall time (wave 19; needs I107)
 - [x] [I98](docs/prs/I98.md) Files in a root work under node logic's unit: it no longer has openat2 refused, and a sandbox that refuses it is named (wave 19; needs I97)

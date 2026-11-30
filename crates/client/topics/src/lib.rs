@@ -529,6 +529,7 @@ impl Subscriber {
     }
 
     /// Where the topic is.
+    #[inline(never)]
     #[must_use]
     pub fn status(&self) -> Status {
         match self.state.borrow().subscriber(self.index).status {
@@ -591,6 +592,7 @@ impl Subscriber {
     }
 
     /// The newest sample of `field`.
+    #[inline(never)]
     pub fn latest(&mut self, field: FieldId) -> Option<Sample<'_>> {
         self.refresh();
         self.reader.as_mut()?.latest(field)
@@ -628,6 +630,7 @@ impl Subscriber {
     /// # Errors
     ///
     /// If the connection broke.
+    #[inline(never)]
     pub fn wait(&mut self, wait: Duration) -> Result<bool, TopicError> {
         self.wait_until(wait, Self::pending)
     }
