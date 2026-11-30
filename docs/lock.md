@@ -783,8 +783,8 @@ what to change.
   `TRUNCATED`, `Topics::subscribe_back`, `Subscriber::cursor`; `orion`:
   `Orion::subscribe_back`; `orion_broker::{History, boot_id}`, `Subscription.history`
   (**Add**). A subscriber that asked for history and reconnects is sent what it had not read
-  (**Change**: it started from now). `orion topic watch --back MS` (**Add**). Python, C and the
-  browser client are unchanged.
+  (**Change**: it started from now). `orion topic watch --back MS` (**Add**). C and the
+  browser client are unchanged (there is no Python client; this line named one in error).
 - **I151.** `Orion::subscribe` and `subscribe_back` are not inlined into their callers. No
   interface changes; no wire changes; level 8.
 - **I107.** `orion.host` appends `load_1`, `load_5`, `load_15`, then `cpu<N>_percent` per
@@ -797,6 +797,11 @@ what to change.
   (**Add**). The browser tests in `ws` and `web-tests` are held to their 90 and 120 s of
   usable time, at most ten times that on the clock (**Change**: of the clock). No interface
   changes; no wire changes; level 8.
+- **I152.** `orion.h`: `ORION_HISTORY` (2), `ORION_TRUNCATED` (4), `OrionCursor { u64 time_ns;
+  u64 boot; u32 n; u32 reserved; }` (24 bytes, no padding), `orion_subscribe_back`,
+  `orion_flags`, `orion_cursor` (**Add**). `OrionSample` and every 1.0 call are unchanged; a
+  program built against the 1.0 header runs with this library. `ORION_ABI_MINOR` stays 0 until
+  a release. No wire changes; level 8.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

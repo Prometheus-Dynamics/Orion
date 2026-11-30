@@ -65,7 +65,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
 ORION_HOST=6646000
-CAPI_HOST=746000
+CAPI_HOST=747000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
@@ -83,6 +83,10 @@ CAPI_HOST=746000
 # listed: -2,032; value packing and borrowed names: -320); limit 6,642,000 to 6,646,000,
 # granted. orion for aarch64 5,590,712, +3,896: 5,590,000 to 5,591,000, granted. Measured and
 # not kept: sensors named by number only, -896, which left this machine over its limit anyway.
+# Raised at I152 for history in the C client, 2026-11-30 (docs/prs/I152.md): liborion_c.so
+# 746,304 measured, +1,056 over I108: orion_subscribe_back 697 B (orion_subscribe now calls
+# it, one facade call linked, not two), orion_cursor 364 B (its panic guard), orion_flags
+# and three more exported names. Nothing duplicated to cut; 746,000 to 747,000, granted.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,

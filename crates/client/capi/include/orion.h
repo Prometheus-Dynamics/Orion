@@ -70,6 +70,25 @@ typedef struct OrionSample {
   uint64_t skipped; /* samples lost before this one, for reading too slowly */
 } OrionSample;
 
+/* Flags of a sample, from orion_flags. */
+/* Sent from the topic's history: published before the subscriber asked. */
+#define ORION_HISTORY 2
+/* On the first sample from history: some of what was asked for is no longer kept. */
+#define ORION_TRUNCATED 4
+
+/*
+ * Where a subscriber is: the newest time it read, the board's boot that time counts from, and
+ * how many samples at exactly that time were read. Kept by a program that restarts, to carry
+ * on from where it was with orion_subscribe_back. 24 bytes, with no padding: `reserved` is 0
+ * when the library writes a cursor and is not read.
+ */
+typedef struct OrionCursor {
+  uint64_t time_ns;
+  uint64_t boot;
+  uint32_t n;
+  uint32_t reserved;
+} OrionCursor;
+
 typedef struct Orion Orion;
 typedef struct OrionPublisher OrionPublisher;
 typedef struct OrionSubscriber OrionSubscriber;
@@ -146,6 +165,24 @@ void orion_publisher_free(OrionPublisher *publisher);
 
 /* Subscribes to a topic. One nobody has declared yet is waited for. */
 int32_t orion_subscribe(Orion *orion, const char *topic, OrionSubscriber **out);
+
+/*
+ * As orion_subscribe, first sent what the topic still keeps of what was published before:
+ * of the last `within_ms`, at most `count` of each field's newest, or what came after `after`
+ * (from orion_cursor). 0, 0 and null ask for nothing. Those samples carry ORION_HISTORY, the
+ * first of them ORION_TRUNCATED if some of what was asked for is no longer kept, or if `after`
+ * is from another boot of the board. Then what is published, once each. A subscriber that
+ * asked for history and reconnects is sent what it missed meanwhile. A board too old to keep
+ * history for a subscriber refuses: ORION_E_REFUSED.
+ */
+int32_t orion_subscribe_back(Orion *orion, const char *topic, uint32_t within_ms, uint32_t count,
+                             const OrionCursor *after, OrionSubscriber **out);
+
+/* The flags of the sample orion_next or orion_latest last gave: ORION_HISTORY, ORION_TRUNCATED. */
+int32_t orion_flags(const OrionSubscriber *subscriber);
+
+/* Where the subscriber is, into `out`: 1 with a cursor, 0 before it has read anything. */
+int32_t orion_cursor(const OrionSubscriber *subscriber, OrionCursor *out);
 
 /* Sleeps until there is something to read, for up to `wait_ms`. 1 if there is, 0 if not. */
 int32_t orion_wait(OrionSubscriber *subscriber, uint32_t wait_ms);

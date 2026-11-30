@@ -835,13 +835,30 @@ while (orion_wait(level, 1000) >= 0)
     while (orion_next(level, &sample, bytes, sizeof bytes) == 1) { /* one sample */ }
 ```
 
+History, as `subscribe_back` gives it: `orion_subscribe_back(orion, topic, within_ms, count,
+after, &out)` is first sent what the topic keeps of the last `within_ms`, at most `count` of
+each field's newest, or what came after the cursor `after`. `orion_flags(subscriber)` gives
+the flags of the sample last read: `ORION_HISTORY` on those sent from history, and
+`ORION_TRUNCATED` on the first of them when some of what was asked is no longer kept.
+`orion_cursor(subscriber, &cursor)` says where it is; a program that keeps the `OrionCursor` it
+last had carries on from there when it starts again:
+
+```c
+OrionCursor saved;                              /* read back from where the program kept it */
+orion_subscribe_back(orion, "tank.level", 0, 0, have_saved ? &saved : NULL, &level);
+/* ... read ... */
+if (orion_cursor(level, &saved) == 1) { /* keep it */ }
+```
+
 Every call returns `ORION_OK`, a positive count where the header says so, or a negative
 status; `orion_last_error()` says why in words. Nothing allocates memory the caller frees but
 the handles. No thread is started. A handle belongs to the thread that made its session, and
 must not be used after it is closed.
 
-The version is a major and a minor. Something added raises the minor; anything that would
-break a caller raises the major, and with it the library's name.
+The version is a major and a minor. Something added raises the minor, at the release that
+ships it; anything that would break a caller raises the major, and with it the library's name.
+A program built against an earlier header of the same major runs with a later library
+(`tests/c/1.0/orion.h` is kept for that test).
 
 ## The command line
 
