@@ -1655,9 +1655,11 @@ version = "1.0.1-dev"
 dependencies = [
  "orion-connect",
  "orion-files",
+ "orion-keys",
  "orion-msg-files",
  "orion-scratch",
  "orion-server",
+ "orion-tcp",
  "orion-types",
  "orion-unix",
  "orion-wire",

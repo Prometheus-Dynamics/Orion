@@ -1242,7 +1242,8 @@ in announces nothing, not even its name. Each interface is answered with its own
 IPv6 one, link-local included: a link with IPv6 alone, as a direct cable with no DHCP and IPv4
 link-local off has, is answered and browsed all the same. A link-local address means something
 only on its link, so the boards a board hears are listed with the interface each such address
-came in on as its zone: `fe80::1%eth0`.
+came in on as its zone, `fe80::1%eth0`, to a reader on the board itself: the zone never leaves
+the host it is of.
 
 **The `_orion._tcp` TXT record** is the one peers and clients browse. Its instance is the
 board's name; what to connect to is in its SRV record and the host's addresses.
@@ -1305,8 +1306,10 @@ Nothing is connected to and nothing is trusted because of it.
   key, so this keeps pinned boards listed; it does not make the list true.
 - **`orion/boards`**, made when it is read, one line a board, by name, under a line naming the
   columns: `name addresses port key cluster state security clock trust heard_ms_ago`. A value
-  the board does not say is `-`; addresses are `,` between, a link-local one with its zone
-  (`fe80::2%eth0`, the interface it was heard on); a value with a space or a control
+  the board does not say is `-`; addresses are `,` between. A link-local one has its zone
+  (`fe80::2%eth0`, the interface it was heard on) for a reader on this board alone, over its
+  socket; to a reader elsewhere it is the address alone, since that interface is this board's
+  and means nothing there. A value with a space or a control
   character has `_` for it. `key` is the fingerprint of the announced key. Last, when boards
   were not kept: `not listed: N announcements of boards past the 64 kept`.
 - **`trust`**, how this board's keys know the board, asked each time the file is made: with

@@ -16,23 +16,26 @@ type Text = Box<dyn Fn() -> String>;
 #[derive(Default)]
 #[cfg_attr(not(feature = "offers"), allow(dead_code))]
 struct Said {
-    /// `orion/boards`, once the responder that hears them runs.
-    boards: Option<Text>,
+    /// `orion/boards`, once the responder that hears them runs: for a reader on this board,
+    /// or for one elsewhere.
+    boards: Option<Box<dyn Fn(bool) -> String>>,
     /// Lines of `orion/state`, each without its newline, in the order they were given.
     lines: Vec<Text>,
 }
 
 impl Later {
-    /// From now, `orion/boards` says what `text` gives.
+    /// From now, `orion/boards` says what `text` gives, told whether its reader is on this
+    /// board.
     #[cfg(feature = "announce")]
-    pub(crate) fn boards(&self, text: impl Fn() -> String + 'static) {
+    pub(crate) fn boards(&self, text: impl Fn(bool) -> String + 'static) {
         self.0.borrow_mut().boards = Some(Box::new(text));
     }
 
-    /// What `orion/boards` says now, if the responder runs.
+    /// What `orion/boards` says now to a reader on this board (`local`) or elsewhere, if the
+    /// responder runs.
     #[cfg(feature = "offers")]
-    pub(crate) fn boards_said(&self) -> Option<String> {
-        self.0.borrow().boards.as_ref().map(|text| text())
+    pub(crate) fn boards_said(&self, local: bool) -> Option<String> {
+        self.0.borrow().boards.as_ref().map(|text| text(local))
     }
 
     /// From now, `orion/state` has a line that says what `text` gives when it is read.

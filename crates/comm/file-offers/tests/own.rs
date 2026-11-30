@@ -23,7 +23,8 @@ fn content(size: usize) -> Vec<u8> {
 }
 
 /// `own/`: `count`, which says how often it was made; `big`, larger than its bound; `broken`,
-/// which cannot be read; `sessions`, how many there are.
+/// which cannot be read; `sessions`, how many there are; `reader`, which says whether its
+/// reader is on this board.
 struct Fake {
     made: Rc<Cell<u32>>,
 }
@@ -47,11 +48,24 @@ impl OwnFiles for Fake {
             name("own/broken", 10, false),
             name("own/sessions", 100, true),
             name("own/live", 100, false),
+            name("own/reader", 100, false),
         ]
     }
 
     fn live(&self, name: &str) -> bool {
         name == "own/live"
+    }
+
+    fn by_reader(&self, name: &str) -> bool {
+        name == "own/reader"
+    }
+
+    fn read_by(&mut self, name: &str, sessions: &Sessions, local: bool, ready: Ready) -> Reading {
+        if name != "own/reader" {
+            return self.read(name, sessions, ready);
+        }
+        let reader = if local { "on this board" } else { "elsewhere" };
+        Reading::Now(format!("read from {reader}").into_bytes())
     }
 
     fn read(&mut self, name: &str, sessions: &Sessions, _: Ready) -> Reading {
@@ -69,6 +83,20 @@ impl OwnFiles for Fake {
 
 /// A comm core whose own files are [`Fake`], in a thread of its own, on a socket of its own.
 fn comm_core(name: &str) -> (PathBuf, tokio::sync::oneshot::Sender<()>, Scratch) {
+    let (socket, _, stop, dir) = comm_core_on_tcp_too(name);
+    (socket, stop, dir)
+}
+
+/// The same, taking sessions on a loopback TCP port as well: a session there is not a
+/// program on this board.
+fn comm_core_on_tcp_too(
+    name: &str,
+) -> (
+    PathBuf,
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    Scratch,
+) {
     let dir = Scratch::new(&format!("own-{name}"));
     let socket = dir.join("orion.sock");
     let (ready, started) = mpsc::channel();
@@ -91,13 +119,37 @@ fn comm_core(name: &str) -> (PathBuf, tokio::sync::oneshot::Sender<()>, Scratch)
             };
             comm.add_service(FileOffersService::standard().with_own(&comm, own));
             let unix = UnixCarrier::bind(&path, Some(0o600), &[]).expect("socket");
+            let tcp = orion_tcp::TcpCarrier::listen(
+                &orion_tcp::Listen {
+                    addr: ([127, 0, 0, 1], 0).into(),
+                    interface: None,
+                },
+                tcp_options(),
+                orion_server::Retry::default(),
+            )
+            .expect("a TCP port");
+            let at = tcp.local_addr().expect("its address");
+            let on_tcp = comm.clone();
+            tokio::task::spawn_local(async move { on_tcp.serve(tcp).await });
             tokio::task::spawn_local(async move { comm.serve(unix).await });
-            ready.send(()).expect("ready");
+            ready.send(at).expect("ready");
             let _ = stopped.await;
         });
     });
-    started.recv().expect("the comm core starts");
-    (socket, stop, dir)
+    let at = started.recv().expect("the comm core starts");
+    (socket, at, stop, dir)
+}
+
+fn tcp_options() -> orion_tcp::TcpOptions {
+    orion_tcp::TcpOptions {
+        security: Security::Off,
+        keys: orion_keys::SharedKeys::new(
+            orion_keys::Keys::open(orion_keys::KeysConfig::in_memory("lab"), Security::Off)
+                .expect("keys"),
+        ),
+        max_frame: 64 * 1024,
+        handshake: std::time::Duration::from_secs(5),
+    }
 }
 
 fn files(socket: &Path, name: &str) -> Files {
@@ -130,13 +182,14 @@ fn the_comm_core_s_own_index_is_one_a_client_reads() {
     assert_eq!(
         index,
         Index {
-            total: 100 + BIG_BOUND + 10 + 100 + 100,
+            total: 100 + BIG_BOUND + 10 + 100 + 100 + 100,
             entries: vec![
                 entry("own/count", 100, false),
                 entry("own/big", BIG_BOUND, true),
                 entry("own/broken", 10, false),
                 entry("own/sessions", 100, true),
                 entry("own/live", 100, false),
+                entry("own/reader", 100, false),
             ],
         }
     );
@@ -194,6 +247,36 @@ fn a_live_file_is_made_again_by_each_fetch_from_the_start_and_another_is_not() {
     let (transfer, rest) = fetch(&client, "own/live", b"made ");
     assert_eq!(transfer.state, FileState::Committed, "{}", transfer.detail);
     assert_eq!(rest, b"made 3 times");
+}
+
+/// A file that says more to a reader on this board is made for each kind of reader, and the
+/// bytes made for one are never given to the other: not from the start, and not to a fetch
+/// that goes on.
+#[test]
+fn a_file_made_for_its_reader_is_never_given_to_a_reader_of_the_other_kind() {
+    let (socket, at, _stop, _dir) = comm_core_on_tcp_too("reader");
+    let here = files(&socket, "here");
+    let session = Session::connect(
+        &Address::Network {
+            host: at.to_string(),
+            key: None,
+        },
+        "elsewhere",
+        Options::default(),
+    )
+    .expect("connect over TCP");
+    let elsewhere = Files::new(&Client::new(session));
+    let read = |files: &Files, have: &[u8]| {
+        let (transfer, bytes) = fetch(files, "own/reader", have);
+        assert_eq!(transfer.state, FileState::Committed, "{}", transfer.detail);
+        String::from_utf8(bytes).expect("text")
+    };
+    assert_eq!(read(&here, b""), "read from on this board");
+    assert_eq!(read(&elsewhere, b""), "read from elsewhere");
+    assert_eq!(read(&here, b""), "read from on this board");
+    // Broken off, each goes on in its own.
+    assert_eq!(read(&elsewhere, b"read "), "read from elsewhere");
+    assert_eq!(read(&here, b"read "), "read from on this board");
 }
 
 #[test]

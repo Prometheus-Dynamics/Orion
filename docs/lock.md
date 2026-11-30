@@ -761,6 +761,9 @@ what to change.
   `ff02::fb` as well, on every interface with an IPv6 address, and announces link-local
   addresses again, on their own interface (**Change**). `orion/boards` lists a link-local
   address with its zone, `fe80::2%eth0` (**Change**). No wire changes; level 7.
+- **I149.** `OwnFiles::by_reader` and `OwnFiles::read_by` (**Add**, with defaults). `orion/boards`
+  gives a link-local address's zone to a reader on the board alone; elsewhere, the address alone
+  (**Change**). No wire changes; level 7.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

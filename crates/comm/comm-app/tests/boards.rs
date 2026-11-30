@@ -251,25 +251,38 @@ async fn scenario() {
     assert!(changes > 0);
 
     // As a person asks: one line a board.
-    let address = cam.socket().display().to_string();
-    let said = tokio::task::spawn_blocking(move || {
-        let args = ["--address", &address, "node", "boards"].map(str::to_owned);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = orion_ctl::run(&args, &mut out, &mut err);
-        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
-        String::from_utf8(out).expect("text")
-    })
-    .await
-    .expect("asked");
+    let asked = |address: String| {
+        tokio::task::spawn_blocking(move || {
+            let args = ["--address", &address, "node", "boards"].map(str::to_owned);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = orion_ctl::run(&args, &mut out, &mut err);
+            assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+            String::from_utf8(out).expect("text")
+        })
+    };
+    let said = asked(cam.socket().display().to_string())
+        .await
+        .expect("asked");
     let lines: Vec<&str> = said.lines().collect();
     assert_eq!(lines.len(), 2, "{said}");
     assert_eq!(
         lines[0],
         "# name addresses port key cluster state security clock trust heard_ms_ago"
     );
+    // On the board's own socket: the link-local address with the interface it came in on.
     let line =
         format!("arm 10.80.1.2,fd80:1::2,fe80::2%bda 9201 {arm_key} bench running on - open ");
     assert!(lines[1].starts_with(&line), "{said}");
+    // Over the network, from elsewhere: that interface is the board's, and is never sent.
+    let said = asked("orion+tcp://127.0.0.1:9200".to_owned())
+        .await
+        .expect("asked");
+    assert!(!said.contains('%'), "{said}");
+    let line = format!("arm 10.80.1.2,fd80:1::2,fe80::2 9201 {arm_key} bench running on - open ");
+    assert!(
+        said.lines().nth(1).is_some_and(|l| l.starts_with(&line)),
+        "{said}"
+    );
 
     // On the board with security on: as its keys know the other.
     let trusted = |trust: Trust| {

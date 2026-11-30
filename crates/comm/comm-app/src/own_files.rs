@@ -205,6 +205,19 @@ impl OwnFiles for OrionFiles {
         name.strip_prefix(PREFIX) == Some("boards")
     }
 
+    /// `orion/boards` says the interface a link-local address was heard on, its zone, only to
+    /// a reader on this board: elsewhere it means nothing, and is never sent.
+    fn by_reader(&self, name: &str) -> bool {
+        self.boards && name.strip_prefix(PREFIX) == Some("boards")
+    }
+
+    fn read_by(&mut self, name: &str, sessions: &Sessions, local: bool, ready: Ready) -> Reading {
+        if self.by_reader(name) {
+            return Reading::Now(boards_text(self.later.as_ref(), local).into_bytes());
+        }
+        self.read(name, sessions, ready)
+    }
+
     fn read(&mut self, name: &str, sessions: &Sessions, _: Ready) -> Reading {
         let text = match name.strip_prefix(PREFIX).unwrap_or_default() {
             "log" => return Reading::Now(self.window.read()),
@@ -228,16 +241,19 @@ impl OwnFiles for OrionFiles {
                 )
             }
             "sessions" => sessions_text(sessions),
-            "boards" if self.boards => {
-                let heard = self.later.as_ref().and_then(Later::boards_said);
-                // Not announced after all (nothing to announce): nothing is heard either.
-                heard.unwrap_or_else(|| "# nothing is announced here, so nothing is heard\n".into())
-            }
+            "boards" if self.boards => boards_text(self.later.as_ref(), true),
             "version" => version_text(),
             _ => return Reading::Not(format!("{name}: no such file")),
         };
         Reading::Now(text.into_bytes())
     }
+}
+
+/// What `orion/boards` says, to a reader on this board (`local`) or elsewhere.
+fn boards_text(later: Option<&Later>, local: bool) -> String {
+    let heard = later.and_then(|later| later.boards_said(local));
+    // Not announced after all (nothing to announce): nothing is heard either.
+    heard.unwrap_or_else(|| "# nothing is announced here, so nothing is heard\n".into())
 }
 
 /// One line a session: its number, name, who it is, its roles and level, whether it is a

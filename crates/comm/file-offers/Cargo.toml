@@ -24,7 +24,9 @@ tracing.workspace = true
 [dev-dependencies]
 orion-connect = { path = "../../client/connect" }
 orion-files = { path = "../../client/files" }
+orion-keys = { path = "../keys" }
 orion-scratch = { path = "../../testing/scratch" }
+orion-tcp = { path = "../tcp" }
 orion-unix = { path = "../unix" }
 tokio = { workspace = true, features = ["rt", "time", "macros", "sync"] }
 

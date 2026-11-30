@@ -215,7 +215,9 @@ fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Op
     let secured = settings.config.security_view.security != orion_config::Security::Off;
     boards.known(boards::known(keys.clone(), secured));
     let (list, pinned) = (boards.clone(), keys.clone());
-    later.boards(move || boards::text(&list, &pinned, secured, std::time::Instant::now()));
+    later.boards(move |local| {
+        boards::text(&list, &pinned, secured, local, std::time::Instant::now())
+    });
     #[cfg(feature = "self-status")]
     if let Ok(mut counts) = core.status().counts(BOARDS_TOPIC, &BOARDS_FIELDS) {
         counts.publish(&[0, 0]);
