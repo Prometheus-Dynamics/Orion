@@ -1,6 +1,9 @@
 //! Session bodies: the first and last things said on a connection.
 
 #![no_std]
+// What a peer sends is read with `get`, never `[i]` or `[a..b]`: a panic there would be the
+// peer's to cause (I95).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 mod link_sign;
 mod shell;

@@ -450,7 +450,9 @@ impl Own {
             return true;
         }
         let giving = &mut self.giving[at];
-        giving.acked = giving.acked.max(taken.received);
+        // Held to what was sent: a reader that says it took more is not believed, or the
+        // window over it would overflow.
+        giving.acked = giving.acked.max(taken.received.min(giving.sent));
         feed(giving, sessions);
         true
     }

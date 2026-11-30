@@ -317,7 +317,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I149](docs/prs/I149.md) A link-local address's zone never leaves its board (wave 19; needs I105a)
 - [x] [I105b](docs/prs/I105b.md) V6-LINK-LOCAL-WAY-IN: a board is reached over link-local IPv6 (wave 19; needs I149)
 - [x] [I150](docs/prs/I150.md) SIZE-FIX: I105b's size break, cut back, and the size lane run before a push (wave 19; needs I105b)
-- [ ] [I95](docs/prs/I95.md) HANDLER-INDEXING: indexing and slicing on what a peer sends, read through (wave 19; needs I105b)
+- [x] [I95](docs/prs/I95.md) HANDLER-INDEXING: indexing and slicing on what a peer sends, read through (wave 19; needs I105b)
 - [ ] [I106](docs/prs/I106.md) Gap 4's shape: history for a remote subscriber (wave 19; needs I95)
 - [ ] [I107](docs/prs/I107.md) Gap 5: more of the board's vital signs (wave 19; needs I106)
 - [ ] [I108](docs/prs/I108.md) The browser tests bounded by usable time, not wall time (wave 19; needs I107)

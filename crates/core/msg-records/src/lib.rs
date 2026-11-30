@@ -2,6 +2,9 @@
 //! that have seen the same writes agree. Watches are always pushed.
 
 #![no_std]
+// What a peer sends is read with `get`, never `[i]` or `[a..b]`: a panic there would be the
+// peer's to cause (I95).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use orion_types::{HlcTimestamp, NodeName, ResourceName};
 use orion_wire::{Bytes, Decode, List, body, kind, open_enum, types::Error};

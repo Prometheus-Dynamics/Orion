@@ -186,6 +186,8 @@ kinds! {
 }
 
 // Fails the build if a number is repeated, out of order, or outside its concept's range.
+// Evaluated when it is compiled: an index out of range here is a build that fails, not a panic.
+#[allow(clippy::indexing_slicing)]
 const _: () = {
     let mut index = 0;
     while index < TABLE.len() {

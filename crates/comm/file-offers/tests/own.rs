@@ -306,3 +306,66 @@ fn no_program_may_offer_the_comm_core_s_own_prefix_or_one_under_it() {
     assert_eq!(clashes, 2);
     assert_eq!(offers.len(), 1);
 }
+
+/// A reader that says it has taken more than was sent (`received = u64::MAX`) is held to what
+/// was sent: the rest of the file still comes, each chunk in its place, as the reader goes on
+/// to say what it took, and the comm core goes on. Not held, the window over it overflowed: a
+/// panic, or a give that stalled.
+#[test]
+fn a_reader_that_says_it_took_more_than_was_sent_is_held_to_what_was_sent() {
+    use orion_msg_files::{FileFetch, FileGive, FileGiveChunk, FileTaken};
+    use orion_wire::kind;
+    let (socket, _stop, _dir) = comm_core("overtaken");
+    let mut session = Session::connect(&Address::Local(socket.clone()), "liar", Options::default())
+        .expect("connect");
+    let name: orion_types::FileName = "own/big".parse().expect("a name");
+    session
+        .send(&FileFetch {
+            transfer: 7,
+            name,
+            from: 0,
+            caller: "",
+            max_chunk: 0,
+        })
+        .expect("fetch");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (mut size, mut got, mut lied) = (None, Vec::new(), false);
+    while size.is_none_or(|size| (got.len() as u64) < size) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stalled at {} bytes",
+            got.len()
+        );
+        let Some(frame) = session
+            .next(std::time::Duration::from_millis(200))
+            .expect("the session goes on")
+        else {
+            continue;
+        };
+        match frame.kind() {
+            kind::FILE_GIVE => size = Some(frame.body::<FileGive>().expect("give").size),
+            kind::FILE_GIVE_CHUNK => {
+                let chunk = frame.body::<FileGiveChunk<'_>>().expect("chunk");
+                assert_eq!(chunk.offset, got.len() as u64, "each chunk in its place");
+                got.extend_from_slice(chunk.data.0);
+                // The first is answered with the lie, each after it as a reader answers.
+                let received = if lied { got.len() as u64 } else { u64::MAX };
+                lied = true;
+                session
+                    .send(&FileTaken {
+                        transfer: 7,
+                        received,
+                        state: orion_files::FileState::Receiving,
+                        detail: "",
+                    })
+                    .expect("taken");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(got, content(BIG_BOUND as usize), "the whole file");
+    // The comm core goes on: another reader is given a file.
+    let client = files(&socket, "collector");
+    let (transfer, _) = fetch(&client, "own/count", &[]);
+    assert_eq!(transfer.state, FileState::Committed, "{}", transfer.detail);
+}

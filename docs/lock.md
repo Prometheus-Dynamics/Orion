@@ -772,6 +772,10 @@ what to change.
   listener (**Change**). No wire changes; level 7.
 - **I150.** `orion_server::left_out` (**Add**). The whole gate's size lane builds and measures
   a new key (**Change**: it was left to CI). No wire changes; level 7.
+- **I95.** `clippy::indexing_slicing` is denied in `orion-wire` and the `orion-msg-*` crates,
+  outside their tests. The comm core's own files hold a reader's `FileTaken::received` to what
+  was sent (**Change**: it was taken as it came). No interface changes; no wire changes;
+  level 7.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

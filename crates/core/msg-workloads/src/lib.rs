@@ -2,6 +2,9 @@
 //! what it's told and reports what is true, and keeps no journal of its own.
 
 #![no_std]
+// What a peer sends is read with `get`, never `[i]` or `[a..b]`: a panic there would be the
+// peer's to cause (I95).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use orion_types::{FileName, HlcTimestamp, NodeName, WorkloadKind, WorkloadName};
 use orion_wire::{Bytes, List, body, kind, open_enum};

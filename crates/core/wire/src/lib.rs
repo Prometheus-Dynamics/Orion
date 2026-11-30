@@ -10,6 +10,9 @@
 //! `no_std`, no allocator. Bodies borrow from the receive buffer.
 
 #![cfg_attr(not(feature = "std"), no_std)]
+// What a peer sends is read with `get`, never `[i]` or `[a..b]`: a panic there would be the
+// peer's to cause (I95).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 pub mod body;
 mod crc;

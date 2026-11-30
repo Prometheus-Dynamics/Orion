@@ -2,6 +2,9 @@
 //! registering one needs a policy, so it can't skip the check.
 
 #![no_std]
+// What a peer sends is read with `get`, never `[i]` or `[a..b]`: a panic there would be the
+// peer's to cause (I95).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use orion_check::Policy;
 use orion_types::{ActionName, NodeName, ResourceName};
