@@ -64,12 +64,19 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6635000
-CAPI_HOST=745000
+ORION_HOST=6642000
+CAPI_HOST=746000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
 # limit, less than the 4,000 rule: raised by 5,000 with it.
+# Raised at I106 for gap 4, history for a subscriber, 2026-11-30 (docs/prs/I106.md has the
+# bloat table): orion for this machine 6,641,352 measured, +8,688 over I95 after cuts of
+# 6,336 (subscribe out of line, the board's window path cold, the boot a u64 read without a
+# OnceLock); limit 6,635,000 to 6,642,000, granted exactly, under the 4,000 rule. By crate
+# (.text): orion_topics +6.0 KB (subscribe moved there from orion: -4.1 KB), orion_ctl +3.3 KB
+# (client calls inlined into topic read and watch), orion_outbound +1.3 KB (the plan),
+# shm_ring +0.9 KB (a second Reader::next). liborion_c.so 745,216, +2,528: 745,000 to 746,000.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,

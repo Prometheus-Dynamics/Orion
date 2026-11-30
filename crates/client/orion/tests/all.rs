@@ -4,6 +4,9 @@
 #[cfg(feature = "full")]
 #[path = "facade.rs"]
 mod facade;
+#[cfg(feature = "full")]
+#[path = "history.rs"]
+mod history;
 #[cfg(feature = "actions")]
 #[path = "kept.rs"]
 mod kept;

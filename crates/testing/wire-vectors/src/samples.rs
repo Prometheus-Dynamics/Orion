@@ -437,7 +437,8 @@ fn topics(out: &mut Vec<Sample>) {
             request_seq: 4,
             handle: 2,
             shared_memory: true,
-            ring_bytes: 1 << 20
+            ring_bytes: 1 << 20,
+            boot: 0x0123_4567_89ab_cdef
         }
     );
     sample!(
@@ -446,7 +447,12 @@ fn topics(out: &mut Vec<Sample>) {
             topic: topic(),
             request: Bytes(b"want"),
             max_held: 3,
-            max_hold_ms: 50
+            max_hold_ms: 50,
+            back_ms: 2000,
+            count: 10,
+            after: SampleTime::from_nanos(5_000_000),
+            after_n: 2,
+            boot: 0x0123_4567_89ab_cdef
         }
     );
     sample!(out, Unsubscribe { handle: 2 });

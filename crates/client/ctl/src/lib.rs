@@ -17,7 +17,7 @@
 //! resource  list [PREFIX]             the things that exist
 //! resource  show NAME                 one of them: its topics, its actions, its labels
 //! topic     read TOPIC                the newest value of each field
-//! topic     watch TOPIC [--count N] [--for MS]
+//! topic     watch TOPIC [--count N] [--for MS] [--back MS]
 //! topic     publish TOPIC NAME:TYPE=VALUE... [--hold MS]
 //! action    run NAME [--node N | --resource R] [--args TEXT]
 //!                    [--deadline MS [--detached]] [--for MS]
@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use orion::actions::{ActionCall, Outcome, Target, Update};
 use orion::records::RecordClass;
-use orion::topics::{FieldId, Next, SampleTime, Status, Subscriber, TopicDecl};
+use orion::topics::{Back, FieldId, Next, SampleTime, Status, Subscriber, TRUNCATED, TopicDecl};
 use orion::workloads::{RestartPolicy, Workload, WorkloadState};
 use orion::{Address, Error, Options, Orion, Patience};
 use orion_msg_records::NodeRecord;
@@ -58,7 +58,7 @@ usage: orion [--address A] [--name N] [--timeout MS] [--key FILE] <concept> <ver
   node      show | peers | time | sync | forgive PEER | boards
             offer-time [--stratum N] [--for MS]   (this computer's clock, while it runs)
   resource  list [PREFIX] | show NAME
-  topic     read TOPIC | watch TOPIC [--count N] [--for MS]
+  topic     read TOPIC | watch TOPIC [--count N] [--for MS] [--back MS]
             publish TOPIC NAME:TYPE=VALUE... [--hold MS]
   action    run NAME [--node N | --resource R] [--args TEXT]
             [--deadline MS [--detached]] [--for MS]
@@ -452,8 +452,13 @@ fn topic_watch(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
     let topic = args.word("a topic")?;
     let count = args.number("--count")?.unwrap_or(u64::MAX);
     let wait = wait_option(args, 10_000)?;
+    // What was published up to this long before, first.
+    let back = Back {
+        within: Duration::from_millis(args.number("--back")?.unwrap_or(0)),
+        ..Back::default()
+    };
     args.done()?;
-    let mut subscriber = orion.subscribe(&topic)?;
+    let mut subscriber = orion.subscribe_back(&topic, &back)?;
     let deadline = Instant::now() + wait;
     let (mut seen, mut fields) = (0_u64, Vec::new());
     while seen < count {
@@ -472,6 +477,9 @@ fn topic_watch(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
                     writeln!(out, "({lost} samples were lost: this reader was too slow)")?
                 }
                 Next::Sample(sample) => {
+                    if sample.flags.has(TRUNCATED) {
+                        writeln!(out, "(some of what was asked for is no longer kept)")?;
+                    }
                     let named = fields.get(usize::from(sample.field.0));
                     let text = match named {
                         Some((name, ty, unit)) => line(name, *ty, unit, sample.payload),

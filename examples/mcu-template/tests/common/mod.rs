@@ -79,6 +79,7 @@ impl Peer {
                     handle,
                     shared_memory: false,
                     ring_bytes: 4096,
+                    boot: 0,
                 });
                 let demand = self.raw(&Demand {
                     handle,

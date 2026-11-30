@@ -418,6 +418,53 @@ fn topic_read_watch_and_publish() {
         "{out}"
     );
     drop(ticking);
+
+    // Watch from a while back: what was published in the last ten seconds first, on the
+    // board and across the network alike. The minute-old one is not asked for.
+    let gauge = connect(board.socket(), "gauge", Roles::CLIENT);
+    let mut level = gauge
+        .declare(&TopicDecl {
+            name: "tank.level",
+            fields: &fields![count: Int],
+            history: 64,
+            expiry_ms: 0,
+            max_payload: 8,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare");
+    let now = SampleTime::now().as_nanos();
+    for (ago_ms, value) in [(60_000_u64, 1_i64), (300, 2), (200, 3), (100, 4)] {
+        let time = SampleTime::from_nanos(now - ago_ms * 1_000_000);
+        level
+            .publish(FieldId(0), time, &value.to_le_bytes())
+            .expect("publish");
+    }
+    let counts = |out: &str| -> Vec<i64> {
+        out.lines()
+            .map(|line| {
+                let (_, count) = line.split_once(" count = ").expect("a sample's line");
+                count.parse().expect("a count")
+            })
+            .collect()
+    };
+    let network = format!("orion+tcp://{}", board.network());
+    let across = |line: &str| {
+        let mut words = vec!["--address".to_owned(), network.clone()];
+        words.extend(line.split_whitespace().map(str::to_owned));
+        run(&words)
+    };
+    for (code, out, _) in [
+        ctl(
+            &board,
+            "topic watch tank.level --back 10000 --count 3 --for 5000",
+        ),
+        across("topic watch tank.level --back 10000 --count 3 --for 5000"),
+    ] {
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(counts(&out), [2, 3, 4], "{out}");
+    }
+    drop(level);
+
     let (code, out, _) = ctl(&board, "topic watch nobody.here --for 100");
     assert_eq!(
         (code, out.as_str()),

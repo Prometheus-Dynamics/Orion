@@ -55,6 +55,7 @@ fn opened(rig: &mut TopicRig, declare: &Sent, handle: u32) {
         handle,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
 }
 

@@ -163,3 +163,65 @@ fn a_level_6_board_takes_plain_writes_and_is_never_sent_one_based_on_a_version()
         assert!(!matches!(error, ClientError::Level { .. }), "{error:?}");
     }
 }
+
+/// A board one level below history: a subscriber that asks for none is as ever, and one that
+/// asks for some is not sent, because that board would send from now on as if nothing were
+/// asked.
+#[test]
+fn a_level_7_board_is_never_asked_for_history() {
+    use orion::topics::{Back, Cursor};
+
+    let dir = orion_scratch::Scratch::new("older-level-7");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 7,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    let history = |error: &Error| {
+        let level = |error: &ClientError| {
+            matches!(
+                error,
+                ClientError::Level {
+                    feature: Feature::History,
+                    needs: 8,
+                    node: 7
+                }
+            )
+        };
+        match error {
+            Error::Client(error) | Error::Topic(orion::topics::TopicError::Client(error)) => {
+                level(error)
+            }
+            Error::Topic(_) => false,
+        }
+    };
+    let asks = [
+        Back {
+            within: Duration::from_secs(1),
+            ..Back::default()
+        },
+        Back {
+            count: 1,
+            ..Back::default()
+        },
+        Back {
+            after: Some(Cursor::default()),
+            ..Back::default()
+        },
+    ];
+    for back in asks {
+        let error = orion
+            .subscribe_back("tank.level", &back)
+            .expect_err("not sent");
+        assert!(history(&error), "{error:?}");
+        assert!(error.to_string().contains("level 8"), "{error}");
+    }
+    // Asking for nothing from history is a plain subscribe.
+    orion
+        .subscribe_back("tank.level", &Back::default())
+        .expect("plain");
+}

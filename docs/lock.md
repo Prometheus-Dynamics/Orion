@@ -776,6 +776,15 @@ what to change.
   outside their tests. The comm core's own files hold a reader's `FileTaken::received` to what
   was sent (**Change**: it was taken as it came). No interface changes; no wire changes;
   level 7.
+- **I106.** History for a subscriber (**Add**, level 8, `INTERFACE_LEVEL` 8): `Subscribe`
+  appends `back_ms`, `count`, `after`, `after_n` and `boot`; `Opened` appends `boot`;
+  `SampleFlags::HISTORY` (2) and `TRUNCATED` (4). `Feature::History`: a subscribe that asks
+  for history is never sent to a node below it. `orion-topics`: `Back`, `Cursor`, `HISTORY`,
+  `TRUNCATED`, `Topics::subscribe_back`, `Subscriber::cursor`; `orion`:
+  `Orion::subscribe_back`; `orion_broker::{History, boot_id}`, `Subscription.history`
+  (**Add**). A subscriber that asked for history and reconnects is sent what it had not read
+  (**Change**: it started from now). `orion topic watch --back MS` (**Add**). Python, C and the
+  browser client are unchanged.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

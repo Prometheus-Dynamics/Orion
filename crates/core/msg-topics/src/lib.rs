@@ -46,6 +46,13 @@ impl SampleFlags {
     /// Others depend on this one, so a slow reader that lost it should skip to the next sample
     /// without this flag's dependents.
     pub const OTHERS_DEPEND: Self = Self(1 << 0);
+    /// Published before the subscriber asked: sent from the topic's history, as
+    /// [`Subscribe::back_ms`], [`Subscribe::count`] or [`Subscribe::after`] asked.
+    pub const HISTORY: Self = Self(1 << 1);
+    /// On the first sample sent from history: what was asked for reached past what the topic
+    /// still keeps, or past what could be sent, or the cursor is from before the board last
+    /// started. Something may be missing before it.
+    pub const TRUNCATED: Self = Self(1 << 2);
 
     /// Whether every flag in `other` is set.
     #[must_use]
@@ -151,6 +158,10 @@ body! {
         pub shared_memory: bool,
         /// The size of the ring.
         pub ring_bytes: u64,
+        ;
+        /// The board's boot: what a cursor ([`Subscribe::after`]) is good for. A sample's time
+        /// counts from that boot, and means nothing after the next.
+        pub boot: u64,
     }
 }
 
@@ -165,6 +176,22 @@ body! {
         pub max_held: u32,
         /// For a frame topic: how long it may hold one. Zero for no limit.
         pub max_hold_ms: u32,
+        ;
+        /// For one sent samples as messages: samples published up to this long before it
+        /// asked, sent first, oldest first, then on as they are published. Zero for none.
+        pub back_ms: u32,
+        /// At most this many of each field's from history. Zero for no count, only `back_ms`
+        /// or `after`; with neither, this many of each field's newest.
+        pub count: u32,
+        /// A cursor: only samples after this time, less the first [`Subscribe::after_n`] at
+        /// exactly this time, which the subscriber already has. Zero for none.
+        pub after: SampleTime,
+        /// How many samples at exactly `after` the subscriber already has.
+        pub after_n: u32,
+        /// The boot the cursor is from ([`Opened::boot`]). Another boot's cursor means nothing:
+        /// what was asked is sent as if there were no cursor, marked
+        /// [`SampleFlags::TRUNCATED`].
+        pub boot: u64,
     }
 }
 

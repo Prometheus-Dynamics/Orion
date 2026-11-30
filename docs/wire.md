@@ -103,6 +103,7 @@ safely ignore have no level.
 | 6 | `KeptRuns`: `Register.keep_ms`, `Claim.kept` | End the program's detached runs as failed when its session is lost |
 | 7 | `BasedOn`: `WorkloadPut.based_on`, `WorkloadRemove.based_on`, a stamp on an entry of a client's `Put` | Write whatever is there, though the writer said to write only if it had not changed |
 | 7 | The error `stale` (24) | (told to a session: see below) |
+| 8 | `History`: `Subscribe.back_ms`, `count`, `after`, `after_n`, `boot` | Start the subscriber from now, as if it had asked for nothing |
 
 **Errors have levels too.** An error code added after level 1 is told only to a session that said
 it is at that code's level or above. A session below it is told what it was told before the code
@@ -122,6 +123,12 @@ read. A level-7 client and a level-6 node: a write based on nothing carries one 
 which the node does not read; a write based on a version is not sent at all
 (`ClientError::Level`), because that node would write whatever is there. `WorkloadStatus` from
 it has no stamp, read as zero.
+**Levels mixed, both ways, at level 8.** A level-7 client and a level-8 node: the client's
+`Subscribe` has no history fields, read as asking for none, and the node's `Opened` has `boot`
+appended, which the client does not read. A level-8 client and a level-7 node: a subscribe
+asking for nothing from history carries its zeros, which the node does not read; one asking for
+history is not sent at all (`ClientError::Level`), because that node would start it from now.
+`Opened` from it has no boot, read as zeros.
 `orion_server::spoken` is the one place this is decided, for the comm core's own refusals and
 for node logic's. Words sent with a refusal go only with the code they were written for: a
 session told the older code is told that code's own words.

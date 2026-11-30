@@ -311,6 +311,24 @@ what is published from then on. `Latest` first gives it the newest sample of eac
 has one and has not passed `expiry_ms`, each with its own time. A subscriber that reads the ring
 has `subscriber.latest(field)` for that.
 
+A subscriber may ask for what was published before it subscribed: `topics.subscribe_back(topic,
+request, &Back { within, count, after })`, or `orion.subscribe_back(topic, &back)`. `within`
+is how far back, `count` at most how many of each field, and `after` a `Cursor` to carry on from.
+Off the board it is sent what the ring still keeps of that, oldest first, each sample flagged
+`HISTORY`, then what is published from then on, with nothing lost or sent twice between the two.
+The first is also flagged `TRUNCATED` when something asked for may be missing: the ring no
+longer kept it, it did not fit what may wait to be sent (the newest are kept), or the cursor is
+from before the board last started (then it is sent as if it had no cursor). On the board the
+subscriber reads the ring itself: its reader starts at the oldest sample the ring keeps that
+`within` and `after` allow, and `count` is left to `latest` and `at_or_before`.
+
+`subscriber.cursor()` is where the subscriber is: the newest time it has read, how many samples
+at exactly that time, and the board's boot those times count from. Ties are why it has the
+count: two samples may share a time. A subscriber that asked for history and reconnects is sent
+what it had not read, from its cursor; one that asked for none starts from now again, as ever.
+A node below level 8 is not asked for history (`ClientError::Level`). `orion topic watch TOPIC
+--back MS` starts that far back.
+
 `wait` sleeps on the subscriber's doorbell and on the session together, so nothing is polled on
 a timer and the session is kept up while the program sleeps.
 

@@ -288,6 +288,17 @@ and does nothing different.
   subscription it starts carrying the newest sample of each field, unless it has expired, before
   anything newer. A subscription carried again because the publisher came back is not sent them
   again. The byte limit applies to these samples too.
+- **History, if the subscriber asks.** A `Subscribe` may ask for samples no older than
+  `back_ms`, at most `count` of each field, and after a cursor (`after`, less the first
+  `after_n` at exactly that time, from boot `boot`). What the ring still keeps of that is sent
+  first, in the order it was published, each flagged `HISTORY`; one reader reads it and then
+  what comes after, so nothing is lost or sent twice at the seam. It is picked before anything
+  is sent: the newest `count` of each field, then the newest that fit the byte limit. The first
+  is flagged `TRUNCATED` when something asked for may be missing: the ring went round past it,
+  it was left out for room, or the cursor is from another boot of the board (`Opened.boot`,
+  the first 64 bits of `/proc/sys/kernel/random/boot_id`), when it is sent as if there were no cursor. A
+  subscription that asks for history is not also sent the newest first. The cursor is exact
+  when the publisher's times do not go backwards.
 
 ## The WebSocket carrier
 

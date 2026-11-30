@@ -38,11 +38,14 @@ pub enum Feature {
     /// A write that says which version of a record it is based on, and is refused if the
     /// record is no longer that one.
     BasedOn,
+    /// A subscriber that asks for what was published before it subscribed, or carries on from
+    /// a cursor.
+    History,
 }
 
 impl Feature {
     /// Every feature, for tables and tests.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::SubscribeFromLatest,
         Self::Shell,
         Self::SignedLink,
@@ -53,6 +56,7 @@ impl Feature {
         Self::SecurityPrecheck,
         Self::KeptRuns,
         Self::BasedOn,
+        Self::History,
     ];
 
     /// The lowest level that has it.
@@ -69,6 +73,7 @@ impl Feature {
             Self::SecurityPrecheck => 5,
             Self::KeptRuns => 6,
             Self::BasedOn => 7,
+            Self::History => 8,
         }
     }
 
@@ -86,6 +91,7 @@ impl Feature {
             Self::SecurityPrecheck => "a precheck of the security switch",
             Self::KeptRuns => "a detached run kept while its program reconnects",
             Self::BasedOn => "a write based on a version of the record",
+            Self::History => "a subscriber sent what was published before it",
         }
     }
 }

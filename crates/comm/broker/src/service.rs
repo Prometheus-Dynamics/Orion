@@ -15,7 +15,7 @@ use orion_types::NodeName;
 use orion_wire::{Bytes, FrameView, body, kind};
 use shm_ring::{Ring, Spec};
 
-use crate::topics::{BrokerConfig, Subscription, Topic, TopicId, Topics, adopt};
+use crate::topics::{BrokerConfig, History, Subscription, Topic, TopicId, Topics, adopt};
 
 /// The broker. Add it to the server; share [`Broker::topics`] with what builds on it.
 #[derive(Debug)]
@@ -220,6 +220,7 @@ fn hand_ring(
         handle: id.0,
         shared_memory: subscription.shared,
         ring_bytes: ring.mapped_bytes() as u64,
+        boot: crate::boot_id(),
     };
     if subscription.shared {
         sessions.send_with_fds(to, &opened, [io(ring.read_fd())?], Delivery::Must)
@@ -385,6 +386,7 @@ fn declare(
         handle: id.0,
         shared_memory: shared,
         ring_bytes: ring.mapped_bytes() as u64,
+        boot: crate::boot_id(),
     };
     if shared {
         cx.reply_with_fds(&opened, [io(ring.write_fd())?])?;
@@ -451,6 +453,13 @@ fn subscribe(
         max_held: subscribe.max_held,
         max_hold_ms: subscribe.max_hold_ms,
         shared: shares(cx),
+        history: History {
+            back_ms: subscribe.back_ms,
+            count: subscribe.count,
+            after: subscribe.after,
+            after_n: subscribe.after_n,
+            boot: subscribe.boot,
+        },
     });
     topic.epoch += 1;
     let count = topic.subscriber_count();
@@ -555,6 +564,7 @@ fn open(topics: &mut Topics, cx: &mut Cx<'_>, open: &Open) -> Result<(), Error> 
         handle: id.0,
         shared_memory: shared,
         ring_bytes: ring.mapped_bytes() as u64,
+        boot: crate::boot_id(),
     };
     if open.write {
         // Only the topic's publisher has the write end, and only it can ask for it again.

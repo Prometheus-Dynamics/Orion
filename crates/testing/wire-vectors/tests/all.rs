@@ -8,5 +8,7 @@ static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::syst
 
 #[path = "no_alloc.rs"]
 mod no_alloc;
+#[path = "older.rs"]
+mod older;
 #[path = "vectors.rs"]
 mod vectors;

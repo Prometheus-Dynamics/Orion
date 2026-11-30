@@ -5,12 +5,13 @@ use orion_msg_topics::{
     Bell as BellMessage, Declare, Demand, Opened, Sample, SampleBatch, TopicState, TopicStatus,
 };
 use orion_wire::{Decode, kind};
-use shm_ring::{FieldId, Flags, Spec, Writer};
+use shm_ring::{FieldId, Flags, SampleTime, Spec, Writer};
 #[cfg(target_os = "linux")]
 use shm_ring_doorbell::{Bell, Doorbell};
 
 use crate::copy;
 use crate::shared::from_ring;
+use crate::{Back, Cursor};
 
 use crate::mirror::{Mirror, RingReader};
 
@@ -59,6 +60,31 @@ pub(crate) struct Asked {
     pub(crate) max_held: u32,
     pub(crate) max_hold_ms: u32,
     pub(crate) marks: Option<OwnedFd>,
+    pub(crate) back: Back,
+}
+
+/// On the board, what a subscriber whose ring was moved back passes over first: what is
+/// older than it asked for.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Window {
+    oldest: SampleTime,
+    after: SampleTime,
+    after_n: u32,
+}
+
+impl Window {
+    /// Whether a sample of `time` is passed over. Called in order, once each.
+    pub(crate) fn passes_over(&mut self, time: SampleTime) -> bool {
+        if time < self.oldest || time < self.after {
+            return true;
+        }
+        if time == self.after && self.after_n > 0 {
+            self.after_n -= 1;
+            return true;
+        }
+        false
+    }
 }
 
 pub(crate) struct SubscriberState {
@@ -74,11 +100,52 @@ pub(crate) struct SubscriberState {
     pub(crate) arrived: Option<RingReader>,
     /// Off the board: this program's own ring, and the writer that arriving samples go to.
     mirror: Option<Mirror>,
+    /// On the board, with a ring that was just moved back: what to pass over first.
+    pub(crate) window: Option<Window>,
+    /// Where the subscriber is in the topic, and the boot of the board it is reading: kept by
+    /// the subscriber as it reads.
+    pub(crate) place: Place,
 }
 
 impl SubscriberState {
     pub(crate) const fn handle(&self) -> Option<u32> {
         self.handle
+    }
+
+    /// What to ask of history now: what was asked, carrying on from what was read since.
+    pub(crate) fn back_now(&self) -> Back {
+        let mut back = self.asked.back;
+        let cursor = self.place.cursor;
+        if back.asked() && cursor.is_some() {
+            back.after = cursor;
+        }
+        back
+    }
+}
+
+/// Where a subscriber is in a topic, and the boot of the board it reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Place {
+    pub(crate) boot: u64,
+    pub(crate) cursor: Option<Cursor>,
+}
+
+impl Place {
+    /// The subscriber read a sample of `time`.
+    pub(crate) fn saw(&mut self, time: SampleTime) {
+        match &mut self.cursor {
+            Some(cursor) if cursor.boot == self.boot && cursor.time == time => {
+                cursor.n = cursor.n.saturating_add(1);
+            }
+            Some(cursor) if cursor.boot == self.boot && cursor.time > time => {}
+            cursor => {
+                *cursor = Some(Cursor {
+                    time,
+                    n: 1,
+                    boot: self.boot,
+                });
+            }
+        }
     }
 }
 
@@ -154,6 +221,8 @@ impl State {
             ring: None,
             arrived: None,
             mirror: None,
+            window: None,
+            place: Place::default(),
         }));
         self.subscribers.len() - 1
     }
@@ -282,6 +351,7 @@ impl State {
         subscriber.handle = Some(opened.handle);
         subscriber.status = TopicStatus::Live;
         subscriber.declaration.clone_from(declaration);
+        subscriber.place.boot = opened.boot;
         #[cfg(target_os = "linux")]
         if let Some(fd) = fd {
             subscriber.mirror = None;
@@ -291,10 +361,32 @@ impl State {
             let which = identity(&fd);
             if which.is_none() || which != subscriber.ring {
                 subscriber.ring = which;
-                subscriber.arrived = Some(
-                    shm_ring::Reader::attach(fd)
-                        .map_err(|error| from_ring("a subscriber's ring", level, error))?,
-                );
+                let mut reader = shm_ring::Reader::attach(fd)
+                    .map_err(|error| from_ring("a subscriber's ring", level, error))?;
+                // History is the ring's own: start at its oldest, and pass over what is
+                // older than was asked.
+                let back = subscriber.back_now();
+                subscriber.window = None;
+                if back.asked() {
+                    reader.rewind();
+                    let within = u64::try_from(back.within.as_nanos()).unwrap_or(u64::MAX);
+                    let cursor = back
+                        .after
+                        .filter(|cursor| cursor.boot == opened.boot)
+                        .unwrap_or_default();
+                    subscriber.window = Some(Window {
+                        oldest: if within == 0 {
+                            SampleTime::ZERO
+                        } else {
+                            SampleTime::from_nanos(
+                                SampleTime::now().as_nanos().saturating_sub(within),
+                            )
+                        },
+                        after: cursor.time,
+                        after_n: cursor.n,
+                    });
+                }
+                subscriber.arrived = Some(reader);
             }
             return Ok(());
         }

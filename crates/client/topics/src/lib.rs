@@ -21,8 +21,10 @@
 //! topic is declared. One whose publisher goes away keeps the ring and the last values, and
 //! carries on when the publisher is back.
 
+mod history;
 mod mirror;
 mod platform;
+mod publisher;
 mod shared;
 mod state;
 
@@ -32,18 +34,19 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use orion_connect::{BorrowedFd, Client, ClientError, Feature};
-use orion_msg_topics::{
-    Declare, Field, OnSubscribe, Sample as SampleMessage, SampleFlags, Subscribe, TopicStatus,
-    TopicWithdraw,
-};
+use orion_msg_topics::{Declare, Field, OnSubscribe, Subscribe, TopicStatus};
 use orion_types::TopicRef;
 use orion_wire::body::encode_fields;
 use orion_wire::{Bytes, List, kind};
 use shm_ring::{FieldId, Flags, Next, PublishError, RingError, Sample, SampleTime};
 use shm_ring_time::Lookup;
 
+pub use history::{Back, Cursor, HISTORY, TRUNCATED};
+use history::{Held, first_after};
 pub use mirror::RingReader;
 use platform::{copy, keep, lend};
+pub use publisher::Publisher;
+use publisher::withdraw;
 pub use shared::from_ring;
 use state::State;
 
@@ -265,14 +268,25 @@ impl Topics {
         topic: &str,
         request: &[u8],
         holding: &Holding<'_>,
+        back: &Back,
     ) -> Result<u16, TopicError> {
         let topic = TopicRef::parse(topic)
             .map_err(|error| TopicError::Invalid(format!("{topic:?}: {error}")))?;
+        // An older node would ignore it and send from now on, as if nothing were asked.
+        if back.asked() {
+            self.client.needs(Feature::History)?;
+        }
+        let cursor = back.after.unwrap_or_default();
         let subscribe = Subscribe {
             topic,
             request: Bytes(request),
             max_held: holding.max_held,
             max_hold_ms: holding.max_hold_ms,
+            back_ms: u32::try_from(back.within.as_millis()).unwrap_or(u32::MAX),
+            count: back.count,
+            after: cursor.time,
+            after_n: cursor.n,
+            boot: cursor.boot,
         };
         if !self.client.session(|session| session.passes_descriptors()) {
             return Ok(self.client.send(&subscribe)?);
@@ -357,9 +371,10 @@ impl Topics {
         }
         let subscribers = self.state.borrow().subscribers_to_restore();
         for index in subscribers {
-            let (topic, request, max_held, max_hold_ms, marks) = {
+            let (topic, request, max_held, max_hold_ms, marks, back) = {
                 let state = self.state.borrow();
-                let asked = &state.subscriber(index).asked;
+                let subscriber = state.subscriber(index);
+                let asked = &subscriber.asked;
                 let marks = asked.marks.as_ref().and_then(copy);
                 (
                     asked.topic.clone(),
@@ -367,6 +382,7 @@ impl Topics {
                     asked.max_held,
                     asked.max_hold_ms,
                     marks,
+                    subscriber.back_now(),
                 )
             };
             let holding = Holding {
@@ -374,7 +390,7 @@ impl Topics {
                 max_held,
                 max_hold_ms,
             };
-            let seq = self.send_subscribe(&topic, &request, &holding)?;
+            let seq = self.send_subscribe(&topic, &request, &holding, &back)?;
             self.state.borrow_mut().resubscribed(index, seq);
             self.client
                 .answered(seq, || self.state.borrow().subscriber_answered(index))?;
@@ -405,7 +421,33 @@ impl Topics {
         request: &[u8],
         holding: &Holding<'_>,
     ) -> Result<Subscriber, TopicError> {
-        let seq = self.send_subscribe(topic, request, holding)?;
+        self.subscribe_with(topic, request, holding, &Back::default())
+    }
+
+    /// As [`Topics::subscribe`], starting with what was published before: see [`Back`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Topics::subscribe`].
+    pub fn subscribe_back(
+        &self,
+        topic: &str,
+        request: &[u8],
+        back: &Back,
+    ) -> Result<Subscriber, TopicError> {
+        self.subscribe_with(topic, request, &Holding::default(), back)
+    }
+
+    // Not inlined into each caller: one copy for every way to subscribe.
+    #[inline(never)]
+    fn subscribe_with(
+        &self,
+        topic: &str,
+        request: &[u8],
+        holding: &Holding<'_>,
+        back: &Back,
+    ) -> Result<Subscriber, TopicError> {
+        let seq = self.send_subscribe(topic, request, holding, back)?;
         let topic_name = topic.to_owned();
         let asked = state::Asked {
             topic: topic_name,
@@ -413,6 +455,7 @@ impl Topics {
             max_held: holding.max_held,
             max_hold_ms: holding.max_hold_ms,
             marks: holding.marks.and_then(keep),
+            back: *back,
         };
         let index = self.state.borrow_mut().add_subscriber(seq, asked);
         let answered = self
@@ -427,173 +470,9 @@ impl Topics {
             state: self.state.clone(),
             index,
             reader: None,
+            window: None,
+            held: Held::default(),
         })
-    }
-}
-
-/// Withdraws the publisher at `index`.
-fn withdraw(client: &Client, state: &Rc<RefCell<State>>, index: usize) -> Result<(), ClientError> {
-    let (handle, open) = {
-        let mut state = state.borrow_mut();
-        let publisher = state.publisher_mut(index);
-        if publisher.withdrawn {
-            return Ok(());
-        }
-        publisher.withdrawn = true;
-        publisher.writer = None;
-        publisher.bells.clear();
-        publisher.subscribers = 0;
-        (publisher.handle, std::mem::take(&mut publisher.open))
-    };
-    // Not declared on this connection yet, after a reconnect: not declaring it is enough.
-    if !open {
-        return Ok(());
-    }
-    let seq = client.send(&TopicWithdraw { handle })?;
-    state.borrow_mut().publisher_mut(index).withdrawing = Some(seq);
-    let answered = client.answered(seq, || {
-        state.borrow().publisher(index).withdrawing.is_none()
-    });
-    state.borrow_mut().publisher_mut(index).withdrawing = None;
-    answered
-}
-
-/// The publisher of one topic.
-pub struct Publisher {
-    client: Client,
-    state: Rc<RefCell<State>>,
-    index: usize,
-}
-
-impl fmt::Debug for Publisher {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Publisher({})", self.index)
-    }
-}
-
-impl Publisher {
-    /// Publishes one sample of `field`, belonging to `time`.
-    ///
-    /// On the board this is a write to shared memory and, for each subscriber that is asleep,
-    /// one wake. It makes no system call when they are awake and allocates nothing.
-    ///
-    /// # Errors
-    ///
-    /// If the sample does not fit the declaration, or, off the board, the connection broke.
-    pub fn publish(
-        &mut self,
-        field: FieldId,
-        time: SampleTime,
-        payload: &[u8],
-    ) -> Result<(), TopicError> {
-        self.publish_flagged(field, time, Flags::NONE, payload)
-    }
-
-    /// As [`Publisher::publish`], with flags on the sample.
-    ///
-    /// # Errors
-    ///
-    /// As [`Publisher::publish`].
-    pub fn publish_flagged(
-        &mut self,
-        field: FieldId,
-        time: SampleTime,
-        flags: Flags,
-        payload: &[u8],
-    ) -> Result<(), TopicError> {
-        let handle = {
-            let mut state = self.state.borrow_mut();
-            let publisher = state.publisher_mut(self.index);
-            if publisher.withdrawn {
-                return Err(TopicError::Withdrawn);
-            }
-            if let Some(writer) = &mut publisher.writer {
-                writer
-                    .publish(field, time, flags, payload)
-                    .map_err(TopicError::Publish)?;
-                for (_, bell) in &mut publisher.bells {
-                    bell.ring();
-                }
-                return Ok(());
-            }
-            publisher.handle
-        };
-        // No ring to write: the comm core writes it for this program.
-        let sample = SampleMessage {
-            handle,
-            field: field.0,
-            time,
-            flags: SampleFlags(flags.0),
-            payload: Bytes(payload),
-        };
-        self.client.send(&sample)?;
-        Ok(())
-    }
-
-    /// Withdraws the topic: its subscribers are told the publisher is gone, and it is not
-    /// declared again after a reconnect. Another program may then declare it.
-    ///
-    /// # Errors
-    ///
-    /// If the comm core refuses, or the connection broke. Either way the topic is not
-    /// declared again after a reconnect.
-    pub fn withdraw(self) -> Result<(), ClientError> {
-        withdraw(&self.client, &self.state, self.index)
-    }
-
-    /// Whether the topic was withdrawn, by [`Publisher::withdraw`] or [`Topics::withdraw`].
-    #[must_use]
-    pub fn withdrawn(&self) -> bool {
-        self.state.borrow().publisher(self.index).withdrawn
-    }
-
-    /// The topic's number on this session.
-    #[must_use]
-    pub fn handle(&self) -> u32 {
-        self.state.borrow().publisher(self.index).handle
-    }
-
-    /// Takes the ring's writer out, for a publisher that writes the ring some other way than
-    /// [`Publisher::publish`]: a topic of shared buffers. `None` off the board, where there
-    /// is no ring to write. Afterwards [`Publisher::wake`] is how subscribers are woken.
-    pub fn take_writer(&mut self) -> Option<shm_ring::Writer> {
-        let mut state = self.state.borrow_mut();
-        let publisher = state.publisher_mut(self.index);
-        publisher.taken = true;
-        publisher.writer.take()
-    }
-
-    /// Rings every subscriber that is asleep. No system call for one that is awake.
-    pub fn wake(&mut self) {
-        for (_, bell) in &mut self.state.borrow_mut().publisher_mut(self.index).bells {
-            bell.ring();
-        }
-    }
-
-    /// How many subscribers the topic has. A publisher with none may as well not sample.
-    #[must_use]
-    pub fn subscribers(&self) -> u32 {
-        let state = self.state.borrow();
-        let publisher = state.publisher(self.index);
-        match &publisher.writer {
-            Some(writer) => writer.subscribers(),
-            None => publisher.subscribers,
-        }
-    }
-
-    /// What the newest subscriber asked for, as it sent it.
-    pub fn with_request<R>(&self, with: impl FnOnce(&[u8]) -> R) -> R {
-        with(&self.state.borrow().publisher(self.index).request)
-    }
-
-    /// Looks at what the comm core has sent: subscribers that came or went. A publisher that
-    /// only publishes should call this now and then; it does not wait.
-    ///
-    /// # Errors
-    ///
-    /// If the connection broke.
-    pub fn poll(&mut self) -> Result<(), TopicError> {
-        Ok(self.client.drain()?)
     }
 }
 
@@ -603,6 +482,10 @@ pub struct Subscriber {
     state: Rc<RefCell<State>>,
     index: usize,
     reader: Option<RingReader>,
+    /// On the board, after a ring that was moved back for history: what to pass over first.
+    window: Option<state::Window>,
+    /// The first sample after that, copied out.
+    held: Held,
 }
 
 impl fmt::Debug for Subscriber {
@@ -615,15 +498,19 @@ impl Subscriber {
     /// Takes the ring the comm core sent, if it sent one: the first, or another after the
     /// topic was declared differently.
     fn refresh(&mut self) {
-        if let Some(reader) = self
-            .state
-            .borrow_mut()
-            .subscriber_mut(self.index)
-            .arrived
-            .take()
-        {
+        let mut state = self.state.borrow_mut();
+        let subscriber = state.subscriber_mut(self.index);
+        if let Some(reader) = subscriber.arrived.take() {
             self.reader = Some(reader);
+            self.window = subscriber.window.take();
         }
+    }
+
+    /// Where this subscriber is in the topic, once it has read a sample: to carry on from
+    /// there with [`Back::after`]. Kept up to date by [`Subscriber::next`].
+    #[must_use]
+    pub fn cursor(&self) -> Option<Cursor> {
+        self.state.borrow().subscriber(self.index).place.cursor
     }
 
     /// The topic's number on this session, once the comm core has given it one.
@@ -664,10 +551,43 @@ impl Subscriber {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Next<'_> {
         self.refresh();
-        match &mut self.reader {
-            Some(reader) => reader.next(),
-            None => Next::Empty,
+        let Some(reader) = &mut self.reader else {
+            return Next::Empty;
+        };
+        if let Some(window) = &mut self.window {
+            let found = first_after(reader, window, &mut self.held);
+            if matches!(found, Some(Ok(()))) {
+                self.window = None;
+            }
+            return match found {
+                None => Next::Empty,
+                Some(Err(lost)) => Next::Skipped(lost),
+                Some(Ok(())) => {
+                    let held = &self.held;
+                    self.state
+                        .borrow_mut()
+                        .subscriber_mut(self.index)
+                        .place
+                        .saw(held.time);
+                    Next::Sample(Sample {
+                        seq: held.seq,
+                        field: FieldId(held.field),
+                        time: held.time,
+                        flags: Flags(held.flags),
+                        payload: &held.payload,
+                    })
+                }
+            };
         }
+        let next = reader.next();
+        if let Next::Sample(sample) = &next {
+            self.state
+                .borrow_mut()
+                .subscriber_mut(self.index)
+                .place
+                .saw(sample.time);
+        }
+        next
     }
 
     /// The newest sample of `field`.

@@ -161,7 +161,7 @@ Both are topics on `next`. There is no status lane and no stream catalog.
 | A status key that expires | a topic's `expiry_ms`: a value older than that is not handed out | exists |
 | `StreamRef`, `StreamCatalog`, `SeriesDecl`, `SeriesKind` | a topic's declaration: its fields, each with a type and a unit | renamed |
 | `SampleChunkBuilder`, chunks of samples | `publisher.publish(field, time, bytes)`, a sample at a time, each with its own time | changed |
-| `StreamCursor { epoch, seq }`, resubscribing from a cursor, `Backfill::Since / LastMs` | a topic keeps `history` samples in its ring. A reader on the same board reads back through it. A subscriber sent messages starts from now, or from the newest sample with `OnSubscribe::Latest` | **gap** for a remote subscriber that must have the last N seconds, or carry on from where it was after a reconnect |
+| `StreamCursor { epoch, seq }`, resubscribing from a cursor, `Backfill::Since / LastMs` | `subscribe_back` with `Back { within, count, after }`: what the topic's ring keeps of the last N milliseconds, or the last N of each field, then live; `subscriber.cursor()` to carry on from, which a reconnect uses by itself. The boot in the cursor is the epoch | changed |
 | `StreamReset` | a topic's publisher gone and back: `subscriber.status()` says waiting, live, or gone | renamed |
 
 ## A device library's devices
@@ -261,9 +261,10 @@ decided.
    refused as stale if the record was written since. It is strict on one board, and last
    write wins across boards.
 3. **One number for "something changed".** `dev` had a revision for the whole state.
-4. **History for a remote subscriber.** `dev` streams could backfill the last N milliseconds
-   and carry on from a cursor; a `next` subscriber sent messages starts from now or from the
-   newest sample.
+4. **History for a remote subscriber: closed.** `subscribe_back` asks for the last N
+   milliseconds, the last N of each field, or what came after a cursor, sent first and flagged
+   `HISTORY`; a reconnect carries on from the subscriber's cursor. Python, C and the browser
+   client do not ask for it yet.
 5. **More of the board's vital signs.** `orion.host` has one CPU figure and one temperature;
    `dev` had per-core, load averages and each sensor.
 6. **The discovery list for a client: closed.** `boards()` and `orion node boards`, watched

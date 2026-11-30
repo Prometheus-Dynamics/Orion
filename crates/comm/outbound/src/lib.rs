@@ -29,6 +29,17 @@
 //! the newest sample of each field first, unless it has expired, each with its own time. One
 //! that was carried already, and is carried again because the publisher came back, is not
 //! sent them again.
+//!
+//! **History.** A subscriber may ask for what was published before it subscribed: samples
+//! no older than `back_ms`, at most `count` of each field, after a cursor (`after`, less the
+//! first `after_n` at exactly that time). It is sent what the ring still keeps of that, in
+//! the order it was published, each marked `HISTORY`, and then what is published from then
+//! on: one reader reads both, so nothing is lost or sent twice at the seam. What it is sent
+//! from history fits what may wait for it: past that, the oldest are left out. The first one
+//! is marked `TRUNCATED` when something asked for may be missing: the ring no longer kept
+//! it, it was left out for room, or the cursor is from another boot of the board, when it is
+//! sent as if it had no cursor. A topic asked for history does not also send its newest
+//! first.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg(target_os = "linux")]
@@ -38,7 +49,7 @@ use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::time::Duration;
 
-use orion_broker::{Broker, Topic, TopicId, TopicWatch, Topics};
+use orion_broker::{Broker, History, Topic, TopicId, TopicWatch, Topics};
 use orion_config::{ConfigError, Source};
 use orion_msg_topics::{Declare, OnSubscribe, Sample, SampleFlags};
 use orion_server::{Comm, Delivery, Error, SessionId, Sessions};
@@ -106,6 +117,107 @@ struct Carried {
     /// skipped until their next marked sample. One bit a field, for the first 64.
     keyed: u64,
     skipping: u64,
+    /// What is still to be sent from history.
+    backfill: Option<Backfill>,
+}
+
+/// The samples from history a subscriber is sent, as they come round again.
+struct Backfill {
+    /// Every sample before this one, in the order of publication, is history.
+    end: u64,
+    /// Those of them to send, in order.
+    send: Vec<u64>,
+    /// Whether the next one sent is marked `TRUNCATED`.
+    truncated: bool,
+}
+
+/// What a sample costs a subscriber's byte limit.
+const fn cost(payload: usize) -> usize {
+    payload + 32
+}
+
+/// Reads the history `reader`'s ring keeps from its oldest and picks what `history` asks for
+/// and `room` bytes allow. `None` when there is nothing to send, with the reader left at what
+/// is published next.
+fn plan(reader: &mut Reader, history: &History, room: usize) -> Option<Backfill> {
+    let boot = orion_broker::boot_id();
+    // Another boot's cursor means nothing here: send as if there were none, and say so.
+    let foreign = history.has_cursor() && history.boot != boot;
+    let (after, mut after_n) = if foreign {
+        (SampleTime::ZERO, 0)
+    } else {
+        (history.after, history.after_n)
+    };
+    let oldest = match history.back_ms {
+        0 => SampleTime::ZERO,
+        back => SampleTime::from_nanos(
+            SampleTime::now()
+                .as_nanos()
+                .saturating_sub(u64::from(back) * 1_000_000),
+        ),
+    };
+    let fields = reader.geometry().fields() as usize;
+    // Each sample in the window: its number, its field and what it costs, oldest first.
+    let mut kept: Vec<(u64, u16, usize)> = Vec::new();
+    let (mut seen, mut first, mut end) = (0_u64, None, 0_u64);
+    reader.rewind();
+    loop {
+        let sample = match reader.next() {
+            Next::Empty => break,
+            Next::Skipped(_) => continue,
+            Next::Sample(sample) => sample,
+        };
+        seen += 1;
+        end = sample.seq + 1;
+        first.get_or_insert(sample.time);
+        if sample.time < oldest || sample.time < after {
+            continue;
+        }
+        if sample.time == after && after_n > 0 {
+            after_n -= 1;
+            continue;
+        }
+        kept.push((sample.seq, sample.field.0, cost(sample.payload.len())));
+    }
+    // Some were published that the ring no longer keeps.
+    let gone = end > seen;
+    let bound = oldest.max(after);
+    let mut truncated = foreign || (gone && bound != SampleTime::ZERO && first > Some(bound));
+    // The newest `count` of each field, and the newest that fit.
+    let mut each = vec![0_u32; fields];
+    let mut spent = 0_usize;
+    let mut send = Vec::with_capacity(kept.len());
+    for &(seq, field, cost) in kept.iter().rev() {
+        let Some(had) = each.get_mut(usize::from(field)) else {
+            continue;
+        };
+        if history.count != 0 && *had >= history.count {
+            continue;
+        }
+        if spent + cost > room {
+            truncated = true;
+            break;
+        }
+        *had += 1;
+        spent += cost;
+        send.push(seq);
+    }
+    if history.count != 0 && bound == SampleTime::ZERO && gone {
+        // Only a count: a field short of it may have had more than the ring kept.
+        truncated |= each.iter().any(|&had| had < history.count);
+    }
+    if send.is_empty() {
+        // Nothing to send: the reader stays where it is, at what is published next.
+        return None;
+    }
+    send.reverse();
+    // Read again from the oldest: what is sent from history and what came after, in order.
+    reader.rewind();
+    Some(Backfill {
+        end,
+        send,
+        truncated,
+    })
 }
 
 struct State {
@@ -193,7 +305,20 @@ impl State {
             warn!("topic {} cannot be read for a subscriber", topic.name);
             return;
         };
-        if first
+        let history = topic
+            .subscribers
+            .iter()
+            .find(|subscription| subscription.session == session)
+            .map(|subscription| subscription.history)
+            .unwrap_or_default();
+        let mut backfill = None;
+        if first && history.asked() {
+            let room = self
+                .limits
+                .max_bytes
+                .saturating_sub(sessions.pending(session));
+            backfill = plan(&mut reader, &history, room);
+        } else if first
             && let Ok(declare) = Declare::decode(&topic.declare)
             && declare.on_subscribe == OnSubscribe::Latest
         {
@@ -211,7 +336,7 @@ impl State {
                 }
                 let room =
                     sessions.pending(session) + sample.payload.len() + 32 <= self.limits.max_bytes;
-                if room && send(sessions, session, topic.id, &sample) == Ok(()) {
+                if room && send(sessions, session, topic.id, &sample, 0) == Ok(()) {
                     self.counters.sent += 1;
                 } else {
                     self.counters.dropped += 1;
@@ -224,6 +349,7 @@ impl State {
             reader,
             keyed: 0,
             skipping: 0,
+            backfill,
         });
     }
 
@@ -250,6 +376,21 @@ impl State {
                     Next::Sample(sample) => sample,
                 };
                 read_any = true;
+                let mut marks = 0;
+                if let Some(backfill) = &mut carried.backfill {
+                    if sample.seq < backfill.end {
+                        // History: sent if it was picked, passed over if not.
+                        if backfill.send.binary_search(&sample.seq).is_err() {
+                            continue;
+                        }
+                        marks = SampleFlags::HISTORY.0;
+                        if std::mem::take(&mut backfill.truncated) {
+                            marks |= SampleFlags::TRUNCATED.0;
+                        }
+                    } else {
+                        carried.backfill = None;
+                    }
+                }
                 let field = bit(sample.field.0);
                 let key = sample.flags.has(Flags::OTHERS_DEPEND);
                 if key {
@@ -262,8 +403,8 @@ impl State {
                 }
                 let room = sessions.pending(carried.session) + sample.payload.len() + 32
                     <= limits.max_bytes;
-                let sent =
-                    room && send(sessions, carried.session, carried.topic, &sample) == Ok(());
+                let sent = room
+                    && send(sessions, carried.session, carried.topic, &sample, marks) == Ok(());
                 if sent {
                     counters.sent += 1;
                     carried.skipping &= !field;
@@ -283,12 +424,13 @@ fn send(
     session: SessionId,
     topic: TopicId,
     sample: &shm_ring::Sample<'_>,
+    marks: u8,
 ) -> Result<(), Error> {
     let frame = Sample {
         handle: topic.0,
         field: sample.field.0,
         time: sample.time,
-        flags: SampleFlags(sample.flags.0),
+        flags: SampleFlags(sample.flags.0 | marks),
         payload: Bytes(sample.payload),
     };
     // A sample is one of a stream: a subscriber is never closed for not taking one.
