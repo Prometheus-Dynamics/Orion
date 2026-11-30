@@ -802,6 +802,11 @@ what to change.
   `orion_flags`, `orion_cursor` (**Add**). `OrionSample` and every 1.0 call are unchanged; a
   program built against the 1.0 header runs with this library. `ORION_ABI_MINOR` stays 0 until
   a release. No wire changes; level 8.
+- **I153.** `orion-backfill` (`crates/core/backfill`): `Ask`, `Backfill`, `Mark`, `plan`
+  (**Add**); `orion_broker::History` is `orion_backfill::Ask` (the same fields). A subscriber
+  on the board's socket that asks for history gets what one across the network gets: `count`
+  applied, `HISTORY` and `TRUNCATED` marked (**Change**: on the board `count` was not applied
+  and nothing was marked). No interface changes; no wire changes; level 8.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

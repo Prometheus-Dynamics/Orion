@@ -181,3 +181,156 @@ fn a_subscriber_on_the_board_starts_at_what_it_asked_for_in_the_ring() {
     assert_eq!(values(&read(&mut reading, 1)), [5]);
     quiet(&mut reading);
 }
+
+/// Everything `ask` gets from `topic` until nothing more comes: each value and its flags.
+/// What one subscriber got: each sample's value and flags, in order.
+type Got = Vec<(u32, u8)>;
+
+fn asked(at: &Address, name: &str, topic: &str, ask: &Back) -> Got {
+    let orion = Orion::connect(at, name).expect("connect");
+    let mut reading = orion.subscribe_back(topic, ask).expect("subscribe");
+    let deadline = Instant::now() + WAIT;
+    let mut got = Vec::new();
+    let mut quiet_since = Instant::now();
+    while quiet_since.elapsed() < Duration::from_millis(300) {
+        assert!(
+            Instant::now() < deadline,
+            "{topic} {ask:?}: still coming, {got:?}"
+        );
+        match reading.next() {
+            Next::Sample(sample) => {
+                let value = f64::from_le_bytes(sample.payload.try_into().expect("float"));
+                got.push((value as u32, sample.flags.0 & (HISTORY.0 | TRUNCATED.0)));
+                quiet_since = Instant::now();
+            }
+            Next::Empty => {
+                reading.wait(Duration::from_millis(50)).expect("wait");
+            }
+            Next::Skipped(lost) => panic!("lost {lost}"),
+        }
+    }
+    got
+}
+
+/// The same asks on the board's socket and across the network get the same samples with the
+/// same marks: one rule picks them (`orion-backfill`), whichever way the subscriber came in.
+#[test]
+fn the_same_ask_gets_the_same_history_on_the_board_and_across_the_network() {
+    let board = Board::start("history-both");
+    let on_board = Address::Local(board.socket().to_owned());
+    let network: Address = format!("orion+tcp://{}", board.network())
+        .parse()
+        .expect("address");
+    let sensor = Orion::connect(&on_board, "sensor").expect("connect");
+    let mut level = level(&sensor);
+    let now = SampleTime::now().as_nanos();
+    let at = |value: u32, time: u64| {
+        let bytes = f64::from(value).to_le_bytes();
+        (value, SampleTime::from_nanos(time), bytes)
+    };
+    // A minute old; five now; three at one time and one after it.
+    let mut samples = vec![at(0, now - 60_000_000_000)];
+    samples.extend((1..=5).map(|value| at(value, now + u64::from(value))));
+    let tie = now + 1_000;
+    samples.extend((6..=8).map(|value| at(value, tie)));
+    samples.push(at(9, tie + 1));
+    for (_, time, bytes) in &samples {
+        level.publish(FieldId(0), *time, bytes).expect("publish");
+    }
+    // A short ring that went round: it keeps the newest four of ten.
+    let short = sensor
+        .declare(&TopicDecl {
+            name: "tank.short",
+            fields: &fields![litres: Float "l"],
+            history: 4,
+            expiry_ms: 0,
+            max_payload: 8,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare");
+    let mut short = short;
+    for value in 1..=10 {
+        publish(&mut short, value);
+    }
+
+    // The board's boot, as a subscriber's cursor carries it.
+    let boot = {
+        let orion = Orion::connect(&on_board, "boot").expect("connect");
+        let ask = Back {
+            count: 1,
+            ..Back::default()
+        };
+        let mut one = orion.subscribe_back("tank.level", &ask).expect("subscribe");
+        read(&mut one, 1);
+        one.cursor().expect("a cursor").boot
+    };
+    let cursor = |boot| {
+        Some(orion::topics::Cursor {
+            time: SampleTime::from_nanos(tie),
+            n: 2,
+            boot,
+        })
+    };
+    let (h, t) = (HISTORY.0, HISTORY.0 | TRUNCATED.0);
+    let history =
+        |values: std::ops::RangeInclusive<u32>| values.map(|v| (v, h)).collect::<Vec<_>>();
+    let asks: [(&str, Back, Got); 6] = [
+        (
+            "tank.level",
+            Back {
+                within: Duration::from_secs(10),
+                ..Back::default()
+            },
+            history(1..=9),
+        ),
+        (
+            "tank.level",
+            Back {
+                count: 3,
+                ..Back::default()
+            },
+            history(7..=9),
+        ),
+        (
+            "tank.level",
+            Back {
+                after: cursor(boot),
+                ..Back::default()
+            },
+            history(8..=9),
+        ),
+        (
+            "tank.level",
+            Back {
+                after: cursor(boot ^ 1),
+                ..Back::default()
+            },
+            [(0, t)].into_iter().chain(history(1..=9)).collect(),
+        ),
+        (
+            "tank.short",
+            Back {
+                count: 6,
+                ..Back::default()
+            },
+            [(7, t)].into_iter().chain(history(8..=10)).collect(),
+        ),
+        (
+            "tank.short",
+            Back {
+                within: Duration::from_secs(10),
+                ..Back::default()
+            },
+            [(7, t)].into_iter().chain(history(8..=10)).collect(),
+        ),
+    ];
+    for (n, (topic, ask, expected)) in asks.iter().enumerate() {
+        let here = asked(&on_board, &format!("board-{n}"), topic, ask);
+        let there = asked(&network, &format!("network-{n}"), topic, ask);
+        assert_eq!(
+            here, there,
+            "{topic} {ask:?}: the board's socket, then the network"
+        );
+        assert_eq!(&here, expected, "{topic} {ask:?}");
+    }
+}

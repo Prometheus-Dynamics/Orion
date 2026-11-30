@@ -319,8 +319,9 @@ Off the board it is sent what the ring still keeps of that, oldest first, each s
 The first is also flagged `TRUNCATED` when something asked for may be missing: the ring no
 longer kept it, it did not fit what may wait to be sent (the newest are kept), or the cursor is
 from before the board last started (then it is sent as if it had no cursor). On the board the
-subscriber reads the ring itself: its reader starts at the oldest sample the ring keeps that
-`within` and `after` allow, and `count` is left to `latest` and `at_or_before`.
+subscriber reads the ring itself, and is given the same: the same samples, picked by the same
+rule (`orion-backfill`), with the same marks, from the oldest the ring keeps. Only the limit
+on what may wait to be sent does not apply there, as nothing waits.
 
 `subscriber.cursor()` is where the subscriber is: the newest time it has read, how many samples
 at exactly that time, and the board's boot those times count from. Ties are why it has the

@@ -9,6 +9,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+orion-backfill = { path = "../../core/backfill" }
 orion-config = { path = "../../core/config" }
 orion-msg-topics = { path = "../../core/msg-topics" }
 shm-ring = { workspace = true }

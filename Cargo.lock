@@ -1273,6 +1273,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-backfill"
+version = "1.0.1-dev"
+dependencies = [
+ "orion-msg-topics",
+ "shm-ring",
+]
+
+[[package]]
 name = "orion-bin"
 version = "1.0.1-dev"
 dependencies = [
@@ -1290,6 +1298,7 @@ name = "orion-broker"
 version = "1.0.1-dev"
 dependencies = [
  "libc",
+ "orion-backfill",
  "orion-config",
  "orion-msg-session",
  "orion-msg-topics",
@@ -2045,6 +2054,7 @@ name = "orion-outbound"
 version = "1.0.1-dev"
 dependencies = [
  "orion",
+ "orion-backfill",
  "orion-broker",
  "orion-broker-proxy",
  "orion-config",
@@ -2468,6 +2478,7 @@ dependencies = [
 name = "orion-topics"
 version = "1.0.1-dev"
 dependencies = [
+ "orion-backfill",
  "orion-broker",
  "orion-broker-proxy",
  "orion-connect",

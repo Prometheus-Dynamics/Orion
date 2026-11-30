@@ -42,7 +42,7 @@ use shm_ring::{FieldId, Flags, Next, PublishError, RingError, Sample, SampleTime
 use shm_ring_time::Lookup;
 
 pub use history::{Back, Cursor, HISTORY, TRUNCATED};
-use history::{Held, first_after};
+use history::{Held, from_history};
 pub use mirror::RingReader;
 use platform::{copy, keep, lend};
 pub use publisher::Publisher;
@@ -276,17 +276,17 @@ impl Topics {
         if back.asked() {
             self.client.needs(Feature::History)?;
         }
-        let cursor = back.after.unwrap_or_default();
+        let ask = back.ask();
         let subscribe = Subscribe {
             topic,
             request: Bytes(request),
             max_held: holding.max_held,
             max_hold_ms: holding.max_hold_ms,
-            back_ms: u32::try_from(back.within.as_millis()).unwrap_or(u32::MAX),
-            count: back.count,
-            after: cursor.time,
-            after_n: cursor.n,
-            boot: cursor.boot,
+            back_ms: ask.back_ms,
+            count: ask.count,
+            after: ask.after,
+            after_n: ask.after_n,
+            boot: ask.boot,
         };
         if !self.client.session(|session| session.passes_descriptors()) {
             return Ok(self.client.send(&subscribe)?);
@@ -470,7 +470,7 @@ impl Topics {
             state: self.state.clone(),
             index,
             reader: None,
-            window: None,
+            backfill: None,
             held: Held::default(),
         })
     }
@@ -483,7 +483,7 @@ pub struct Subscriber {
     index: usize,
     reader: Option<RingReader>,
     /// On the board, after a ring that was moved back for history: what to pass over first.
-    window: Option<state::Window>,
+    backfill: Option<orion_backfill::Backfill>,
     /// The first sample after that, copied out.
     held: Held,
 }
@@ -502,7 +502,7 @@ impl Subscriber {
         let subscriber = state.subscriber_mut(self.index);
         if let Some(reader) = subscriber.arrived.take() {
             self.reader = Some(reader);
-            self.window = subscriber.window.take();
+            self.backfill = subscriber.backfill.take();
         }
     }
 
@@ -555,15 +555,15 @@ impl Subscriber {
         let Some(reader) = &mut self.reader else {
             return Next::Empty;
         };
-        if let Some(window) = &mut self.window {
-            let found = first_after(reader, window, &mut self.held);
-            if matches!(found, Some(Ok(()))) {
-                self.window = None;
+        if let Some(backfill) = &mut self.backfill {
+            let found = from_history(reader, backfill, &mut self.held);
+            if matches!(found, Some(Ok(true))) {
+                self.backfill = None;
             }
             return match found {
                 None => Next::Empty,
                 Some(Err(lost)) => Next::Skipped(lost),
-                Some(Ok(())) => {
+                Some(Ok(_)) => {
                     let held = &self.held;
                     self.state
                         .borrow_mut()

@@ -63,30 +63,6 @@ pub(crate) struct Asked {
     pub(crate) back: Back,
 }
 
-/// On the board, what a subscriber whose ring was moved back passes over first: what is
-/// older than it asked for.
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) struct Window {
-    oldest: SampleTime,
-    after: SampleTime,
-    after_n: u32,
-}
-
-impl Window {
-    /// Whether a sample of `time` is passed over. Called in order, once each.
-    pub(crate) fn passes_over(&mut self, time: SampleTime) -> bool {
-        if time < self.oldest || time < self.after {
-            return true;
-        }
-        if time == self.after && self.after_n > 0 {
-            self.after_n -= 1;
-            return true;
-        }
-        false
-    }
-}
-
 pub(crate) struct SubscriberState {
     seq: u16,
     handle: Option<u32>,
@@ -100,8 +76,8 @@ pub(crate) struct SubscriberState {
     pub(crate) arrived: Option<RingReader>,
     /// Off the board: this program's own ring, and the writer that arriving samples go to.
     mirror: Option<Mirror>,
-    /// On the board, with a ring that was just moved back: what to pass over first.
-    pub(crate) window: Option<Window>,
+    /// On the board, with a ring that was just moved back: what of its history to hand over.
+    pub(crate) backfill: Option<orion_backfill::Backfill>,
     /// Where the subscriber is in the topic, and the boot of the board it is reading: kept by
     /// the subscriber as it reads.
     pub(crate) place: Place,
@@ -221,7 +197,7 @@ impl State {
             ring: None,
             arrived: None,
             mirror: None,
-            window: None,
+            backfill: None,
             place: Place::default(),
         }));
         self.subscribers.len() - 1
@@ -363,28 +339,19 @@ impl State {
                 subscriber.ring = which;
                 let mut reader = shm_ring::Reader::attach(fd)
                     .map_err(|error| from_ring("a subscriber's ring", level, error))?;
-                // History is the ring's own: start at its oldest, and pass over what is
-                // older than was asked.
+                // History is the ring's own, picked and marked by the same rule the comm core
+                // uses for a subscriber across the network (`orion-backfill`). Nothing waits
+                // to be sent here, so no byte budget applies.
                 let back = subscriber.back_now();
-                subscriber.window = None;
+                subscriber.backfill = None;
                 if back.asked() {
-                    reader.rewind();
-                    let within = u64::try_from(back.within.as_nanos()).unwrap_or(u64::MAX);
-                    let cursor = back
-                        .after
-                        .filter(|cursor| cursor.boot == opened.boot)
-                        .unwrap_or_default();
-                    subscriber.window = Some(Window {
-                        oldest: if within == 0 {
-                            SampleTime::ZERO
-                        } else {
-                            SampleTime::from_nanos(
-                                SampleTime::now().as_nanos().saturating_sub(within),
-                            )
-                        },
-                        after: cursor.time,
-                        after_n: cursor.n,
-                    });
+                    subscriber.backfill = orion_backfill::plan(
+                        &mut reader,
+                        &back.ask(),
+                        opened.boot,
+                        SampleTime::now(),
+                        usize::MAX,
+                    );
                 }
                 subscriber.arrived = Some(reader);
             }

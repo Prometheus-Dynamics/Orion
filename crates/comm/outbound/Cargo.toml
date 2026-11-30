@@ -13,6 +13,7 @@ repository.workspace = true
 test = false
 
 [dependencies]
+orion-backfill = { path = "../../core/backfill" }
 orion-broker = { path = "../broker" }
 orion-config = { path = "../../core/config" }
 orion-msg-topics = { path = "../../core/msg-topics" }

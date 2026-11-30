@@ -6,8 +6,9 @@ use std::time::Duration;
 use orion_msg_topics::SampleFlags;
 use shm_ring::{Flags, Next, SampleTime};
 
+use orion_backfill::{Ask, Backfill, Mark};
+
 use crate::mirror::RingReader;
-use crate::state;
 
 /// What a subscriber asks of what was published before it subscribed. The default asks for
 /// nothing: samples from now on.
@@ -18,10 +19,9 @@ use crate::state;
 /// did not fit what may wait to be sent, or the cursor is from before the board last
 /// started.
 ///
-/// On the board the subscriber reads the ring itself, which keeps the same history: it starts
-/// at the oldest sample the ring keeps that `within` and `after` allow. `count` is for samples
-/// sent as messages; on the board [`Subscriber::latest`] and [`Subscriber::at_or_before`]
-/// read each field's history directly.
+/// On the board the subscriber reads the ring itself and is handed the same samples with the
+/// same marks, picked by the same rule (`orion-backfill`); only the limit on what may wait to
+/// be sent does not apply, as nothing waits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Back {
     /// Samples published up to this long before subscribing. Zero for no such bound.
@@ -34,6 +34,18 @@ pub struct Back {
 }
 
 impl Back {
+    /// As it is asked: on the wire, and of the ring on the board.
+    pub(crate) fn ask(&self) -> Ask {
+        let cursor = self.after.unwrap_or_default();
+        Ask {
+            back_ms: u32::try_from(self.within.as_millis()).unwrap_or(u32::MAX),
+            count: self.count,
+            after: cursor.time,
+            after_n: cursor.n,
+            boot: cursor.boot,
+        }
+    }
+
     /// Whether it asks for anything.
     #[must_use]
     pub fn asked(&self) -> bool {
@@ -60,29 +72,34 @@ pub const HISTORY: Flags = Flags(SampleFlags::HISTORY.0);
 /// On the first sample sent from history, when something before it may be missing.
 pub const TRUNCATED: Flags = Flags(SampleFlags::TRUNCATED.0);
 
-/// On the board, after a ring moved back for history: passes over what `window` leaves out,
-/// and copies the first sample after it into `held`, as the ring's copy cannot be kept while
-/// reading on. `None` if there is nothing yet, `Err` with how many were lost on the way.
+/// On the board, while a backfill lasts: reads on until the next sample to hand over, from
+/// history or the first published since, and copies it into `held` with its marks, as the
+/// ring's copy cannot be kept while reading on. `None` if there is nothing yet, `Err` with how
+/// many were lost on the way; `Ok(true)` once the backfill is over.
 #[cold]
 #[inline(never)]
-pub(crate) fn first_after(
+pub(crate) fn from_history(
     reader: &mut RingReader,
-    window: &mut state::Window,
+    backfill: &mut Backfill,
     held: &mut Held,
-) -> Option<Result<(), u64>> {
+) -> Option<Result<bool, u64>> {
     loop {
         match reader.next() {
             Next::Empty => return None,
             Next::Skipped(lost) => return Some(Err(lost)),
-            Next::Sample(sample) if window.passes_over(sample.time) => {}
             Next::Sample(sample) => {
+                let (marks, over) = match backfill.mark(sample.seq) {
+                    Mark::Pass => continue,
+                    Mark::History(marks) => (marks, false),
+                    Mark::Live => (0, true),
+                };
                 held.seq = sample.seq;
                 held.field = sample.field.0;
                 held.time = sample.time;
-                held.flags = sample.flags.0;
+                held.flags = sample.flags.0 | marks;
                 held.payload.clear();
                 held.payload.extend_from_slice(sample.payload);
-                return Some(Ok(()));
+                return Some(Ok(over));
             }
         }
     }

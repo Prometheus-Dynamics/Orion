@@ -4,7 +4,7 @@ use std::os::fd::OwnedFd;
 
 use orion_config::{ConfigError, Source};
 use orion_server::{Admits, Policy, SessionId, Sessions};
-use orion_types::{Error, NodeName, SampleTime, TopicName};
+use orion_types::{Error, NodeName, TopicName};
 use shm_ring::{Ring, Spec};
 
 /// A topic's number: the handle its publisher and subscribers know it by.
@@ -90,35 +90,9 @@ pub struct Subscription {
     pub history: History,
 }
 
-/// What a subscriber that is sent samples as messages asked of what was published before it
-/// subscribed: the history fields of its `Subscribe`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct History {
-    /// Samples no older than this, in milliseconds. Zero for no such bound.
-    pub back_ms: u32,
-    /// At most this many of each field's. Zero for no count.
-    pub count: u32,
-    /// Its cursor: only samples after this time, less the first `after_n` at exactly it.
-    pub after: SampleTime,
-    /// How many samples at exactly `after` it already has.
-    pub after_n: u32,
-    /// The boot its cursor is from.
-    pub boot: u64,
-}
-
-impl History {
-    /// Whether it has a cursor.
-    #[must_use]
-    pub fn has_cursor(&self) -> bool {
-        self.after != SampleTime::ZERO || self.after_n != 0
-    }
-
-    /// Whether it asked for anything from history at all.
-    #[must_use]
-    pub fn asked(&self) -> bool {
-        self.back_ms != 0 || self.count != 0 || self.has_cursor()
-    }
-}
+/// What a subscriber asked of what was published before it subscribed: the history fields of
+/// its `Subscribe`. The same type the client plans with on the board (`orion-backfill`).
+pub use orion_backfill::Ask as History;
 
 /// One topic.
 #[derive(Debug)]
