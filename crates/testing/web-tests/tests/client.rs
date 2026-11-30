@@ -7,13 +7,14 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::actions::{ActionDecl, Admits, Outcome, Policy, Request, Target};
 use orion::topics::{FieldId, Next, SampleTime, TopicDecl};
 use orion::{Address, Orion, fields};
 use orion_scratch::Scratch;
 use orion_stubs::Board;
+use orion_usable::Bound;
 use orion_web_tests::browser::browse;
 use sha2::{Digest, Sha256};
 
@@ -317,8 +318,14 @@ fn the_web_client_subscribes_publishes_and_runs_actions_in_a_browser() {
 
     // What the page publishes, read on the board while the page is still at work.
     let mut read = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while read.len() < 3 && Instant::now() < deadline {
+    // Ninety seconds the test could use, not of the clock (orion-usable).
+    let mut reading = Bound::new(Duration::from_secs(90));
+    let mut ended = None;
+    while read.len() < 3 {
+        if let Some(over) = reading.over() {
+            ended = Some(over);
+            break;
+        }
         clicks.wait(Duration::from_millis(50)).expect("wait");
         while let Next::Sample(sample) = clicks.next() {
             read.push((
@@ -328,9 +335,12 @@ fn the_web_client_subscribes_publishes_and_runs_actions_in_a_browser() {
             ));
         }
     }
-    let result = reported.recv_timeout(Duration::from_secs(90));
+    let result = Bound::new(Duration::from_secs(90)).recv(&reported);
     assert!(browser.end(), "a process of the browser outlived it");
-    let result = result.expect("the page reported within ninety seconds");
+    if let Some(over) = ended {
+        println!("the board stopped reading the page's samples: {over}");
+    }
+    let result = result.unwrap_or_else(|over| panic!("the page did not report: {over}"));
     println!("the page reported: {result}");
 
     assert_eq!(

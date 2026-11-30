@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use orion::{Address, Orion};
 use orion_scratch::Scratch;
 use orion_stubs::Board;
+use orion_usable::Bound;
 use orion_web_tests::browser::{browse, outside_address, serve, web_dir};
 use orion_web_tests::video::{Clip, H264, JPEG, fragments, publish};
 use socket2::{Domain, Socket, Type};
@@ -240,9 +241,10 @@ fn play(websocket: SocketAddr, throttle: bool) -> Option<(String, String)> {
         println!("no browser is installed: the video example was not run");
         return None;
     };
-    let result = reported.recv_timeout(Duration::from_secs(120));
+    // Two minutes the test could use, not of the clock (orion-usable).
+    let result = Bound::new(Duration::from_secs(120)).recv(&reported);
     assert!(browser.end(), "a process of the browser outlived it");
-    let result = result.expect("the page reported within two minutes");
+    let result = result.unwrap_or_else(|over| panic!("the page did not report: {over}"));
     println!("the page reported: {result}");
     let link = seen.map_or_else(
         || "no link of this test's own".to_owned(),

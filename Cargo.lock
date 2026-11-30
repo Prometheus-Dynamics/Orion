@@ -2510,6 +2510,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-usable"
+version = "1.0.1-dev"
+
+[[package]]
 name = "orion-values"
 version = "1.0.1-dev"
 dependencies = [
@@ -2525,6 +2529,7 @@ dependencies = [
  "orion",
  "orion-scratch",
  "orion-stubs",
+ "orion-usable",
  "sha2",
  "socket2",
 ]
@@ -2576,6 +2581,7 @@ dependencies = [
  "orion-scratch",
  "orion-server",
  "orion-types",
+ "orion-usable",
  "orion-wire",
  "socket2",
  "tokio",

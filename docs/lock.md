@@ -793,6 +793,10 @@ what to change.
   `thermal_zone63` (**Change**: any zone listed). `orion-self-status`: `HostShape`,
   `HostSource::shape` (default: none), `HostSample.load`, `.cores`, `.zones`, `MAX_CORES`,
   `MAX_ZONES` (**Add**). No wire changes; level 8.
+- **I108.** `orion-usable` (`crates/testing/usable`, not published): `Bound`, `Over`, `Kind`
+  (**Add**). The browser tests in `ws` and `web-tests` are held to their 90 and 120 s of
+  usable time, at most ten times that on the clock (**Change**: of the clock). No interface
+  changes; no wire changes; level 8.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

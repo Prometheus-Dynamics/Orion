@@ -17,6 +17,7 @@ use orion_keys::{Keys, KeysConfig, SharedKeys};
 use orion_msg_session::{Hello, Identify};
 use orion_scratch::Scratch;
 use orion_server::{Comm, Limits, Roles, Security};
+use orion_usable::Bound;
 use orion_wire::{Body, Bytes, INTERFACE_REVISION, encode_body, kind};
 use orion_ws::{WsCarrier, WsListener, WsOptions};
 
@@ -234,12 +235,13 @@ fn a_browser_connects_and_exchanges_frames() {
         println!("no browser is installed: the browser test was not run");
         return;
     };
-    let result = reported.recv_timeout(Duration::from_secs(90));
+    // Ninety seconds the test could use, not of the clock (orion-usable).
+    let result = Bound::new(Duration::from_secs(90)).recv(&reported);
     assert!(
         end_group(&mut browser),
         "a process of the browser outlived it"
     );
-    let result = result.expect("the page reported within ninety seconds");
+    let result = result.unwrap_or_else(|over| panic!("the page did not report: {over}"));
     println!("the page reported: {result}");
     // Welcomed, then answered who the board is, over the subprotocol it asked for.
     assert_eq!(

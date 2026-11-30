@@ -20,6 +20,7 @@ orion = { path = "../../client/orion" }
 [dev-dependencies]
 orion-scratch = { path = "../scratch" }
 orion-stubs = { path = "../stubs" }
+orion-usable = { path = "../usable" }
 sha2 = { version = "0.11.0", default-features = false }
 socket2 = "0.6"
 
