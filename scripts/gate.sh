@@ -754,9 +754,10 @@ if compgen -G "crates/*/*/Cargo.toml" > /dev/null; then
   lane other-systems "the lane keys' self-test" 25:12 keys_self_test -- \
     "no_std and the client on other systems" 416:157 other_systems
   if [ -x scripts/size-gate.sh ] && [ -d crates/bins/orion-recovery ]; then
-    # The whole gate here leaves a new key's builds to CI (scripts/size-gate.sh, CI only);
-    # asked for the lane alone, or on CI, it builds.
-    lane size "size gate" 610:1812 env SIZE_GATE_CI_ONLY="$([ -z "$part" ] && echo 1 || echo 0)" scripts/size-gate.sh
+    # A new key's builds are made and measured here too, before a push: a size over its limit
+    # is the gate's to see first, not CI's (I150). SIZE_GATE_CI_ONLY=1 still leaves them to
+    # CI, for whoever asks for it by hand.
+    lane size "size gate" 610:1812 scripts/size-gate.sh
   fi
   devices=()
   if [ -x scripts/device-size.sh ] && [ -d crates/device/probe ]; then

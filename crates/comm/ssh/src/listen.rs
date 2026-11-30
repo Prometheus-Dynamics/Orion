@@ -120,7 +120,7 @@ fn start(at: SocketAddr, interfaces: &[String]) -> std::io::Result<Listeners> {
             match one(beside, name, &taken, &mut tasks) {
                 Ok(_) => {}
                 Err(error) if orion_server::no_ipv6(&error) => {
-                    tracing::info!("ssh: no IPv6 on this machine: {beside} left out");
+                    orion_server::left_out("ssh", beside)
                 }
                 Err(error) => return Err(error),
             }

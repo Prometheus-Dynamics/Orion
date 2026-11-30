@@ -41,16 +41,16 @@
 # everything is built and measured, each result is checked against its record (a
 # difference fails: the key missed an input), and liborion_c.so is built a second time from a
 # copy of the source at another path and must come out byte for byte the same. The gate here
-# makes no full measurement of its own for a day gone by: it must end within a minute at any
-# load (the one-minute rule, 2026-11-24), and CI makes one on every push.
+# measures a key it has not measured before, but does not measure again one it has: CI makes
+# that full measurement on every push.
 #
-# CI only, where a key is new. With SIZE_GATE_CI_ONLY=1 (the whole gate on a worker's machine)
-# and any build's key unmeasured, nothing is built here: a core change or a cold target means
-# shipped-profile fat-LTO links, 360 to 420 CPU-s, over the minute at any load. The lane says
-# `not-run(ci-only:N-of-M-size-keys-new)`; CI, which builds every one on every push, measures
-# them, and scripts/release-check.sh takes that not-run only where CI's size gate passed on
-# that commit. With every key measured, the gate runs here as ever: each record held to
-# today's limit, in seconds.
+# CI only, where a key is new: by hand alone. The gate no longer asks for it (I150). It was
+# asked for while the gate had to end within a minute (2026-11-24 to 2026-11-29), and a new
+# key's shipped-profile fat-LTO links take 360 to 420 CPU-s; I105b's size break was then first
+# seen on CI. With SIZE_GATE_CI_ONLY=1 and any build's key unmeasured, nothing is built here.
+# The lane says `not-run(ci-only:N-of-M-size-keys-new)`; CI, which builds every one on every
+# push, measures them, and scripts/release-check.sh takes that not-run only where CI's size
+# gate passed on that commit.
 set -euo pipefail
 # Never incremental, whatever the caller set: the bytes measured are of a build made whole, as it ships.
 export CARGO_INCREMENTAL=0

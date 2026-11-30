@@ -62,6 +62,11 @@ pub fn no_ipv6(error: &io::Error) -> bool {
     error.raw_os_error() == Some(NO_FAMILY)
 }
 
+/// Says once that `way` is not listened on at `at`, beside `0.0.0.0`: this machine has no IPv6.
+pub fn left_out(way: &str, at: SocketAddr) {
+    tracing::info!("{way}: no IPv6 on this machine: {at} left out");
+}
+
 /// Opens `way` at `at` with `open`, waiting as `retry` says between tries until it opens. Says
 /// so once when it cannot, and once when it opens after that.
 ///

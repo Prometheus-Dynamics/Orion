@@ -56,7 +56,7 @@ pub(crate) fn open(
         match way_in(listen.clone(), options, comm, tasks, later, retry) {
             Ok(_) => {}
             Err(error) if orion_server::no_ipv6(&error) => {
-                tracing::info!("network: no IPv6 on this machine: {listen} left out");
+                orion_server::left_out("network", beside)
             }
             Err(error) => return Err(failed(format!("peer.listen {listen}"), error)),
         }
@@ -76,30 +76,33 @@ fn way_in(
     retry: orion_tcp::Retry,
 ) -> std::io::Result<Option<SocketAddr>> {
     let watched = Watched::default();
-    let opened = match TcpCarrier::listen(&listen, options.clone(), retry) {
-        Ok(carrier) => {
-            let carrier = carrier.watch(&watched);
-            let at = carrier.local_addr().ok();
-            let comm = comm.clone();
-            tasks.push(tokio::task::spawn_local(async move {
-                comm.serve(Carriers::Tcp(carrier)).await;
-            }));
-            at
-        }
+    let first = match TcpCarrier::listen(&listen, options.clone(), retry) {
+        Ok(carrier) => Some(carrier.watch(&watched)),
         // A way in that cannot open yet is not a comm core that cannot start: it tries
         // again, and the rest runs meanwhile.
         Err(error) if orion_server::may_clear(&error) => {
             watched.waiting(&error);
-            let (options, comm, listen) = (options.clone(), comm.clone(), listen.clone());
-            let watching = watched.clone();
-            tasks.push(tokio::task::spawn_local(async move {
-                let carrier = TcpCarrier::listen_retrying(&listen, options, retry).await;
-                comm.serve(Carriers::Tcp(carrier.watch(&watching))).await;
-            }));
             None
         }
         Err(error) => return Err(error),
     };
+    let opened = first.as_ref().and_then(|carrier| carrier.local_addr().ok());
+    // One task either way: open, or opened when it can be.
+    let (options, comm, again, watching) = (
+        options.clone(),
+        comm.clone(),
+        listen.clone(),
+        watched.clone(),
+    );
+    tasks.push(tokio::task::spawn_local(async move {
+        let carrier = match first {
+            Some(carrier) => carrier,
+            None => TcpCarrier::listen_retrying(&again, options, retry)
+                .await
+                .watch(&watching),
+        };
+        comm.serve(Carriers::Tcp(carrier)).await;
+    }));
     let name = listen.interface;
     later.line(move || match &name {
         Some(name) => format!("network: {name} {}", watched.said()),

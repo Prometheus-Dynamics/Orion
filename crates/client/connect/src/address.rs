@@ -151,8 +151,8 @@ impl fmt::Display for Address {
 pub fn socket_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
     match scoped(host) {
         Some((ip, zone, port)) => {
-            let ip: Ipv6Addr = ip.parse().map_err(|_| unreadable(host))?;
-            let port = port.parse().map_err(|_| unreadable(host))?;
+            let ip: Ipv6Addr = ip.parse().map_err(|_| unreadable())?;
+            let port = port.parse().map_err(|_| unreadable())?;
             let scope = zone_index(zone)?;
             Ok(vec![SocketAddrV6::new(ip, port, 0, scope).into()])
         }
@@ -167,10 +167,10 @@ fn scoped(host: &str) -> Option<(&str, &str, &str)> {
     Some((ip, zone, port))
 }
 
-fn unreadable(host: &str) -> io::Error {
+fn unreadable() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        format!("{host:?} is not an IPv6 address with its zone: [fe80::2%eth0]:9200"),
+        "not an IPv6 address with its zone, as [fe80::2%eth0]:9200",
     )
 }
 
@@ -184,19 +184,37 @@ pub fn zone_index(zone: &str) -> io::Result<u32> {
     if let Ok(index) = zone.parse::<u32>() {
         return Ok(index);
     }
-    // Only an interface with an address is listed, and a link-local one is: an interface that
-    // has none cannot reach a link-local address either.
+    by_name(zone)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "the zone names no network interface here",
+        )
+    })
+}
+
+/// The index of the interface named `zone`, asked of the kernel: none if there is no such
+/// interface.
+#[cfg(target_os = "linux")]
+fn by_name(zone: &str) -> io::Result<Option<u32>> {
+    use rustix::net::{AddressFamily, SocketType, netdevice};
+    let probe = rustix::net::socket(AddressFamily::INET, SocketType::DGRAM, None)?;
+    match netdevice::name_to_index(&probe, zone) {
+        Ok(index) => Ok(Some(index)),
+        Err(rustix::io::Errno::NODEV) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The index of the interface named `zone`, as the system lists it: none if there is no such
+/// interface. Only an interface with an address is listed, and a link-local one is: an
+/// interface that has none cannot reach a link-local address either.
+#[cfg(not(target_os = "linux"))]
+fn by_name(zone: &str) -> io::Result<Option<u32>> {
     let interfaces = if_addrs::get_if_addrs()?;
-    interfaces
+    Ok(interfaces
         .iter()
         .find(|interface| interface.name == zone)
-        .and_then(|interface| interface.index)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no network interface here is named {zone:?}"),
-            )
-        })
+        .and_then(|interface| interface.index))
 }
 
 #[cfg(test)]

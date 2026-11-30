@@ -770,6 +770,8 @@ what to change.
   written (`[fe80::2%eth0]`, `[fe80::2%12]`) and connects to it (**Change**). The network way
   in, SSH and the clock listen at `[::]` beside `0.0.0.0`, with `IPV6_V6ONLY` on every IPv6
   listener (**Change**). No wire changes; level 7.
+- **I150.** `orion_server::left_out` (**Add**). The whole gate's size lane builds and measures
+  a new key (**Change**: it was left to CI). No wire changes; level 7.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 
