@@ -4,6 +4,7 @@
 //! **Nothing here is proven.** Anyone on that network can announce any name and any key. A
 //! board is checked when something connects to it.
 
+use std::fmt;
 use std::net::IpAddr;
 
 /// How the keys of the board that was asked know a board it hears.
@@ -28,13 +29,64 @@ pub enum Trust {
     Other(String),
 }
 
+/// An address a board was heard at. A link-local one has its zone: the interface of the board
+/// that was asked it was heard on, given only to a reader on that board, since an interface
+/// is its own machine's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeardAt {
+    /// The address.
+    pub ip: IpAddr,
+    /// The interface it was heard on, for a link-local address read on the board itself.
+    pub zone: Option<String>,
+}
+
+impl From<IpAddr> for HeardAt {
+    fn from(ip: IpAddr) -> Self {
+        Self { ip, zone: None }
+    }
+}
+
+impl fmt::Display for HeardAt {
+    /// `10.0.0.3`, `fe80::2`, or `fe80::2%eth0`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.zone {
+            Some(zone) => write!(f, "{}%{zone}", self.ip),
+            None => write!(f, "{}", self.ip),
+        }
+    }
+}
+
+impl HeardAt {
+    /// Where a session is opened to it on `port`: `orion+tcp://10.0.0.3:9200`, or
+    /// `orion+tcp://[fe80::2%eth0]:9200` with its zone.
+    #[must_use]
+    pub fn url(&self, port: u16) -> String {
+        match self.ip {
+            IpAddr::V4(_) => format!("orion+tcp://{self}:{port}"),
+            IpAddr::V6(_) => format!("orion+tcp://[{self}]:{port}"),
+        }
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let (ip, zone) = match text.split_once('%') {
+            Some((ip, zone)) if !zone.is_empty() => (ip, Some(zone.to_owned())),
+            Some(_) => return None,
+            None => (text, None),
+        };
+        Some(Self {
+            ip: ip.parse().ok()?,
+            zone,
+        })
+    }
+}
+
 /// A board heard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeardBoard {
     /// Its name.
     pub name: String,
     /// Its addresses on the network it was heard on.
-    pub addresses: Vec<IpAddr>,
+    pub addresses: Vec<HeardAt>,
     /// Where it takes connections.
     pub port: u16,
     /// The fingerprint of the key it announces.
@@ -73,10 +125,7 @@ fn board(line: &str) -> Option<HeardBoard> {
     let mut next = || words.next();
     Some(HeardBoard {
         name: next()?.to_owned(),
-        addresses: next()?
-            .split(',')
-            .filter_map(|address| address.parse().ok())
-            .collect(),
+        addresses: next()?.split(',').filter_map(HeardAt::read).collect(),
         port: next()?.parse().ok()?,
         key: said(next()?),
         cluster: said(next()?),
@@ -125,7 +174,7 @@ mod tests {
     fn the_boards_file_is_read_line_by_line_and_what_cannot_be_read_is_left_out() {
         let heard = read(
             "# name addresses port key cluster state security clock trust heard_ms_ago\n\
-             arm 10.0.0.3,fe80::1 9200 sha256:ab12 lab running on synced enrolled 1200\n\
+             arm 10.0.0.3,fe80::1,fe80::2%eth0,fe80::3%12,fe80::4% 9200 sha256:ab12 lab running on synced enrolled 1200\n\
              cam - 9201 - - - - - unreadable 7\n\
              new 10.0.0.4 9200 sha256:cd34 lab flasher off - later-word 9 and more\n\
              half 10.0.0.5 9200\n\
@@ -138,8 +187,16 @@ mod tests {
             HeardBoard {
                 name: "arm".into(),
                 addresses: vec![
-                    "10.0.0.3".parse().expect("v4"),
-                    "fe80::1".parse().expect("v6")
+                    HeardAt::from("10.0.0.3".parse::<IpAddr>().expect("v4")),
+                    HeardAt::from("fe80::1".parse::<IpAddr>().expect("v6")),
+                    HeardAt {
+                        ip: "fe80::2".parse().expect("v6"),
+                        zone: Some("eth0".into())
+                    },
+                    HeardAt {
+                        ip: "fe80::3".parse().expect("v6"),
+                        zone: Some("12".into())
+                    },
                 ],
                 port: 9200,
                 key: Some("sha256:ab12".into()),
@@ -159,5 +216,19 @@ mod tests {
         assert_eq!(cam.trust, Trust::Unreadable);
         assert_eq!(heard.boards[2].trust, Trust::Other("later-word".into()));
         assert_eq!(read("").boards, Vec::new());
+        let urls: Vec<String> = heard.boards[0]
+            .addresses
+            .iter()
+            .map(|at| at.url(9200))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "orion+tcp://10.0.0.3:9200",
+                "orion+tcp://[fe80::1]:9200",
+                "orion+tcp://[fe80::2%eth0]:9200",
+                "orion+tcp://[fe80::3%12]:9200",
+            ]
+        );
     }
 }

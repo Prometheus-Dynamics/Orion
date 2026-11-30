@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use orion::heard::{HeardBoard, HeardBoards, Trust};
+use orion::heard::{HeardAt, HeardBoard, HeardBoards, Trust};
 use orion::topics::FieldId;
 use orion::{Address, Orion};
 use orion_comm_app::{CommCore, CommSettings};
@@ -233,7 +233,15 @@ async fn scenario() {
         *listed,
         HeardBoard {
             name: "arm".into(),
-            addresses: vec![IpAddr::from([10, 80, 1, 2]), V6_ARM.into()],
+            // On the board's own socket, the link-local one with the interface it came in on.
+            addresses: vec![
+                HeardAt::from(IpAddr::from([10, 80, 1, 2])),
+                IpAddr::from(V6_ARM).into(),
+                HeardAt {
+                    ip: "fe80::2".parse().expect("ip"),
+                    zone: Some("bda".into())
+                },
+            ],
             port: 9201,
             key: Some(arm_key.clone()),
             cluster: Some("bench".into()),
@@ -304,7 +312,14 @@ async fn scenario() {
     );
     assert_eq!(
         listed.addresses,
-        [IpAddr::from([10, 80, 1, 1]), V6_CAM.into()]
+        [
+            HeardAt::from(IpAddr::from([10, 80, 1, 1])),
+            IpAddr::from(V6_CAM).into(),
+            HeardAt {
+                ip: "fe80::1".parse().expect("ip"),
+                zone: Some("bdb".into())
+            },
+        ]
     );
     let cam_name = "cam".parse().expect("a name");
     let real = cam.keys().lock().identity().public();
@@ -347,7 +362,10 @@ async fn scenario() {
     assert_eq!(with.boards.len(), MOST, "{with:?}");
     let listed = with.boards.iter().find(|b| b.name == "ghost").expect("it");
     assert_eq!(listed.trust, Trust::Enrolled);
-    assert_eq!(listed.addresses, [IpAddr::from([10, 80, 1, 99])]);
+    assert_eq!(
+        listed.addresses,
+        [HeardAt::from(IpAddr::from([10, 80, 1, 99]))]
+    );
     // The board on the other end heard none of that.
     only(&heard(cam.socket(), "still one", |_| true).await);
 

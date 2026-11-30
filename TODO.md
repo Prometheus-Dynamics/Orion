@@ -315,7 +315,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I148](docs/prs/I148.md) The gate refuses at once a tree whose deletions are not staged (wave 19; needs I103)
 - [x] [I105a](docs/prs/I105a.md) V6-LINK-LOCAL-WAY-IN: a board is announced and found over link-local IPv6 (wave 19; needs I148)
 - [x] [I149](docs/prs/I149.md) A link-local address's zone never leaves its board (wave 19; needs I105a)
-- [ ] [I105b](docs/prs/I105b.md) V6-LINK-LOCAL-WAY-IN: a board is reached over link-local IPv6 (wave 19; needs I149)
+- [x] [I105b](docs/prs/I105b.md) V6-LINK-LOCAL-WAY-IN: a board is reached over link-local IPv6 (wave 19; needs I149)
 - [ ] [I95](docs/prs/I95.md) HANDLER-INDEXING: indexing and slicing on what a peer sends, read through (wave 19; needs I105b)
 - [ ] [I106](docs/prs/I106.md) Gap 4's shape: history for a remote subscriber (wave 19; needs I95)
 - [ ] [I107](docs/prs/I107.md) Gap 5: more of the board's vital signs (wave 19; needs I106)

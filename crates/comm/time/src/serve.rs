@@ -1,6 +1,7 @@
 //! The sockets the clock is served on (`time.serve`): one datagram socket and one listener at
 //! the same port, on every interface the address reaches, or a pair kept to each interface
-//! `time.interface` names. A pair kept to an interface is opened when the interface is there,
+//! `time.interface` names. At `0.0.0.0` each has a pair beside it at `[::]`, the same port, for
+//! a host that hears the board only at its link-local IPv6 address. A pair kept to an interface is opened when the interface is there,
 //! and again when it is made again; one that is not there holds up nothing, and is said once,
 //! by its name.
 
@@ -53,6 +54,10 @@ fn datagram(addr: SocketAddr, interface: Option<&str>) -> io::Result<(UdpSocket,
         AddressFamily::INET6
     };
     let fd = rustix::net::socket(family, SocketType::DGRAM, Some(ipproto::UDP))?;
+    if family == AddressFamily::INET6 {
+        // IPv6 alone: `[::]` beside `0.0.0.0` at the same port, not over it.
+        sockopt::set_ipv6_v6only(&fd, true)?;
+    }
     let mut index = 0;
     if let Some(interface) = interface {
         // Before it is kept to it: an interface made again has another index.
@@ -75,7 +80,9 @@ fn listener(addr: SocketAddr, interface: Option<&str>) -> io::Result<TcpListener
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
-        TcpSocket::new_v6()?
+        let socket = TcpSocket::new_v6()?;
+        sockopt::set_ipv6_v6only(&socket, true)?;
+        socket
     };
     if let Some(interface) = interface {
         socket.set_reuseaddr(true)?;
@@ -105,6 +112,11 @@ pub(crate) fn serve(
             sntp::NtpTime::now,
         )),
     ]
+}
+
+/// Whether this machine has IPv6 at all: one with none serves the clock at `0.0.0.0` alone.
+pub(crate) fn ipv6_here() -> bool {
+    rustix::net::socket(AddressFamily::INET6, SocketType::DGRAM, None).is_ok()
 }
 
 /// Whether the interface named `name` is still the one with `index`.

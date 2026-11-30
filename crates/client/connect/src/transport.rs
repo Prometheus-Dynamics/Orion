@@ -2,7 +2,7 @@
 //! if a whole one is there.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{
@@ -344,7 +344,7 @@ impl Transport {
     ) -> Result<Self, ClientError> {
         let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
         let mut connected = None;
-        for addr in host.to_socket_addrs()? {
+        for addr in crate::address::socket_addrs(host)? {
             match TcpStream::connect_timeout(&addr, timeout) {
                 Ok(stream) => {
                     connected = Some(stream);

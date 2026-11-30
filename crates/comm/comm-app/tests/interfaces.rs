@@ -217,7 +217,8 @@ fn inside() {
         // The one that is not there is tried again many times, and said once each.
         tokio::time::sleep(Duration::from_millis(2500)).await;
         let said = naming(&log, "onever");
-        let ways = if cfg!(feature = "time") { 3 } else { 2 };
+        // Each way in twice: at `0.0.0.0` and beside it at `[::]`.
+        let ways = if cfg!(feature = "time") { 6 } else { 4 };
         assert_eq!(said.len(), ways, "once for each way in: {said:#?}");
 
         // The one with no address was listened on from the start, with nothing tried again
@@ -245,10 +246,16 @@ fn inside() {
                 .lines()
                 .filter(|line| line.starts_with("network: "))
                 .collect();
-            assert_eq!(network.len(), 4, "a line each: {state}");
+            assert_eq!(
+                network.len(),
+                8,
+                "a line each, and each beside at [::]: {state}"
+            );
             for open in ["orion1", "obare"] {
-                let line = format!("network: {open} open on 0.0.0.0:{PEER}");
-                assert!(network.contains(&line.as_str()), "{line}: {state}");
+                for at in ["0.0.0.0", "[::]"] {
+                    let line = format!("network: {open} open on {at}:{PEER}");
+                    assert!(network.contains(&line.as_str()), "{line}: {state}");
+                }
             }
             let gone = "network: orion0 waiting (the interface went, or was made again)";
             assert!(network.contains(&gone), "{gone}: {state}");

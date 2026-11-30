@@ -129,7 +129,7 @@ The sections below are the crates the handle is made of.
 | Address | Written | What it is |
 | --- | --- | --- |
 | Local | `/run/orion/orion.sock` or `unix:<path>` | the socket of the comm core on this board. Descriptors travel here and nowhere else. |
-| Network | `orion+tcp://host[:port]`, with `#<key in hex>` to accept only that node | a comm core on the network. Port 9200 unless told. |
+| Network | `orion+tcp://host[:port]`, with `#<key in hex>` to accept only that node | a comm core on the network. Port 9200 unless told. A link-local IPv6 address has its zone as this machine names the interface: `orion+tcp://[fe80::2%eth0]`, or its number, `[fe80::2%12]`, as Windows writes it. A number is read on every system, a name wherever the interface is listed; it is kept as written, when shown and when connecting again. |
 | Serial | `serial:<path>[@baud]`, with `#<key in hex>` to accept only that board | a comm core at the other end of a serial line, 115200 unless told. |
 
 `Session::over_link` takes a link that someone else opened, as one descriptor.
@@ -244,7 +244,10 @@ the board asks for it when it polls, and the session answers whenever it is pump
 `orion/boards` ([`comm.md`](comm.md), "The boards heard"): each one's name, addresses, port, key
 fingerprint, cluster, state, security and clock as it announces them, and `trust`, how the
 board's keys know it (`Enrolled`, `Discovered`, `Revoked`, `KeyMismatch`, `Incompatible`,
-`Open` with security off, `Unreadable`). Nothing in it is proven; nothing connects. A board that
+`Open` with security off, `Unreadable`). Each address is a `HeardAt`: its `ip`, and on the
+board's own socket, for a link-local one, the `zone` it was heard on; `url(port)` is where to
+open a session to it (`orion+tcp://[fe80::2%eth0]:9200`). Over the network the zone is left
+out: it names the board's interface, not this machine's. Nothing in it is proven; nothing connects. A board that
 announces nothing has no such file and is refused `not found`. To follow it, subscribe to
 `orion.boards` and read again when `changes` moves. `node().clock()` says whether the board's clock is set, `synced` or `unset`, so a tool can offer
 the time when it is not (`orion-ctl node time` says so). `enroll(public_key, name, enrollment_key)` asks the board to

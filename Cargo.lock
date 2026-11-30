@@ -1444,6 +1444,7 @@ dependencies = [
 name = "orion-connect"
 version = "1.0.1-dev"
 dependencies = [
+ "if-addrs",
  "orion-hello",
  "orion-identity",
  "orion-keys",

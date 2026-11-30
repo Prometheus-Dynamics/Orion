@@ -2,6 +2,7 @@
 
 use std::fmt::Display;
 use std::io;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 /// How often a way in that cannot open is tried again: `first`, doubling to `most`.
@@ -36,6 +37,29 @@ pub fn may_clear(error: &io::Error) -> bool {
             | io::ErrorKind::AddrNotAvailable
             | io::ErrorKind::PermissionDenied
     ) || error.raw_os_error() == Some(NO_DEVICE)
+}
+
+/// Where a way in at `addr` listens beside it: every IPv6 address (`[::]`) at `port`, when
+/// `addr` is every IPv4 address (`0.0.0.0`). A host that hears a board only at its link-local
+/// IPv6 address, on a cable with no DHCP, reaches it there. Any other address is listened on
+/// alone, as it was given.
+#[must_use]
+pub fn beside_on_ipv6(addr: SocketAddr, port: u16) -> Option<SocketAddr> {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            Some(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `error`, from making a socket, is a machine with no IPv6 at all: the way in beside
+/// `0.0.0.0` is then left out, and said so.
+#[must_use]
+pub fn no_ipv6(error: &io::Error) -> bool {
+    // EAFNOSUPPORT: a kernel built, or booted, without IPv6.
+    const NO_FAMILY: i32 = 97;
+    error.raw_os_error() == Some(NO_FAMILY)
 }
 
 /// Opens `way` at `at` with `open`, waiting as `retry` says between tries until it opens. Says

@@ -15,6 +15,9 @@ mod configured;
 #[cfg(all(feature = "tcp", feature = "ssh"))]
 #[path = "interfaces.rs"]
 mod interfaces;
+#[cfg(all(feature = "announce", feature = "self-status", feature = "offers"))]
+#[path = "link_local.rs"]
+mod link_local;
 #[cfg(all(feature = "offers", feature = "recovery"))]
 #[path = "own_files.rs"]
 mod own_files;

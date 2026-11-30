@@ -45,7 +45,7 @@ use orion_wire::{
     Body, Decode, FrameView, INTERFACE_LEVEL, INTERFACE_REVISION, encode_body, frame, kind,
 };
 
-pub use address::{Address, DEFAULT_PORT, DEFAULT_SOCKET};
+pub use address::{Address, DEFAULT_PORT, DEFAULT_SOCKET, socket_addrs, zone_index};
 pub use alive::Reply;
 pub use client::{Client, Handler};
 pub use error::{ClientError, SOCKET_PATH_MAX, socket_path};

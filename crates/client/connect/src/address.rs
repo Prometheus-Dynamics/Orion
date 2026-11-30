@@ -1,6 +1,8 @@
 //! Where a comm core is.
 
 use std::fmt;
+use std::io;
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -15,9 +17,11 @@ pub enum Address {
     /// The socket of a comm core on this board: `/run/orion/orion.sock`, or `unix:<path>`.
     Local(PathBuf),
     /// A comm core on the network: `orion+tcp://host[:port]`, with `#<key in hex>` at the end
-    /// to accept only the node that holds that key.
+    /// to accept only the node that holds that key. A link-local IPv6 address keeps its zone,
+    /// as this machine names the interface it is heard on: `orion+tcp://[fe80::2%eth0]`, or
+    /// by the interface's number, `orion+tcp://[fe80::2%12]`, as Windows writes it.
     Network {
-        /// `host:port`.
+        /// `host:port`, a zone kept as it was written.
         host: String,
         /// The key the node must prove it holds.
         key: Option<[u8; 32]>,
@@ -137,6 +141,64 @@ impl fmt::Display for Address {
     }
 }
 
+/// The addresses `host` is at: `host:port`, as [`Address::Network`] holds it. A scoped IPv6
+/// address, `[fe80::2%eth0]:9200`, is at that address on the interface its zone names: by
+/// name, or by number (`%12`) on every system.
+///
+/// # Errors
+///
+/// A name that is not found, or a zone that names no interface here.
+pub fn socket_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
+    match scoped(host) {
+        Some((ip, zone, port)) => {
+            let ip: Ipv6Addr = ip.parse().map_err(|_| unreadable(host))?;
+            let port = port.parse().map_err(|_| unreadable(host))?;
+            let scope = zone_index(zone)?;
+            Ok(vec![SocketAddrV6::new(ip, port, 0, scope).into()])
+        }
+        None => Ok(host.to_socket_addrs()?.collect()),
+    }
+}
+
+/// `[ip%zone]:port`, in its three parts, if `host` is written so.
+fn scoped(host: &str) -> Option<(&str, &str, &str)> {
+    let (inside, port) = host.strip_prefix('[')?.split_once("]:")?;
+    let (ip, zone) = inside.split_once('%')?;
+    Some((ip, zone, port))
+}
+
+fn unreadable(host: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{host:?} is not an IPv6 address with its zone: [fe80::2%eth0]:9200"),
+    )
+}
+
+/// The index of the interface `zone` names: its number as it is written, or the interface of
+/// that name on this machine.
+///
+/// # Errors
+///
+/// No interface here has that name.
+pub fn zone_index(zone: &str) -> io::Result<u32> {
+    if let Ok(index) = zone.parse::<u32>() {
+        return Ok(index);
+    }
+    // Only an interface with an address is listed, and a link-local one is: an interface that
+    // has none cannot reach a link-local address either.
+    let interfaces = if_addrs::get_if_addrs()?;
+    interfaces
+        .iter()
+        .find(|interface| interface.name == zone)
+        .and_then(|interface| interface.index)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no network interface here is named {zone:?}"),
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +212,11 @@ mod tests {
             ("orion+tcp://board.local", "orion+tcp://board.local:9200"),
             ("orion+tcp://10.0.0.2:9300", "orion+tcp://10.0.0.2:9300"),
             ("orion+tcp://[fe80::1]", "orion+tcp://[fe80::1]:9200"),
+            (
+                "orion+tcp://[fe80::1%eth0]",
+                "orion+tcp://[fe80::1%eth0]:9200",
+            ),
+            ("orion+tcp://[fe80::1%12]:77", "orion+tcp://[fe80::1%12]:77"),
             (
                 "orion+tcp://[2001:db8::2]:77",
                 "orion+tcp://[2001:db8::2]:77",
@@ -173,6 +240,39 @@ mod tests {
         );
         assert_eq!(pinned.to_string(), format!("orion+tcp://board:1#{key}"));
         assert_eq!(Address::default().to_string(), "unix:/run/orion/orion.sock");
+    }
+
+    #[test]
+    fn a_zone_by_number_is_read_on_every_system() {
+        let at = socket_addrs("[fe80::2%12]:9200").expect("by number");
+        assert_eq!(
+            at,
+            [SocketAddr::from(SocketAddrV6::new(
+                "fe80::2".parse().expect("ip"),
+                9200,
+                0,
+                12
+            ))]
+        );
+        let unscoped = socket_addrs("[fe80::2]:9200").expect("no zone");
+        assert!(matches!(unscoped[..], [SocketAddr::V6(at)] if at.scope_id() == 0));
+        assert!(socket_addrs("[fe80::zz%12]:9200").is_err());
+    }
+
+    #[test]
+    fn a_zone_by_name_is_the_interface_of_that_name_here() {
+        let named = if_addrs::get_if_addrs()
+            .expect("interfaces")
+            .into_iter()
+            .find_map(|interface| Some((interface.index?, interface.name)));
+        // A machine with no interface with an address has none to name.
+        if let Some((index, name)) = named {
+            assert_eq!(zone_index(&name).expect(&name), index);
+            let at = socket_addrs(&format!("[fe80::2%{name}]:9")).expect("by name");
+            assert!(matches!(at[..], [SocketAddr::V6(at)] if at.scope_id() == index));
+        }
+        let error = zone_index("orion-no-such-interface").expect_err("none");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

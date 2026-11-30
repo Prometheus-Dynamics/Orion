@@ -862,9 +862,13 @@ comes late or changes, or a link-local fallback, with nothing to listen on again
   `network: eth0 open on 0.0.0.0:9200`, `network: usb0 waiting (<why it cannot open>)`, or
   `network: usb0 waiting (the interface went, or was made again)`. That file is held for 60
   seconds, as above.
-- **IPv4.** `0.0.0.0` listens for IPv4 alone. IPv6 on the same interfaces would take a second
-  listener on each, on `[::]` with `IPV6_V6ONLY` so the two do not clash, and a second address
-  to say where; there is none.
+- **IPv6 beside it.** At `0.0.0.0`, each listener has a second one beside it at `[::]`, the
+  same port and the same interface, with `IPV6_V6ONLY` so the two do not clash. A host that
+  hears the board only at its link-local address (a direct cable with no DHCP and IPv4
+  link-local off) reaches it there: `orion+tcp://[fe80::2%eth0]:9200`. Each has its own line in
+  `orion/state` (`network: eth0 open on [::]:9200`). A machine with no IPv6 at all
+  (`EAFNOSUPPORT`) has the IPv4 one alone, and logs so. Any other address is listened on as it
+  was given, alone. SSH and the clock (`time.serve`) do the same.
 - **Discovery** announces `peer.listen` as it was given, whatever the interfaces: with
   `0.0.0.0` that is no address a peer can use. Announcing each interface's own address is not
   done.

@@ -148,7 +148,10 @@ pub fn kept(addr: SocketAddr, interface: Option<&str>) -> io::Result<(TcpListene
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
-        TcpSocket::new_v6()?
+        let socket = TcpSocket::new_v6()?;
+        // IPv6 alone: `[::]` beside `0.0.0.0` at the same port, not over it.
+        rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
+        socket
     };
     socket.set_reuseaddr(true)?;
     let mut index = 0;

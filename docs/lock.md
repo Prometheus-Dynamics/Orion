@@ -764,6 +764,12 @@ what to change.
 - **I149.** `OwnFiles::by_reader` and `OwnFiles::read_by` (**Add**, with defaults). `orion/boards`
   gives a link-local address's zone to a reader on the board alone; elsewhere, the address alone
   (**Change**). No wire changes; level 7.
+- **I105b.** `orion_server::beside_on_ipv6` and `no_ipv6`, `orion_connect::socket_addrs` and
+  `zone_index` (re-exported by `orion`), and `orion::heard::HeardAt` (**Add**).
+  `HeardBoard::addresses` is `Vec<HeardAt>` (**Change**). `Address::Network` keeps a zone as
+  written (`[fe80::2%eth0]`, `[fe80::2%12]`) and connects to it (**Change**). The network way
+  in, SSH and the clock listen at `[::]` beside `0.0.0.0`, with `IPV6_V6ONLY` on every IPv6
+  listener (**Change**). No wire changes; level 7.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

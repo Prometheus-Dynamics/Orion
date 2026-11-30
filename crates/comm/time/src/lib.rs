@@ -60,6 +60,12 @@ const MAX_TEXT: usize = 120;
 /// all the time.
 const MOVED_NS: i64 = 1_000_000;
 
+/// Where the clock is served beside `addr`: `[::]` at `port` when `addr` is `0.0.0.0`, on a
+/// machine with IPv6.
+fn beside(addr: std::net::SocketAddr, port: u16) -> Option<std::net::SocketAddr> {
+    orion_server::beside_on_ipv6(addr, port).filter(|_| serve::ipv6_here())
+}
+
 /// Wall time less monotonic time, now: what is added to a sample time here to get its wall time.
 fn monotonic_to_wall_ns() -> i64 {
     let wall = SystemTime::now()
@@ -336,16 +342,24 @@ impl TimeSync {
                 serving = Some(on);
                 info!(addr = %on, authority, "serving the clock over SNTP");
                 tasks.extend(serve::serve(udp, tcp, &served, authority));
+                if let Some(beside) = beside(addr, on.port()) {
+                    let (udp, tcp, on, _) = serve::open(beside, None)?;
+                    info!(addr = %on, authority, "serving the clock over SNTP");
+                    tasks.extend(serve::serve(udp, tcp, &served, authority));
+                }
             }
             // One that is not there yet holds up nothing: each is its own to open.
             for name in &config.serve_interfaces {
-                tasks.push(tokio::task::spawn_local(serve::keep(
-                    addr,
-                    name.clone(),
-                    served.clone(),
-                    authority,
-                    config.serve_retry,
-                )));
+                let at = std::iter::once(addr).chain(beside(addr, addr.port()));
+                for at in at {
+                    tasks.push(tokio::task::spawn_local(serve::keep(
+                        at,
+                        name.clone(),
+                        served.clone(),
+                        authority,
+                        config.serve_retry,
+                    )));
+                }
             }
         }
         let status = Rc::new(RefCell::new(TimeStatus::default()));

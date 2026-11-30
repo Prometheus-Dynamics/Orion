@@ -56,7 +56,7 @@ use orion_connect::Client;
 
 pub use orion_connect::{
     Address, ClientError, Feature, Identity, LinkRead, LinkWrite, Options, Patience, Reply, Roles,
-    Session, Status, Welcomed,
+    Session, Status, Welcomed, socket_addrs, zone_index,
 };
 pub use orion_types as types;
 
