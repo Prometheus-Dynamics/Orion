@@ -264,7 +264,8 @@ decided.
 4. **History for a remote subscriber: closed.** `subscribe_back` asks for the last N
    milliseconds, the last N of each field, or what came after a cursor, sent first and flagged
    `HISTORY`; a reconnect carries on from the subscriber's cursor. C asks for it with
-   `orion_subscribe_back` and `orion_cursor`; the browser client does not yet.
+   `orion_subscribe_back` and `orion_cursor`, and the browser client with `subscribe`'s
+   `{ withinMs, count, after }` and `Subscription.cursor()`.
 5. **More of the board's vital signs: closed.** `orion.host` has busy per core (up to 16),
    the load averages and each temperature sensor (up to 8), each a field.
 6. **The discovery list for a client: closed.** `boards()` and `orion node boards`, watched

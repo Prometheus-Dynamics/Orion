@@ -227,6 +227,8 @@ what to change.
     `orion_run_detail` (session, deadline, detached), and `orion_cancel_reason` with
     `ORION_CANCEL_*`, where `ORION_CANCEL_DEADLINE` is a run its caller was told timed out
     with code 110.
+
+  A device is not a caller, so run handles are not its to use. The C library has no actions.
 - **C57.** A hello on a link always begins a session: one inside an open session on a link
   ends it and begins the next, and an ended session's late frames never reach the next.
   `RejectReason::NoSession` (6) answers a frame where a hello was due (**Add**; an open enum).
@@ -812,8 +814,6 @@ what to change.
   `Orion.level`, `HISTORY_LEVEL`, `TooOld` (**Add**). A subscribe that asks for nothing sends
   the same bytes as before; one that asks is never sent to a board below level 8. No wire
   changes; level 8.
-
-  A device is not a caller, so run handles are not its to use. The C library has no actions.
 
 ## Builds
 
