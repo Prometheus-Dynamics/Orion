@@ -69,7 +69,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
 ORION_HOST=6694000
-CAPI_HOST=758000
+CAPI_HOST=766000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
@@ -132,6 +132,13 @@ CAPI_HOST=758000
 # for this machine 6,689,024 measured with ORION_REV at forty zeros, +80 over I162 (the
 # revision, its line in orion/version, the --version words): 6,693,000 to 6,694,000, granted,
 # at the 4,000 rule. aarch64 5,626,168 (+16) and liborion_c.so (+0) stay within theirs.
+# Raised at I170 for the host name from C, 2026-12-01 (docs/prs/I170.md): liborion_c.so
+# 761,160 measured, +7,616 over I169: orion_host_name and orion_set_host_name, and the
+# client's ask and set they now link. By symbol (unstripped): orion_set_host_name 594 B,
+# orion::node::host_name 569, orion_host_name 482, the answer's closure 383, fill 326,
+# answered 212, checked 145; no item over 2 KB to cut. By section: .text +4,192, .eh_frame
+# +1,596, .rela.dyn +720, alignment padding +1,320. 758,000 to 766,000, granted, at the 4,000
+# rule. orion, its board file and orion-recovery stay within theirs.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,

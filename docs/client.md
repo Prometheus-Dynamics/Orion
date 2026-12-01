@@ -262,7 +262,8 @@ what Orion has against turning the board's security switch that way, as `missing
 back ([`comm.md`](comm.md), "The host name, set over a session"). The answer
 (`node::HostNameNow`) has the name now, the one the board had from its image (still answered),
 and what was not done, in words. It needs `name.set` with security on, and a node at level 11
-(`Feature::HostName`).
+(`Feature::HostName`). `host_name()` asks the same answer and changes nothing: no grant is
+needed to read it. A node below level 11 is not asked either way (`Error::Level`).
 
 **There is one way back.** A call that fails with an error for which `is_lost` is true means
 the connection broke or the comm core went quiet. `reconnect` connects again to the same
@@ -869,6 +870,10 @@ const again = await Orion.connect("ws://board.local:8080/orion", "dashboard");
 await again.subscribe("tank.level", draw, { withinMs: 10_000, after: level.cursor() });
 ```
 
+`orion.hostName()` is the board's host name (`{ name, default, said }`), and
+`orion.setHostName("left")` sets it, `null` setting it back, as `host_name` and `set_host_name`
+do. A board below level 11 (`HOST_NAME_LEVEL`) is not asked: `TooOld`.
+
 A request the board refuses throws `Refused`, with the board's code in `code`. Records, files
 and workloads are not in the web client. After changing `src/orion.ts`, run
 `web/client/build.sh`; a test fails if `dist/` is not the build of the source.
@@ -910,6 +915,17 @@ OrionCursor saved;                              /* read back from where the prog
 orion_subscribe_back(orion, "tank.level", 0, 0, have_saved ? &saved : NULL, &level);
 /* ... read ... */
 if (orion_cursor(level, &saved) == 1) { /* keep it */ }
+```
+
+The host name: `orion_host_name(orion, &name, buffer, sizeof buffer)` asks it, and
+`orion_set_host_name(orion, "left", &name, buffer, sizeof buffer)` sets it, `NULL` or `""`
+setting it back. The three strings of the answer (`name`, `default_name`, `said`) are written
+into the caller's buffer, which 512 bytes always holds; a smaller one that does not is
+`ORION_E_BUFFER`, nothing written. A board below level 11 is not asked: `ORION_E_VERSION`.
+
+```c
+OrionHostName name; char buffer[512];
+if (orion_host_name(orion, &name, buffer, sizeof buffer) == ORION_OK) puts(name.name);
 ```
 
 Every call returns `ORION_OK`, a positive count where the header says so, or a negative

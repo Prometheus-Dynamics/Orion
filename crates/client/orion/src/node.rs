@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use orion_connect::{Client, ClientError, Cx, Handler, Incoming};
 use orion_identity::{fingerprint, hello, proof, random};
 use orion_msg_peers::{
-    CLOCK_REALTIME, HostName, HostNameSet, OperatorEnroll, OperatorWelcome, PeerForgive,
-    PeerStates, PeerStatus, SecurityPrecheck, SecurityPrechecked, TimeOffer, TimeReply,
-    TimeRequest, TimeTurn,
+    CLOCK_REALTIME, HostName, HostNameAsk, HostNameSet, OperatorEnroll, OperatorWelcome,
+    PeerForgive, PeerStates, PeerStatus, SecurityPrecheck, SecurityPrechecked, TimeOffer,
+    TimeReply, TimeRequest, TimeTurn,
 };
 pub use orion_msg_peers::{OperatorState, SecurityTo, SyncState};
 use orion_msg_session::Identify;
@@ -395,7 +395,8 @@ pub(crate) fn peers(
     Ok(peers)
 }
 
-/// The board's host name, as a [`crate::Orion::set_host_name`] left it.
+/// The board's host name, as [`crate::Orion::host_name`] found it or
+/// [`crate::Orion::set_host_name`] left it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostNameNow {
     /// The host name now: the kernel's, and `<name>.local`.
@@ -406,15 +407,19 @@ pub struct HostNameNow {
     pub said: String,
 }
 
-/// Sets the board's host name to `name`, or back to its image's for an empty one.
-pub(crate) fn set_host_name(
+/// Sets the board's host name to `name`, or back to its image's for an empty one; asks it,
+/// changing nothing, for `None`.
+pub(crate) fn host_name(
     client: &Client,
     state: &Rc<RefCell<State>>,
-    name: &str,
+    name: Option<&str>,
 ) -> Result<HostNameNow, ClientError> {
     client.needs(orion_connect::Feature::HostName)?;
     state.borrow_mut().named = None;
-    let seq = client.send(&HostNameSet { name })?;
+    let seq = match name {
+        Some(name) => client.send(&HostNameSet { name })?,
+        None => client.send(&HostNameAsk {})?,
+    };
     client.answered(seq, || {
         let answered = state.borrow().named.as_ref().map(|(seq, _)| *seq);
         answered == Some(seq)

@@ -8,7 +8,7 @@ use std::process::Command;
 use orion_stubs::Board;
 
 /// The functions the library exports, which must be exactly the header's.
-const SURFACE: [&str; 21] = [
+const SURFACE: [&str; 23] = [
     "orion_check_version",
     "orion_last_error",
     "orion_connect",
@@ -18,6 +18,8 @@ const SURFACE: [&str; 21] = [
     "orion_silent_for_ms",
     "orion_pump",
     "orion_close",
+    "orion_host_name",
+    "orion_set_host_name",
     "orion_declare",
     "orion_publish",
     "orion_publisher_subscribers",
@@ -222,6 +224,44 @@ fn a_c_program_asks_for_history_by_time_count_and_cursor() {
             .arg(board.socket())
             .arg(board.socket())
             .arg("board"),
+    );
+}
+
+#[test]
+fn a_c_program_asks_and_sets_the_host_name() {
+    let archive = library("liborion_c.a");
+    let board = Board::start("capi-host-name");
+    let program = board.dir().join("host_name");
+    compile_with(
+        "include",
+        "host_name.c",
+        &program,
+        &[archive.to_str().expect("path"), "-lpthread", "-ldl", "-lm"],
+    );
+    let (default, said) = (
+        orion_stubs::host_name::DEFAULT,
+        orion_stubs::host_name::SAID,
+    );
+    ran_ok(
+        "a board at this level",
+        Command::new(&program)
+            .arg(board.socket())
+            .args(["now", default, said]),
+    );
+    let old_dir = board.dir().join("old");
+    std::fs::create_dir_all(&old_dir).expect("a directory for the old board");
+    let old = orion_stubs::Board::start_with(
+        &old_dir,
+        orion_stubs::Options {
+            level: 10,
+            ..orion_stubs::Options::default()
+        },
+    );
+    ran_ok(
+        "a level-10 board",
+        Command::new(&program)
+            .arg(old.socket())
+            .args(["old", default, said]),
     );
 }
 

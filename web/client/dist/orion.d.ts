@@ -2,6 +2,8 @@
 export declare const PROTOCOL = "orion.v1";
 /** The protocol level from which a board sends a subscriber what was published before it. */
 export declare const HISTORY_LEVEL = 8;
+/** The protocol level from which a board says its host name and takes one. */
+export declare const HOST_NAME_LEVEL = 11;
 /** The type of a topic's field. */
 export declare enum FieldType {
     Bool = 1,
@@ -109,6 +111,16 @@ export interface Result {
     code: number;
     output: Uint8Array;
     detail: string;
+}
+/**
+ * The board's host name: the kernel's, and `<name>.local`, never its node name; the one it
+ * had from its image, still answered as `<default>.local`; and what was not done, in words
+ * (`hostname not set: no login helper`), empty when all was.
+ */
+export interface HostNameNow {
+    name: string;
+    default: string;
+    said: string;
 }
 /** A request the board refused, with its stable code. */
 export declare class Refused extends Error {
@@ -271,6 +283,18 @@ export declare class Orion {
         expiryMs?: number;
         maxPayload: number;
     }): Promise<Publisher>;
+    /**
+     * The board's host name, changing nothing. A board too old to say is not asked: the
+     * promise is rejected with `TooOld`.
+     */
+    hostName(): Promise<HostNameNow>;
+    /**
+     * Gives the board the host name `name`, one DNS label taken as lowercase, or the one it had
+     * from its image for `null` or "". Rejected with `Refused` for a name that is not one label,
+     * or without the grant `name.set`; with `TooOld` by a board too old to take it, not asked.
+     */
+    setHostName(name: string | null): Promise<HostNameNow>;
+    private named;
     /** @internal */
     sample(handle: number, field: number, time: bigint, payload: Uint8Array, othersDepend: boolean): void;
     /**

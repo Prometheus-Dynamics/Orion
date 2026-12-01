@@ -327,10 +327,10 @@ body! {
 }
 
 body! {
-    /// Answers a [`HostNameSet`]: the host name in force, the one the board had from its
-    /// image, and what was not done, in words (empty when all was).
+    /// Answers a [`HostNameSet`] or a [`HostNameAsk`]: the host name in force, the one the
+    /// board had from its image, and what was not done, in words (empty when all was).
     pub struct HostName<'a> = kind::HOST_NAME {
-        /// The `seq` of the [`HostNameSet`].
+        /// The `seq` of the [`HostNameSet`] or [`HostNameAsk`].
         pub request_seq: u16,
         /// The host name now.
         pub name: &'a str,
@@ -338,5 +338,12 @@ body! {
         pub default: &'a str,
         /// What was not done: `hostname not set: no login helper`, or empty.
         pub said: &'a str,
+    }
+}
+
+body! {
+    /// Asks for the board's host name, changing nothing. Answered with [`HostName`]. Any
+    /// session may ask, as any may read `orion/state`.
+    pub struct HostNameAsk = kind::HOST_NAME_ASK {
     }
 }

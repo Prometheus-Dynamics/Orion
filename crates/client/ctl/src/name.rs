@@ -29,19 +29,8 @@ pub(crate) fn clear(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done
     told(&orion.set_host_name(None)?, out)
 }
 
-/// The board's own word on it: the `host name` line of `orion/state`.
+/// The board's own word on it, changing nothing.
 pub(crate) fn show(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
     args.done()?;
-    let mut text = std::io::Cursor::new(Vec::new());
-    let into: &mut dyn orion::files::Target = &mut text;
-    orion
-        .files()
-        .start_fetch("orion/state", into, 0)?
-        .finish(|_, _| {})?;
-    let text = String::from_utf8_lossy(text.get_ref());
-    match text.lines().find(|line| line.starts_with("host name: ")) {
-        Some(line) => writeln!(out, "{line}")?,
-        None => writeln!(out, "the board does not say: it sets no host name")?,
-    }
-    Ok(())
+    told(&orion.host_name()?, out)
 }

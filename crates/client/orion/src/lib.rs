@@ -476,11 +476,22 @@ impl Orion {
     /// without the grant `name.set` (an operator) or a place in `name.uids` (a program on the
     /// board), and `invalid name`, in words, for a name that is not one label.
     pub fn set_host_name(&self, name: Option<&str>) -> Result<node::HostNameNow, Error> {
-        Ok(node::set_host_name(
+        Ok(node::host_name(
             &self.client,
             &self.node,
-            name.unwrap_or_default(),
+            Some(name.unwrap_or_default()),
         )?)
+    }
+
+    /// The board's host name, the one it had from its image, and what was not done, changing
+    /// nothing. Programs on the board and operators may ask, with no grant.
+    ///
+    /// # Errors
+    ///
+    /// [`orion_connect::ClientError::Level`] from a node below
+    /// [`orion_connect::Feature::HostName`]'s level, and nothing is sent.
+    pub fn host_name(&self) -> Result<node::HostNameNow, Error> {
+        Ok(node::host_name(&self.client, &self.node, None)?)
     }
 
     /// Asks the board to enrol `public_key` as an operator called `name`.

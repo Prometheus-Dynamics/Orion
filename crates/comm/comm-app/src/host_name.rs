@@ -1,5 +1,6 @@
-//! The board's host name, set over a session (`HostNameSet`, level 11): the kernel's host name
-//! and `<name>.local`, never `node.name`, which stays the node's identity.
+//! The board's host name, set and asked over a session (`HostNameSet`, `HostNameAsk`, level
+//! 11): the kernel's host name and `<name>.local`, never `node.name`, which stays the node's
+//! identity.
 //!
 //! - **The name** is one DNS label, taken as lowercase. Empty sets the board back.
 //! - **Who may**: an operator granted `name.set`, root, and the users `name.uids` lists. With
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use orion_mdns::Named;
-use orion_msg_peers::{HostName, HostNameSet};
+use orion_msg_peers::{HostName, HostNameAsk, HostNameSet};
 use orion_server::{
     Admits, Checked, Cx, Error, Incoming, Policy, Principal, Security, Service, SessionId,
     Sessions, What,
@@ -203,27 +204,47 @@ impl Names {
             None => format!("host name: {} (from the image){said}", self.default),
         }
     }
+
+    /// Answers the request in `cx` with the name now, the one from the image, and what was
+    /// not done.
+    fn answer(&self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let name = self.set.as_deref().unwrap_or(&self.default);
+        cx.reply(&HostName {
+            request_seq: cx.request_seq(),
+            name,
+            default: &self.default,
+            said: &self.said,
+        })
+    }
 }
 
-/// Answers `HostNameSet`.
+/// Answers `HostNameSet`, and `HostNameAsk`, which changes nothing: programs on the board and
+/// operators may ask without a grant, as the name is in `orion/state` for them to read.
 #[derive(Debug)]
 pub(crate) struct HostNames(pub(crate) Rc<RefCell<Names>>);
 
 impl Service for HostNames {
     fn kinds(&self) -> &'static [u8] {
-        &[kind::HOST_NAME_SET]
+        &[kind::HOST_NAME_SET, kind::HOST_NAME_ASK]
     }
 
-    fn asks<'a>(&self, _frame: &FrameView<'a>) -> Result<(What<'a>, Policy), Error> {
-        Ok((
-            What::Run(NAME_SET),
-            Policy::new(Admits::LOCAL.and(Admits::OPERATOR)),
-        ))
+    fn asks<'a>(&self, frame: &FrameView<'a>) -> Result<(What<'a>, Policy), Error> {
+        let who = Policy::new(Admits::LOCAL.and(Admits::OPERATOR));
+        Ok(if frame.kind() == kind::HOST_NAME_ASK {
+            (What::Read("name"), who.without_grant())
+        } else {
+            (What::Run(NAME_SET), who)
+        })
     }
 
     fn handle(&mut self, request: Checked<Incoming<'_>>, cx: &mut Cx<'_>) -> Result<(), Error> {
-        let asked: HostNameSet<'_> = request.into_inner().body()?;
+        let request = request.into_inner();
         let mut names = self.0.borrow_mut();
+        if request.kind() == kind::HOST_NAME_ASK {
+            let _: HostNameAsk = request.body()?;
+            return names.answer(cx);
+        }
+        let asked: HostNameSet<'_> = request.body()?;
         if names.security != Security::Off
             && let Principal::Local { uid, .. } = cx.caller().principal
             && uid != 0
@@ -237,13 +258,7 @@ impl Service for HostNames {
         if let Err((error, why)) = names.set(asked.name) {
             return cx.refuse(error, &why);
         }
-        let name = names.set.clone().unwrap_or_else(|| names.default.clone());
-        cx.reply(&HostName {
-            request_seq: cx.request_seq(),
-            name: &name,
-            default: &names.default,
-            said: &names.said,
-        })
+        names.answer(cx)
     }
 
     fn quiet(&mut self, _session: SessionId, _quiet_ms: u64, _sessions: &mut Sessions) {}

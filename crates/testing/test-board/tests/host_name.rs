@@ -41,6 +41,9 @@ fn a_name_is_set_kept_and_said_and_the_board_set_back() {
     assert!(!now.default.is_empty());
     // This board has no login helper: the name is kept and announced, and that is said.
     assert_eq!(now.said, "hostname not set: no login helper");
+    // Asked, the same, and asking changes nothing.
+    assert_eq!(orion.host_name().expect("asked"), now);
+    assert_eq!(orion.host_name().expect("asked again"), now);
     assert_eq!(
         std::fs::read_to_string(&file).expect("kept"),
         format!("name left\ndefault {}\n", now.default)
@@ -71,6 +74,7 @@ fn a_name_is_set_kept_and_said_and_the_board_set_back() {
     let back = orion.set_host_name(None).expect("set back");
     assert_eq!(back.name, now.default);
     assert!(!file.exists());
+    assert_eq!(orion.host_name().expect("asked"), back);
     // Said at once: the board's state is made again for each reader.
     let said = line(&orion);
     assert_eq!(
@@ -83,14 +87,18 @@ fn a_name_is_set_kept_and_said_and_the_board_set_back() {
 }
 
 #[test]
-fn with_security_on_only_the_granted_and_the_listed_may_set_it() {
-    let (granted, other) = (Identity::generate(), Identity::generate());
+fn with_security_on_only_the_granted_and_the_listed_may_set_it_and_any_may_ask_it() {
+    let (granted, other, bare) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
     let grant = |key: [u8; 32], actions: Vec<String>| Granted {
         key,
         read: true,
         actions,
     };
-    let (granted_key, other_key) = (granted.public(), other.public());
+    let (granted_key, other_key, bare_key) = (granted.public(), other.public(), bare.public());
     let options = |conf: String| Options {
         security: Security::On,
         network: true,
@@ -98,6 +106,12 @@ fn with_security_on_only_the_granted_and_the_listed_may_set_it() {
         granted: vec![
             grant(granted_key, vec!["name.set".to_owned()]),
             grant(other_key, Vec::new()),
+            // An operator granted nothing, not even reading.
+            Granted {
+                key: bare_key,
+                read: false,
+                actions: Vec::new(),
+            },
         ],
         ..Options::default()
     };
@@ -128,6 +142,9 @@ fn with_security_on_only_the_granted_and_the_listed_may_set_it() {
     operator(granted)
         .set_host_name(Some("left"))
         .expect("granted");
+    // Asking needs no grant.
+    let asked = operator(bare).host_name().expect("asked with no grant");
+    assert_eq!(asked.name, "left");
     // A program on the board: refused unless its user is listed (root always may).
     if me() != 0 {
         let refused = board
@@ -139,6 +156,8 @@ fn with_security_on_only_the_granted_and_the_listed_may_set_it() {
             refused.to_string().contains("not in name.uids"),
             "{refused}"
         );
+        let asked = board.connect("app").expect("connect").host_name();
+        assert_eq!(asked.expect("asked, not listed").name, "left");
     }
     drop(board);
     let board = TestBoard::start_with(
@@ -172,13 +191,14 @@ fn orion_name_sets_shows_and_clears_it() {
     );
     let (code, out, _) = ctl("name show");
     assert_eq!(code, 0);
-    assert!(out.starts_with("host name: left (set; "), "{out}");
+    assert!(out.starts_with("host name   left\nfrom image  "), "{out}");
     let (code, out, _) = ctl("name clear");
     assert_eq!(code, 0);
     assert!(!out.starts_with("host name   left"), "{out}");
     let (code, out, _) = ctl("name show");
     assert_eq!(code, 0);
-    assert!(out.contains("(from the image)"), "{out}");
+    assert!(!out.starts_with("host name   left"), "{out}");
+    assert!(out.contains("\nfrom image  "), "{out}");
     let (code, _, err) = ctl("name set left.local");
     assert_eq!(code, 1);
     assert!(err.contains("is not a host name"), "{err}");

@@ -9,6 +9,8 @@
 //! arguments, runs the Rust inside `catch_unwind` so a panic never crosses into C, and turns
 //! the result into a status and a message the caller can ask for.
 
+mod host_name;
+
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,6 +21,8 @@ use orion::topics::{
     TopicError,
 };
 use orion::{Address, ClientError, Error, Options, Orion, Patience, Reply};
+
+pub use host_name::{OrionHostName, orion_host_name, orion_set_host_name};
 
 /// The major version of the surface. A change that breaks a caller raises it.
 pub const ABI_MAJOR: u32 = 1;

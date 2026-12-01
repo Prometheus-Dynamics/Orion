@@ -106,7 +106,7 @@ impl Feature {
             Self::History => "a subscriber sent what was published before it",
             Self::TopicWatch => "the names of the topics under a prefix",
             Self::StoppedWorkload => "a workload kept and not run",
-            Self::HostName => "the board's host name set",
+            Self::HostName => "the board's host name",
         }
     }
 }

@@ -190,6 +190,7 @@ kinds! {
     Board {
         HOST_NAME_SET = 0xC0,
         HOST_NAME = 0xC1,
+        HOST_NAME_ASK = 0xC2,
     }
 }
 

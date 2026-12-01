@@ -40,7 +40,8 @@ typedef enum OrionStatus {
   ORION_E_TIMEOUT = -4,
   /* The caller's buffer is too small. The sample's len says what it needs. */
   ORION_E_BUFFER = -5,
-  /* The library was built for another major version than the caller. */
+  /* The library was built for another major version than the caller; or the board is at a
+     protocol level below the call's, and nothing was sent (orion_host_name). */
   ORION_E_VERSION = -6,
   /* Something inside the library went wrong. The handle should be closed. */
   ORION_E_INTERNAL = -7
@@ -149,6 +150,38 @@ int32_t orion_pump(Orion *orion, uint32_t wait_ms);
 
 /* Closes the session. Its publishers and subscribers must be freed first. */
 void orion_close(Orion *orion);
+
+/*
+ * The board's host name: the kernel's, and <name>.local, never its node name. Each string is
+ * NUL-terminated, in the caller's buffer.
+ */
+typedef struct OrionHostName {
+  /* The host name now. */
+  const char *name;
+  /* The name the board had from its image, still answered as <default_name>.local. */
+  const char *default_name;
+  /* What was not done, in words ("hostname not set: no login helper"); "" when all was. */
+  const char *said;
+} OrionHostName;
+
+/*
+ * Asks the board its host name, changing nothing. Any program on the board and any operator
+ * may ask. The three strings are written into `buffer`, `capacity` bytes, and `out` points at
+ * them: 512 bytes is room for any answer seen so far. ORION_E_BUFFER when it is too small,
+ * orion_last_error() saying how many bytes it needs. A board below protocol level 11 gives
+ * ORION_E_VERSION, and nothing is sent.
+ */
+int32_t orion_host_name(Orion *orion, OrionHostName *out, char *buffer, size_t capacity);
+
+/*
+ * Gives the board the host name `name`: one DNS label, taken as lowercase. Null or "" sets it
+ * back to the one it had from its image. Answered as orion_host_name is. A name that is not
+ * one label is refused (ORION_E_REFUSED, orion_last_error() says why), as is a caller without
+ * the grant name.set (an operator) or a place in name.uids (a program on the board). The name
+ * is set even when the buffer is too small for the answer: orion_host_name reads it again.
+ */
+int32_t orion_set_host_name(Orion *orion, const char *name, OrionHostName *out, char *buffer,
+                            size_t capacity);
 
 /* Declares a topic of `field_count` fields and returns its publisher. */
 int32_t orion_declare(Orion *orion, const char *topic, const OrionField *fields, size_t field_count,

@@ -2358,6 +2358,7 @@ dependencies = [
  "orion-link-serial",
  "orion-msg-actions",
  "orion-msg-files",
+ "orion-msg-peers",
  "orion-msg-records",
  "orion-msg-session",
  "orion-msg-workloads",

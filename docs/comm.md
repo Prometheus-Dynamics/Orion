@@ -1365,6 +1365,8 @@ toward the responder's limit of 15 in 10 seconds, after which it waits 5 seconds
 
 A person names a board for what it does (`left`), and finds it as `left.local`, without
 reflashing it: `Orion::set_host_name`, `orion name set left` (`HostNameSet`, level 11).
+`HostNameAsk` asks the same answer and changes nothing (`Orion::host_name`, `orion name
+show`): any session on the board or any operator may, with no grant.
 
 - **It renames the host, never the node.** The kernel's host name and `<name>.local` change;
   `node.name` stays the node's identity, which records, placement and other nodes know it by.

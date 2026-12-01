@@ -340,6 +340,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I167](docs/prs/I167.md) The source revision a build says, stamped by its builder; gate step bounds in fair-share seconds (wave 19; needs I162)
 - [x] [I168](docs/prs/I168.md) A red gate keeps what its lanes said, until the change lands green (wave 19; needs I167)
 - [x] [I169](docs/prs/I169.md) The comm core's lib.rs split along its seams: access, program, links (wave 19; needs I168)
+- [x] [I170](docs/prs/I170.md) The host name asked, and set from C and a browser page (wave 19; needs I169)
 - [x] [I98](docs/prs/I98.md) Files in a root work under node logic's unit: it no longer has openat2 refused, and a sandbox that refuses it is named (wave 19; needs I97)
 - [x] [I97](docs/prs/I97.md) A write may say which version it is based on, and is refused if the record was written since (wave 19; needs I96)
 - [x] [I96](docs/prs/I96.md) A note for porting a program from dev to next (wave 19; needs I94)

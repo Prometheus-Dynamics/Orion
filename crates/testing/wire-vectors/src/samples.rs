@@ -8,7 +8,7 @@ use orion_msg_files::{
 };
 use orion_msg_peers::{
     CLOCK_MONOTONIC, EnrollChallenge, EnrollConfirm, EnrollHello, EnrollRole, GrantedAction,
-    HostName, HostNameSet, OperatorEnroll, OperatorEntry, OperatorList, OperatorState,
+    HostName, HostNameAsk, HostNameSet, OperatorEnroll, OperatorEntry, OperatorList, OperatorState,
     OperatorWelcome, Operators, PeerForgive, PeerObserved, PeerRevoke, PeerState, PeerStates,
     PeerStatus, PeerSync, PrecheckLine, SecurityPrecheck, SecurityPrechecked, SecurityTo,
     SyncState, TimeOffer, TimeReply, TimeRequest, TimeTurn,
@@ -712,4 +712,5 @@ fn peers(out: &mut Vec<Sample>) {
             said: ""
         }
     );
+    sample!(out, HostNameAsk {});
 }

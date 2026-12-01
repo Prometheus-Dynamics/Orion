@@ -12,6 +12,7 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod host_name;
 pub mod older;
 pub mod receiver;
 pub mod router;
@@ -433,6 +434,7 @@ impl Board {
                     Some(broker.topics()),
                 ));
                 comm.add_service(KeysService::new(node.clone(), board_keys.clone()));
+                comm.add_service(host_name::HostNames::default());
                 if let Some(helper) = shell {
                     comm.add_service(shell::service(
                         &comm,

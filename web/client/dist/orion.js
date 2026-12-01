@@ -15,6 +15,11 @@
 //   ... later, on a new connection:
 //   await again.subscribe("tank.level", draw, { withinMs: 10_000, after: level.cursor() });
 //
+// A page may ask the board its host name, and set it:
+//
+//   const { name } = await orion.hostName();
+//   await orion.setHostName("left");
+//
 // A browser cannot map a board's memory, so it is a subscriber and a publisher "without a
 // ring": samples reach it, and leave it, as messages. The board sends a page only what the
 // page's connection has room for, and after a loss skips to the next sample that stands on
@@ -31,6 +36,8 @@ const NO_SESSION = 6;
 const MAX_FRAME = 64 * 1024;
 /** The protocol level from which a board sends a subscriber what was published before it. */
 export const HISTORY_LEVEL = 8;
+/** The protocol level from which a board says its host name and takes one. */
+export const HOST_NAME_LEVEL = 11;
 /** The roles a page asks for: a client, and a provider so that it may publish. */
 const ROLES = (1 << 0) | (1 << 1);
 /** The type of a topic's field. */
@@ -536,6 +543,28 @@ export class Orion {
         this.publishers.set(publisher.handle, publisher);
         return publisher;
     }
+    /**
+     * The board's host name, changing nothing. A board too old to say is not asked: the
+     * promise is rejected with `TooOld`.
+     */
+    hostName() {
+        return this.named(194 /* Kind.HostNameAsk */, new Uint8Array());
+    }
+    /**
+     * Gives the board the host name `name`, one DNS label taken as lowercase, or the one it had
+     * from its image for `null` or "". Rejected with `Refused` for a name that is not one label,
+     * or without the grant `name.set`; with `TooOld` by a board too old to take it, not asked.
+     */
+    setHostName(name) {
+        return this.named(192 /* Kind.HostNameSet */, new Writer().str(name ?? "").done());
+    }
+    async named(kind, body) {
+        if (this.level < HOST_NAME_LEVEL)
+            throw new TooOld(this.level, HOST_NAME_LEVEL);
+        const answer = await this.request(kind, body);
+        answer.uint();
+        return { name: answer.str(), default: answer.str(), said: answer.str() };
+    }
     /** @internal */
     sample(handle, field, time, payload, othersDepend) {
         const body = new Writer().uint(handle).uint(field).uint(time).u8(othersDepend ? 1 : 0).blob(payload);
@@ -654,6 +683,9 @@ export class Orion {
                 this.answered(seq, new Reader(payload));
                 break;
             }
+            case 193 /* Kind.HostName */:
+                this.answered(reader.uint(), new Reader(payload));
+                break;
             case 74 /* Kind.TopicState */: {
                 const seq = reader.uint();
                 const handle = reader.uint();

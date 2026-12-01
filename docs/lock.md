@@ -868,6 +868,12 @@ what to change.
   interface).
 - **I169.** The comm core's `lib.rs` split into `access.rs`, `program.rs` and `links.rs`:
   nothing a program calls changes (`run`, `run_until` re-exported where they were).
+- **I170.** The host name asked, and set from C and a page (**Add**, level 11, no new level):
+  `HOST_NAME_ASK` (`0xC2`, empty body, answered `HOST_NAME`), `orion_msg_peers::HostNameAsk`;
+  `Orion::host_name`; in C (ABI minor unchanged until a release), `OrionHostName`,
+  `orion_host_name`, `orion_set_host_name`; in the browser client, `HOST_NAME_LEVEL`,
+  `HostNameNow`, `Orion.hostName`, `Orion.setHostName`. `orion name show` asks with the call
+  instead of reading `orion/state` (**Change**); `orion/state` still says the line.
 
 ## Builds
 

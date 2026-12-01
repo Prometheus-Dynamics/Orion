@@ -138,6 +138,7 @@ decoders! {
     SECURITY_PRECHECKED => peers::SecurityPrechecked,
     HOST_NAME_SET => peers::HostNameSet,
     HOST_NAME => peers::HostName,
+    HOST_NAME_ASK => peers::HostNameAsk,
 }
 
 /// List elements decode separately from their bodies, so they get their own turn.
