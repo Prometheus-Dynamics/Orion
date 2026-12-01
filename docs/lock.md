@@ -866,6 +866,8 @@ what to change.
 - **I168.** A red gate keeps what its lanes said: `GATE_KEEP_LOGS`, set by
   `scripts/run-gate.sh` beside its log, and `scripts/prune-kept-logs.sh` (tooling, not an
   interface).
+- **I169.** The comm core's `lib.rs` split into `access.rs`, `program.rs` and `links.rs`:
+  nothing a program calls changes (`run`, `run_until` re-exported where they were).
 
 ## Builds
 
