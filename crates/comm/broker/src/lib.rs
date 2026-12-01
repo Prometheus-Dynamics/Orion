@@ -28,11 +28,14 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg(target_os = "linux")]
 
+mod boot;
 mod local;
+mod names;
 mod service;
 mod topics;
 
+pub use boot::boot_id;
 pub use local::{LocalPublisher, Writing};
 pub use service::{Broker, NODE_FACTS, RESTORE_MS, STALE_ID};
 pub use topics::REBUILD;
-pub use topics::{BrokerConfig, Subscription, Topic, TopicId, TopicWatch, Topics};
+pub use topics::{BrokerConfig, History, Subscription, Topic, TopicId, TopicWatch, Topics};

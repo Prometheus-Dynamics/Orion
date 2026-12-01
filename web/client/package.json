@@ -11,6 +11,6 @@
     "build": "./build.sh"
   },
   "devDependencies": {
-    "typescript": "^7.0.2"
+    "typescript": "7.0.2"
   }
 }

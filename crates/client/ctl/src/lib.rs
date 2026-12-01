@@ -14,17 +14,20 @@
 //!                                     gives the board this computer's clock, while it runs
 //! node      sync                      where its sync with each other node is
 //! node      forgive PEER              lets a stale peer sync again
+//! name      set NAME | clear | show   the board's host name, not its node name
 //! resource  list [PREFIX]             the things that exist
 //! resource  show NAME                 one of them: its topics, its actions, its labels
 //! topic     read TOPIC                the newest value of each field
-//! topic     watch TOPIC [--count N] [--for MS]
+//! topic     watch TOPIC [--count N] [--for MS] [--back MS]
 //! topic     publish TOPIC NAME:TYPE=VALUE... [--hold MS]
 //! action    run NAME [--node N | --resource R] [--args TEXT]
 //!                    [--deadline MS [--detached]] [--for MS]
 //! action    attach CALL [--for MS]
 //! workload  put NAME --kind K [--spec TEXT | --spec-file PATH] [--node N]
-//!                    [--restart always|on-failure|never] [--for MS]
+//!                    [--restart always|on-failure|never] [--stopped] [--for MS]
 //! workload  remove NAME [--force] [--for MS]
+//! workload  stop NAME [--for MS]
+//! workload  start NAME [--for MS]
 //! file      push DESTINATION PATH
 //! file      pull DESTINATION URL --size BYTES --sha256 HEX [--for MS]
 //! ```
@@ -34,16 +37,17 @@
 
 mod args;
 mod files;
+mod name;
 mod operator;
 mod value;
+mod workload;
 
 use std::io::Write;
 use std::time::{Duration, Instant};
 
 use orion::actions::{ActionCall, Outcome, Target, Update};
 use orion::records::RecordClass;
-use orion::topics::{FieldId, Next, SampleTime, Status, Subscriber, TopicDecl};
-use orion::workloads::{RestartPolicy, Workload, WorkloadState};
+use orion::topics::{Back, FieldId, Next, SampleTime, Status, Subscriber, TRUNCATED, TopicDecl};
 use orion::{Address, Error, Options, Orion, Patience};
 use orion_msg_records::NodeRecord;
 use orion_msg_topics::{Declare, Field, FieldType};
@@ -57,15 +61,18 @@ usage: orion [--address A] [--name N] [--timeout MS] [--key FILE] <concept> <ver
 
   node      show | peers | time | sync | forgive PEER | boards
             offer-time [--stratum N] [--for MS]   (this computer's clock, while it runs)
+  name      set NAME | clear | show   (the host name, NAME.local; not the node's name)
   resource  list [PREFIX] | show NAME
-  topic     read TOPIC | watch TOPIC [--count N] [--for MS]
+  topic     read TOPIC | watch TOPIC [--count N] [--for MS] [--back MS]
             publish TOPIC NAME:TYPE=VALUE... [--hold MS]
   action    run NAME [--node N | --resource R] [--args TEXT]
             [--deadline MS [--detached]] [--for MS]
             attach CALL [--for MS]
   workload  put NAME --kind K [--spec TEXT | --spec-file PATH] [--node N]
-            [--restart always|on-failure|never] [--for MS]
+            [--restart always|on-failure|never] [--stopped] [--for MS]
             remove NAME [--force] [--for MS]
+            stop NAME [--for MS]
+            start NAME [--for MS]
   file      push DESTINATION PATH
             pull DESTINATION URL --size BYTES --sha256 HEX [--for MS]
             fetch NAME PATH [--bound BYTES] [--give-up MS]   (goes on from what PATH holds)
@@ -157,7 +164,7 @@ fn command(words: &[String], out: &mut dyn Write) -> Done {
         ))?),
         None => None,
     };
-    let concept = args.word("a concept: node, resource, topic, action, workload or file")?;
+    let concept = args.word("a concept: node, name, resource, topic, action, workload or file")?;
     if concept == "help" {
         writeln!(out, "{USAGE}")?;
         return Ok(());
@@ -185,6 +192,9 @@ fn command(words: &[String], out: &mut dyn Write) -> Done {
         ("node", "sync") => node_sync,
         ("node", "forgive") => node_forgive,
         ("node", "boards") => node_boards,
+        ("name", "set") => name::set,
+        ("name", "clear") => name::clear,
+        ("name", "show") => name::show,
         ("resource", "list") => resource_list,
         ("resource", "show") => resource_show,
         ("topic", "read") => topic_read,
@@ -192,8 +202,10 @@ fn command(words: &[String], out: &mut dyn Write) -> Done {
         ("topic", "publish") => topic_publish,
         ("action", "run") => action_run,
         ("action", "attach") => action_attach,
-        ("workload", "put") => workload_put,
-        ("workload", "remove") => workload_remove,
+        ("workload", "put") => workload::put,
+        ("workload", "remove") => workload::remove,
+        ("workload", "stop") => workload::stop,
+        ("workload", "start") => workload::start,
         ("file", "push") => files::push,
         ("file", "pull") => files::pull,
         ("file", "fetch") => files::fetch,
@@ -452,8 +464,13 @@ fn topic_watch(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
     let topic = args.word("a topic")?;
     let count = args.number("--count")?.unwrap_or(u64::MAX);
     let wait = wait_option(args, 10_000)?;
+    // What was published up to this long before, first.
+    let back = Back {
+        within: Duration::from_millis(args.number("--back")?.unwrap_or(0)),
+        ..Back::default()
+    };
     args.done()?;
-    let mut subscriber = orion.subscribe(&topic)?;
+    let mut subscriber = orion.subscribe_back(&topic, &back)?;
     let deadline = Instant::now() + wait;
     let (mut seen, mut fields) = (0_u64, Vec::new());
     while seen < count {
@@ -472,6 +489,9 @@ fn topic_watch(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
                     writeln!(out, "({lost} samples were lost: this reader was too slow)")?
                 }
                 Next::Sample(sample) => {
+                    if sample.flags.has(TRUNCATED) {
+                        writeln!(out, "(some of what was asked for is no longer kept)")?;
+                    }
                     let named = fields.get(usize::from(sample.field.0));
                     let text = match named {
                         Some((name, ty, unit)) => line(name, *ty, unit, sample.payload),
@@ -657,98 +677,4 @@ fn action_attach(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
     let wait = wait_option(args, 30_000)?;
     args.done()?;
     follow(orion.attach(call)?, wait, out)
-}
-
-/// Prints where a workload is as it changes, until `done` says it is where it was wanted or
-/// `wait` has passed.
-fn track(
-    orion: &Orion,
-    name: &str,
-    wait: Duration,
-    out: &mut dyn Write,
-    done: impl Fn(WorkloadState) -> bool,
-) -> Done {
-    let deadline = Instant::now() + wait;
-    let mut last = None;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let next = orion
-            .workloads()
-            .wait(name, left, |tracked| Some(tracked.state) != last)?;
-        let Some(tracked) = next else {
-            writeln!(out, "{name} did not get there in time")?;
-            return Err(Failed::Unsuccessful);
-        };
-        let place = tracked
-            .node
-            .as_deref()
-            .map(|node| format!(" on {node}"))
-            .unwrap_or_default();
-        let why = if tracked.detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {}", tracked.detail)
-        };
-        writeln!(out, "{name} is {:?}{place}{why}", tracked.state)?;
-        if done(tracked.state) {
-            return Ok(());
-        }
-        if matches!(tracked.state, WorkloadState::Failed | WorkloadState::Lost) {
-            return Err(Failed::Unsuccessful);
-        }
-        last = Some(tracked.state);
-    }
-}
-
-fn workload_put(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
-    let name = args.word("a workload's name")?;
-    let kind = args
-        .option("--kind")?
-        .ok_or_else(|| Failed::Usage("missing --kind".into()))?;
-    let spec = match (args.option("--spec")?, args.option("--spec-file")?) {
-        (Some(_), Some(_)) => {
-            return Err(Failed::Usage(
-                "--spec and --spec-file are one or the other".into(),
-            ));
-        }
-        (Some(text), None) => text.into_bytes(),
-        (None, Some(path)) => {
-            std::fs::read(&path).map_err(|error| Failed::Usage(format!("{path}: {error}")))?
-        }
-        (None, None) => Vec::new(),
-    };
-    let node = args.option("--node")?;
-    let restart = match args.option("--restart")?.as_deref() {
-        None | Some("on-failure") => RestartPolicy::OnFailure,
-        Some("always") => RestartPolicy::Always,
-        Some("never") => RestartPolicy::Never,
-        Some(other) => {
-            return Err(Failed::Usage(format!(
-                "--restart is always, on-failure or never, not {other:?}"
-            )));
-        }
-    };
-    let wait = wait_option(args, 10_000)?;
-    args.done()?;
-    orion.workloads().put(&Workload {
-        name: &name,
-        kind: &kind,
-        spec: &spec,
-        node: node.as_deref(),
-        restart,
-    })?;
-    track(orion, &name, wait, out, |state| {
-        state == WorkloadState::Running
-    })
-}
-
-fn workload_remove(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
-    let name = args.word("a workload's name")?;
-    let force = args.flag("--force");
-    let wait = wait_option(args, 10_000)?;
-    args.done()?;
-    orion.workloads().remove(&name, force)?;
-    track(orion, &name, wait, out, |state| {
-        state == WorkloadState::Gone
-    })
 }

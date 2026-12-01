@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion_broker::{Broker, BrokerConfig};
 use orion_hello::Hello as HelloService;
@@ -17,6 +17,7 @@ use orion_keys::{Keys, KeysConfig, SharedKeys};
 use orion_msg_session::{Hello, Identify};
 use orion_scratch::Scratch;
 use orion_server::{Comm, Limits, Roles, Security};
+use orion_usable::Bound;
 use orion_wire::{Body, Bytes, INTERFACE_REVISION, encode_body, kind};
 use orion_ws::{WsCarrier, WsListener, WsOptions};
 
@@ -117,7 +118,7 @@ fn serve(listener: TcpListener, page: String, report: mpsc::Sender<String>) {
 /// new Firefox profile unpacks its built-in add-on there as `tmp-*.xpi`.
 /// Ends `child`'s process group, which `child` leads, and waits until it is empty. Ending only
 /// the process started would leave its others (Firefox's content processes) running after the
-/// test; they are not `child`'s to wait for, so their going is watched for, up to ten seconds.
+/// test; they are not `child`'s to wait for, so their going is watched for, up to ten seconds it could use.
 /// Whether it emptied.
 #[must_use]
 fn end_group(child: &mut Child) -> bool {
@@ -131,9 +132,11 @@ fn end_group(child: &mut Child) -> bool {
     };
     signal("-KILL");
     let _ = child.wait();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Ten seconds this process could use, not of the clock (orion-usable): a loaded machine
+    // is slow to end processes too.
+    let mut bound = orion_usable::Bound::new(Duration::from_secs(10));
     while signal("-0") {
-        if Instant::now() >= deadline {
+        if bound.over().is_some() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -234,12 +237,13 @@ fn a_browser_connects_and_exchanges_frames() {
         println!("no browser is installed: the browser test was not run");
         return;
     };
-    let result = reported.recv_timeout(Duration::from_secs(90));
+    // Ninety seconds the test could use, not of the clock (orion-usable).
+    let result = Bound::new(Duration::from_secs(90)).recv(&reported);
     assert!(
         end_group(&mut browser),
         "a process of the browser outlived it"
     );
-    let result = result.expect("the page reported within ninety seconds");
+    let result = result.unwrap_or_else(|over| panic!("the page did not report: {over}"));
     println!("the page reported: {result}");
     // Welcomed, then answered who the board is, over the subprotocol it asked for.
     assert_eq!(

@@ -148,6 +148,25 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `orion/state`, fetched from the comm core on `socket`, on a thread that may block.
+#[cfg(feature = "offers")]
+async fn state(socket: &Path) -> String {
+    use orion_connect::{Address, Client, Options, Session};
+    let socket = socket.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let session = Session::connect(&Address::Local(socket), "watcher", Options::default())
+            .expect("connect");
+        let files = orion_files::Files::new(&Client::new(session));
+        let mut into = std::io::Cursor::new(Vec::new());
+        files
+            .fetch("orion/state", &mut into, 0, |_, _| {})
+            .expect("orion/state");
+        String::from_utf8(into.into_inner()).expect("text")
+    })
+    .await
+    .expect("fetched")
+}
+
 async fn scenario() {
     sh("ip link set lo up");
     sh("ip link add ana type veth peer name anb");
@@ -209,6 +228,46 @@ async fn scenario() {
         Some("clock=unset"),
         "{said:?}"
     );
+    drop(core);
+    sleep(Duration::from_millis(300)).await;
+
+    // Names and services the image declares: `camera.local` beside `cam.local`, and a web
+    // page under the board's own name. A file others may write is skipped and said.
+    let dir = Scratch::new("announce-declared");
+    let declared = dir.path().join("mdns.d");
+    std::fs::create_dir(&declared).expect("mdns.d");
+    std::fs::write(
+        declared.join("camera.conf"),
+        "# the camera\nalias camera\nservice _http._tcp 5800 path=/\n",
+    )
+    .expect("camera.conf");
+    let open = declared.join("open.conf");
+    std::fs::write(&open, "alias other\n").expect("open.conf");
+    sh(&format!("chmod 666 {}", open.display()));
+    let more = format!("{only}mdns.declared = {}\n", declared.display());
+    let core = CommCore::start(settings(dir.path(), &more))
+        .await
+        .expect("start");
+    claimed(&core, "cam").await;
+    let host = answered(&question("camera.local", A)).await;
+    assert!(
+        host.answers
+            .iter()
+            .any(|r| r.data == Data::A([10, 79, 1, 1]))
+    );
+    let web = answered(&question("_http._tcp.local", PTR)).await;
+    assert_eq!(port(&web, "cam._http._tcp.local"), Some(5800));
+    assert_eq!(txt(&web, "cam._http._tcp.local"), ["path=/"]);
+    assert!(unanswered(&question("other.local", A)).await);
+    #[cfg(feature = "offers")]
+    {
+        let state = state(core.socket()).await;
+        assert!(state.contains("mdns: alias camera.local held"), "{state}");
+        assert!(
+            state.contains("open.conf: it may be written by others than root (mode 666); skipped"),
+            "{state}"
+        );
+    }
     drop(core);
     sleep(Duration::from_millis(300)).await;
 

@@ -25,9 +25,9 @@ const USER: Principal = Principal::Local {
 };
 
 /// The most that may wait for one subscriber, in these tests.
-const LIMIT: usize = 48 * 1024;
+pub(crate) const LIMIT: usize = 48 * 1024;
 
-fn run(test: impl Future<Output = ()>) {
+pub(crate) fn run(test: impl Future<Output = ()>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -37,7 +37,7 @@ fn run(test: impl Future<Output = ()>) {
 
 /// A comm core with the broker, the proxy for publishers without a ring, and the outbound
 /// part for subscribers without one. Every program in these tests is one of those.
-fn board() -> (MemConnector, Rc<Outbound>) {
+pub(crate) fn board() -> (MemConnector, Rc<Outbound>) {
     let node: orion_types::NodeName = "board".parse().expect("name");
     let comm = Comm::new(node.clone(), Security::Off, None, Limits::default());
     let anyone = Policy::new(Admits::ANYONE).without_grant();
@@ -64,14 +64,14 @@ fn board() -> (MemConnector, Rc<Outbound>) {
 /// One sample as a subscriber got it: field, number, whether it was a key.
 type Got = (u16, u32, bool);
 
-struct Client {
+pub(crate) struct Client {
     connection: MemConnection,
     buf: Vec<u8>,
     seq: u16,
 }
 
 impl Client {
-    async fn open(board: &MemConnector) -> Self {
+    pub(crate) async fn open(board: &MemConnector) -> Self {
         let mut client = Self {
             connection: board.connect_without_descriptors(USER),
             buf: vec![0; 64 * 1024],
@@ -92,7 +92,7 @@ impl Client {
         client
     }
 
-    async fn send<B: Body>(&mut self, body: &B) -> u16 {
+    pub(crate) async fn send<B: Body>(&mut self, body: &B) -> u16 {
         self.seq += 1;
         let mut out = vec![0_u8; 8 * 1024];
         let len = encode_body(body, self.seq, &mut out).expect("encode");
@@ -101,7 +101,7 @@ impl Client {
     }
 
     /// The next frame that is not a heartbeat: its kind and payload.
-    async fn next(&mut self) -> (u8, Vec<u8>) {
+    pub(crate) async fn next(&mut self) -> (u8, Vec<u8>) {
         loop {
             let mut fds = FdSet::default();
             let len = self
@@ -118,7 +118,7 @@ impl Client {
     }
 
     /// Declares `counter` with two fields and returns its handle.
-    async fn declare(&mut self) -> u32 {
+    pub(crate) async fn declare(&mut self) -> u32 {
         let fields = [
             Field {
                 name: "video",
@@ -165,6 +165,11 @@ impl Client {
             request: Bytes(&[]),
             max_held: 0,
             max_hold_ms: 0,
+            back_ms: 0,
+            count: 0,
+            after: orion_types::SampleTime::ZERO,
+            after_n: 0,
+            boot: 0,
         })
         .await;
         loop {

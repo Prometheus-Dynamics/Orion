@@ -157,10 +157,13 @@ fn said(output: &Output) -> String {
 #[test]
 fn it_says_what_it_is_and_is_its_own_helpers() {
     let version = Command::new(BINARY).arg("--version").output().expect("run");
-    assert!(
-        said(&version).starts_with("orion-recovery "),
-        "{}",
-        said(&version)
+    assert_eq!(
+        said(&version),
+        format!(
+            "orion-recovery {} (rev {})\n",
+            env!("CARGO_PKG_VERSION"),
+            orion_comm_app::REV
+        )
     );
     // A helper asked for with nothing to do says why and does not go on to be a comm core.
     let helper = Command::new(BINARY)

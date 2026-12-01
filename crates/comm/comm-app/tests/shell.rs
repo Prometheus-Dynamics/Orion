@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use orion::shell::{Event, Terminal};
-use orion_comm_app::{CommSettings, RecoverWith, Started, start_or_recover};
+use orion_comm_app::{CommCore, CommSettings, RecoverWith, Started, start_or_recover};
 use orion_config::{ConfigError, Source};
 use orion_scratch::Scratch;
 
@@ -60,15 +60,19 @@ fn run(test: impl Future<Output = ()>) {
     tokio::task::LocalSet::new().block_on(&runtime, test);
 }
 
-/// Runs `command` in a shell on the board at `socket`, as this account, writing `input`
+/// The board's socket, as a tool names it.
+fn local(socket: &Path) -> orion::Address {
+    socket.display().to_string().parse().expect("address")
+}
+
+/// Runs `command` in a shell on the board at `address`, as this account, writing `input`
 /// first: its output, its errors and its exit code.
 async fn shell(
-    socket: &Path,
+    address: orion::Address,
     command: &'static str,
     terminal: Option<Terminal>,
     input: &'static [u8],
 ) -> (String, String, u32) {
-    let address: orion::Address = socket.display().to_string().parse().expect("address");
     tokio::task::spawn_blocking(move || {
         let began = Instant::now();
         let orion = loop {
@@ -134,8 +138,13 @@ fn a_tool_gets_a_shell_on_the_board_and_in_recovery() {
         // Up as told: a command with its output, errors and code, input and its end.
         let started = start_or_recover(settings(&dir, &good), with()).await;
         assert!(matches!(started, Started::Core(_)), "{started:?}");
-        let (out, errors, code) =
-            shell(&socket, "cat; echo bad >&2; exit 4", None, b"typed\n").await;
+        let (out, errors, code) = shell(
+            local(&socket),
+            "cat; echo bad >&2; exit 4",
+            None,
+            b"typed\n",
+        )
+        .await;
         assert_eq!(
             (out.as_str(), errors.as_str(), code),
             ("typed\n", "bad\n", 4)
@@ -147,7 +156,7 @@ fn a_tool_gets_a_shell_on_the_board_and_in_recovery() {
             rows: 30,
         };
         let (out, _, code) = shell(
-            &socket,
+            local(&socket),
             "read line; echo got:$line; stty size",
             Some(terminal.clone()),
             b"abc\n",
@@ -185,8 +194,38 @@ fn a_tool_gets_a_shell_on_the_board_and_in_recovery() {
         // In recovery, on the socket of the last good start: a shell still.
         let started = start_or_recover(settings(&dir, "node.name board\n[[[\n"), with()).await;
         assert!(matches!(started, Started::Recovery(_)), "{started:?}");
-        let (out, _, code) = shell(&socket, "echo in recovery", None, b"").await;
+        let (out, _, code) = shell(local(&socket), "echo in recovery", None, b"").await;
         assert_eq!((out.as_str(), code), ("in recovery\n", 0));
         drop(started);
+    });
+}
+
+/// With security off the board is open over the network as it is on its socket: a tool with
+/// no key opens a shell there, on a terminal, runs a command and gets its exit code.
+#[test]
+fn with_security_off_a_tool_with_no_key_gets_a_shell_over_the_network() {
+    run(async {
+        let dir = temp("off");
+        std::fs::write(dir.join("security"), "off\ngeneration 1\n").expect("security record");
+        let text = format!(
+            "node.name = board\nsocket = {0}/board.sock\nstate.dir = {0}/state\n\
+             ssh.helper = {1}\npeer.listen = 127.0.0.1:0\n",
+            dir.display(),
+            helper().display(),
+        );
+        let core = CommCore::start(settings(&dir, &text).expect("settings"))
+            .await
+            .expect("starts");
+        let addr = core.peer_addr().expect("listening");
+        let address = format!("orion+tcp://{addr}").parse().expect("address");
+        let terminal = Terminal {
+            term: "xterm".into(),
+            cols: 80,
+            rows: 24,
+        };
+        let (out, _, code) = shell(address, "echo on:$(tty); exit 7", Some(terminal), b"").await;
+        assert!(out.contains("on:/dev/pts/"), "{out:?}");
+        assert_eq!(code, 7, "{out:?}");
+        drop(core);
     });
 }

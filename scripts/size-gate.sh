@@ -41,11 +41,23 @@
 # everything is built and measured, each result is checked against its record (a
 # difference fails: the key missed an input), and liborion_c.so is built a second time from a
 # copy of the source at another path and must come out byte for byte the same. The gate here
-# makes no full measurement of its own for a day gone by: it must end within a minute at any
-# load (the one-minute rule, 2026-11-24), and CI makes one on every push.
+# measures a key it has not measured before, but does not measure again one it has: CI makes
+# that full measurement on every push.
+#
+# CI only, where a key is new: by hand alone. The gate no longer asks for it (I150). It was
+# asked for while the gate had to end within a minute (2026-11-24 to 2026-11-29), and a new
+# key's shipped-profile fat-LTO links take 360 to 420 CPU-s; I105b's size break was then first
+# seen on CI. With SIZE_GATE_CI_ONLY=1 and any build's key unmeasured, nothing is built here.
+# The lane says `not-run(ci-only:N-of-M-size-keys-new)`; CI, which builds every one on every
+# push, measures them, and scripts/release-check.sh takes that not-run only where CI's size
+# gate passed on that commit.
 set -euo pipefail
 # Never incremental, whatever the caller set: the bytes measured are of a build made whole, as it ships.
 export CARGO_INCREMENTAL=0
+# The revision a build says (`ORION_REV`, docs/release.md), fixed: the commit changes with no
+# change to the source a key reads, and a key must make the same bytes. Forty zeros are as long
+# as a real one, so a size here is a stamped build's.
+export ORION_REV=0000000000000000000000000000000000000000
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Bytes. Each is what was measured when it was last set, and a small margin: 20-30 KB, rounded
@@ -56,12 +68,77 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6635000
-CAPI_HOST=745000
+ORION_HOST=6694000
+CAPI_HOST=766000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
 # limit, less than the 4,000 rule: raised by 5,000 with it.
+# Raised at I106 for gap 4, history for a subscriber, 2026-11-30 (docs/prs/I106.md has the
+# bloat table): orion for this machine 6,641,352 measured, +8,688 over I95 after cuts of
+# 6,336 (subscribe out of line, the board's window path cold, the boot a u64 read without a
+# OnceLock); limit 6,635,000 to 6,642,000, granted exactly, under the 4,000 rule. By crate
+# (.text): orion_topics +6.0 KB (subscribe moved there from orion: -4.1 KB), orion_ctl +3.3 KB
+# (client calls inlined into topic read and watch), orion_outbound +1.3 KB (the plan),
+# shm_ring +0.9 KB (a second Reader::next). liborion_c.so 745,216, +2,528: 745,000 to 746,000.
+# Raised at I107 for gap 5, more of the board's vital signs, 2026-11-30 (docs/prs/I107.md has
+# the table): orion for this machine 6,645,632 measured, +7,096 over I151 after cuts of 9,280
+# (a sort over (number, path) monomorphized: -6,928; thermal zones tried by number, not
+# listed: -2,032; value packing and borrowed names: -320); limit 6,642,000 to 6,646,000,
+# granted. orion for aarch64 5,590,712, +3,896: 5,590,000 to 5,591,000, granted. Measured and
+# not kept: sensors named by number only, -896, which left this machine over its limit anyway.
+# Raised at I152 for history in the C client, 2026-11-30 (docs/prs/I152.md): liborion_c.so
+# 746,304 measured, +1,056 over I108: orion_subscribe_back 697 B (orion_subscribe now calls
+# it, one facade call linked, not two), orion_cursor 364 B (its panic guard), orion_flags
+# and three more exported names. Nothing duplicated to cut; 746,000 to 747,000, granted.
+# Raised at I153 for history on the board's socket the same as across the network, 2026-11-30
+# (docs/prs/I153.md): liborion_c.so 750,232 measured, +3,928 over I152: the planner the comm
+# core uses, now in orion-backfill and in the library too (plan 1,134 B unstripped, its
+# marking and reading 308 B, Vec growth, unwind tables). Cut first: plan made non-generic, so
+# it is compiled once and not in each crate that calls it, which left orion -704 and the
+# board's file -2,560 under I152. 747,000 to 751,000, granted; orion's limits unchanged.
+# Raised at I156 for gap 3, one number for "something changed", 2026-12-01 (docs/prs/I156.md):
+# orion for this machine 6,647,112 measured, +1,416 over I155 (I155 left 304 B): the topic
+# orion.records declared, its two fields published, and one warning when it cannot be
+# declared, all inlined into node logic's run loop. Kept: the warning (about 300 B), as a
+# revision missing unsaid is worse. 6,646,000 to 6,648,000, granted; the board's file,
+# 5,588,608 (+1,096), and the library are under their limits, unchanged.
+# Raised at I158 for a leak fix, 2026-12-01 (docs/prs/I158.md): C frees Rust Subscribers,
+# which now end their subscriptions. liborion_c.so 752,384 measured, +1,888 over I156; table
+# +1,742 B: Unsubscribe's send and encoding about 770 B, drop_subscriber 176, Drop 118,
+# unwind tables 480. Not cut: the only cut encoded it as TopicWithdraw, which does not fit
+# and couples two messages. 751,000 to 753,000, granted; orion's limits unchanged.
+# Raised at I163 for names and services the image declares (mDNS aliases), 2026-12-01
+# (docs/prs/I163.md): orion for this machine 6,662,240 measured, +22,528 over I164 after cuts
+# of 7,792 (no sort of paths or of names: a String sort is its own too, so files go in by a
+# binary-search insert; one place that formats a line's error; the §8.2 keying shared by the
+# board's name and its aliases). By symbol (unstripped): the declared files' reader 4.8 KB,
+# the aliases' claims 4.5 KB (alias_heard 2.2, poll_aliases 1.1, probe_alias, ask,
+# host_records), unwinding 4.6 KB, the comm core's start 3.2 KB (orion/state lines for each
+# alias, which are kept: "not held" must be seen without the log), the responder's run loop
+# 1.6 KB, the setting 1.0 KB. 6,648,000 to 6,667,000, granted, at the 4,000 rule. orion for
+# aarch64 5,608,296, +16,448 over I164 (.text +12,416, .eh_frame +2,304, .gcc_except_table
+# +1,752, .data.rel.ro +1,080, .eh_frame_hdr +608): 5,596,000 to 5,613,000, granted.
+# Raised at I162 for the board's host name, set over a session, 2026-12-01 (docs/prs/I162.md):
+# orion for this machine 6,688,944 measured, +26,704 over I163: the comm core's host name
+# service (the file kept, the uid list, orion/state's line), the responder's rename and kept
+# alias, the login helper's question, and the client and tool. Nothing cut: it is all new.
+# 6,667,000 to 6,693,000 at the 4,000 rule. orion for aarch64 5,626,152, +17,856 over I163
+# (.text +13,376, .eh_frame +2,472, .gcc_except_table +1,728, .data.rel.ro +1,096,
+# .eh_frame_hdr +768, .data +120, .relro_padding -1,352): 5,613,000 to 5,631,000.
+# liborion_c.so 753,544, +1,160 (the client's node handler hears HOST_NAME): 753,000 to
+# 758,000.
+# Raised at I167 for the source revision a build says, 2026-12-01 (docs/prs/I167.md): orion
+# for this machine 6,689,024 measured with ORION_REV at forty zeros, +80 over I162 (the
+# revision, its line in orion/version, the --version words): 6,693,000 to 6,694,000, granted,
+# at the 4,000 rule. aarch64 5,626,168 (+16) and liborion_c.so (+0) stay within theirs.
+# Raised at I170 for the host name from C, 2026-12-01 (docs/prs/I170.md): liborion_c.so
+# 761,160 measured, +7,616 over I169: orion_host_name and orion_set_host_name, and the
+# client's ask and set they now link. By symbol (unstripped): orion_set_host_name 594 B,
+# orion::node::host_name 569, orion_host_name 482, the answer's closure 383, fill 326,
+# answered 212, checked 145; no item over 2 KB to cut. By section: .text +4,192, .eh_frame
+# +1,596, .rela.dyn +720, alignment padding +1,320. 758,000 to 766,000, granted, at the 4,000
+# rule. orion, its board file and orion-recovery stay within theirs.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,
@@ -116,6 +193,13 @@ CAPI_HOST=745000
 # Orion for a board at I100, gap 6: 5,573,144 bytes, +30,440 over I99 after a cut of 6,344;
 # the limit raised from 5,550,000 to 5,590,000 for gap 6, I95 and gap 5, with a margin. Gap 4
 # brings its own raise (docs/prs/I100.md).
+# Orion for a board at I164 (the shm pins moved to 07d6f06b, their source byte for byte the
+# same): 5,591,848, +5,504 over I161's 5,586,344, measured again fresh to the same bytes. Only
+# 824 of it is in sections (.text +896, .gcc_except_table +832, .eh_frame +408, .eh_frame_hdr
+# +96, .relro_padding -1,408); the other 4,680 is the segments' alignment in the file. The rev
+# is in the crates' identity, as at I88, and the link came out differently: orion for this
+# machine went 848 smaller. The limit raised from 5,591,000 to 5,596,000, 4,152 above the
+# measurement, by the 4,000-byte rule above.
 # Ruled by the user, 2026-11-23: the separate orion-recovery binary is kept. It stays built and
 # its tests stay in the gate; nothing is cut from it and it is not built with abort. Its size
 # for a board is held to its limit by `--release` (I93), which a release must pass
@@ -132,7 +216,7 @@ CAPI_HOST=745000
 # change to code it shares with orion. It is still built and held to its limit here on every
 # change for this machine, its tests run in the gate, and a release measures it for a board.
 BOARDS=(
-    "aarch64-unknown-linux-musl     2770000          5590000   every     release"
+    "aarch64-unknown-linux-musl     2770000          5631000   every     release"
     "armv7-unknown-linux-musleabihf 2810000          5350000   release"
     "riscv64gc-unknown-linux-musl   3040000          5690000   release"
 )
@@ -170,6 +254,16 @@ against() {
     fi
 }
 
+# new_keys <store> <key>...: how many of the keys have no record in the store.
+new_keys() {
+    local store="$1" key count=0
+    shift
+    for key in "$@"; do
+        [ -f "$store/$key" ] || count=$((count + 1))
+    done
+    echo "$count"
+}
+
 # reused <entry> <label> <limit>: a recorded measurement held to today's limit.
 reused() {
     local entry="$1" label="$2" limit="$3" key="${1##*/}"
@@ -187,16 +281,66 @@ if [ "${1:-}" = "--self-test" ]; then
     git ls-files -z --cached --others --exclude-standard | tar -c --null -T - -f - | tar -x -C "$work/src" -f -
     git -C "$work/src" init -q
     builds=(r:orion-recovery-bin:host o:orion-bin:host c:orion-capi:host a:orion-bin:aarch64-unknown-linux-musl v:orion-bin:armv7-unknown-linux-musleabihf)
-    keys() { env "$@" scripts/size-key.py "$work/src" "${builds[@]}" | tr '\n' ' '; }
-    here=$(scripts/size-key.py . "${builds[@]}" | tr '\n' ' ')
-    base=$(keys)
+    # Each case on a copy of its own, all at once: a key is a second or more of cargo metadata
+    # and hashing, one after another they were most of this test's minute, and a key does not
+    # depend on where the source is (the first check below).
+    # case <name> <what> <expected: which of r o c a v change> <file|-> <text|-> [env...]:
+    # <file> gets <text> appended (made, if new), then the keys are taken with [env...].
+    cases=()
+    case_() {
+        local name="$1" file="$4" text="$5" dir="$work/case-$1"
+        cases+=("$1|$2|$3")
+        shift 5
+        cp -a "$work/src" "$dir"
+        [ "$file" = - ] || echo "$text" >> "$dir/$file"
+        (env "$@" scripts/size-key.py "$dir" "${builds[@]}" | tr '\n' ' ' > "$work/$name.keys") &
+        pids+=("$!")
+    }
+    pids=()
+    (scripts/size-key.py . "${builds[@]}" | tr '\n' ' ' > "$work/here.keys") &
+    pids+=("$!")
+    (scripts/size-key.py "$work/src" "${builds[@]}" | tr '\n' ' ' > "$work/base.keys") &
+    pids+=("$!")
+    case_ core "crates/core/check/src/lib.rs" rocav crates/core/check/src/lib.rs "// planted"
+    case_ node "crates/node/node-app/src/lib.rs" oav crates/node/node-app/src/lib.rs "// planted"
+    case_ recovery "crates/bins/orion-recovery/Cargo.toml" r crates/bins/orion-recovery/Cargo.toml "# planted"
+    case_ capi "crates/client/capi/src/lib.rs" c crates/client/capi/src/lib.rs "// planted"
+    case_ lock "Cargo.lock" rocav Cargo.lock "# planted"
+    case_ manifest "Cargo.toml" rocav Cargo.toml "# planted"
+    case_ config ".cargo/config.toml" rocav .cargo/config.toml "# planted"
+    case_ toolchain-file "rust-toolchain.toml" rocav rust-toolchain.toml "# planted"
+    case_ key-script "scripts/size-key.py" rocav scripts/size-key.py "# planted"
+    case_ gate-script "scripts/size-gate.sh" rocav scripts/size-gate.sh "# planted"
+    case_ zigcc "scripts/zigcc/aarch64-unknown-linux-musl" a scripts/zigcc/aarch64-unknown-linux-musl "# planted"
+    case_ notes "docs/lock.md" "" docs/lock.md "planted"
+    case_ todo "TODO.md" "" TODO.md "planted"
+    # An untracked new file in a crate counts; one in docs does not.
+    case_ new-file "a new file in a crate" rocav crates/core/wire/src/planted.rs "// new"
+    case_ new-doc "a new file in the notes" "" docs/planted.md "new"
+    case_ rustflags "RUSTFLAGS" rocav - - RUSTFLAGS=-Cdebuginfo=1
+    case_ profile "a profile set from the environment" rocav - - CARGO_PROFILE_SERVICE_OPT_LEVEL=s
+    case_ board-cc "a board's C compiler" rocav - - CC_aarch64_unknown_linux_musl=/usr/bin/false
+    # Another toolchain: a rustc first on PATH that runs the pin's but says another version, so
+    # the case needs no toolchain but the pin (CI installs no other) and no network.
+    mkdir "$work/other-rustc"
+    printf '#!/bin/sh\nPATH="%s"\nif [ "$1" = -vV ]; then rustc -vV; echo "planted: another toolchain"; exit; fi\nexec rustc "$@"\n' "$PATH" > "$work/other-rustc/rustc"
+    chmod +x "$work/other-rustc/rustc"
+    case_ toolchain "the toolchain" rocav - - PATH="$work/other-rustc:$PATH"
+    case_ target-dir "CARGO_TARGET_DIR" "" - - CARGO_TARGET_DIR=/elsewhere
+    # The same Cargo home at another path: a shipped build writes its path out.
+    ln -s "${CARGO_HOME:-$HOME/.cargo}" "$work/other-home"
+    case_ cargo-home "the Cargo home at another path" "" - - CARGO_HOME="$work/other-home"
+    for pid in "${pids[@]}"; do
+        wait "$pid" || fail "a key could not be taken (scripts/size-key.py failed)"
+    done
+    here=$(cat "$work/here.keys")
+    base=$(cat "$work/base.keys")
+    [ -n "$base" ] || fail "no keys at all"
     [ "$here" = "$base" ] || fail "a copy at another path has other keys"
     key_of() { echo "$1" | tr ' ' '\n' | grep -A1 -x "$2" | tail -1; }
-    # changed <what> <expected: which of r o c a v change> [env...]: a planted change to one input.
-    changed() {
-        local what="$1" expect="$2" now b
-        shift 2
-        now=$(keys "$@")
+    for entry in "${cases[@]}"; do
+        IFS='|' read -r name what expect <<< "$entry"
+        now=$(cat "$work/$name.keys")
         for b in r o c a v; do
             if [ "$(key_of "$base" "$b")" != "$(key_of "$now" "$b")" ]; then
                 [[ "$expect" == *"$b"* ]] || fail "$what changed the key of $b"
@@ -204,37 +348,18 @@ if [ "${1:-}" = "--self-test" ]; then
                 [[ "$expect" != *"$b"* ]] || fail "$what left the key of $b as it was"
             fi
         done
-    }
-    plant() { command cp -f "$work/src/$1" "$work/kept" && echo "$2" >> "$work/src/$1"; }
-    unplant() { command cp -f "$work/kept" "$work/src/$1"; }
-    for planted in \
-        "crates/core/check/src/lib.rs|// planted|rocav" \
-        "crates/node/node-app/src/lib.rs|// planted|oav" \
-        "crates/bins/orion-recovery/Cargo.toml|# planted|r" \
-        "crates/client/capi/src/lib.rs|// planted|c" \
-        "Cargo.lock|# planted|rocav" \
-        "Cargo.toml|# planted|rocav" \
-        ".cargo/config.toml|# planted|rocav" \
-        "rust-toolchain.toml|# planted|rocav" \
-        "scripts/size-key.py|# planted|rocav" \
-        "scripts/size-gate.sh|# planted|rocav" \
-        "scripts/zigcc/aarch64-unknown-linux-musl|# planted|a" \
-        "docs/lock.md|planted|" \
-        "TODO.md|planted|"; do
-        IFS='|' read -r file text expect <<< "$planted"
-        plant "$file" "$text"
-        changed "$file" "$expect"
-        unplant "$file"
     done
-    # An untracked new file in a crate counts; one in docs does not.
-    echo "// new" > "$work/src/crates/core/wire/src/planted.rs"
-    changed "a new file in a crate" rocav
-    rm "$work/src/crates/core/wire/src/planted.rs"
-    changed "RUSTFLAGS" rocav RUSTFLAGS=-Cdebuginfo=1
-    changed "a profile set from the environment" rocav CARGO_PROFILE_SERVICE_OPT_LEVEL=s
-    changed "a board's C compiler" rocav CC_aarch64_unknown_linux_musl=/usr/bin/false
-    changed "the toolchain" rocav RUSTUP_TOOLCHAIN=stable
-    changed "CARGO_TARGET_DIR" "" CARGO_TARGET_DIR=/elsewhere
+    # Where the whole gate builds: a core change makes keys new, and goes to CI; a change to
+    # the notes makes none, and runs here.
+    where="$work/where" && mkdir -p "$where"
+    for b in r o c a v; do : > "$where/$(key_of "$base" "$b")"; done
+    values() { local b; for b in r o c a v; do key_of "$1" "$b"; done; }
+    # shellcheck disable=SC2046
+    [ "$(new_keys "$where" $(values "$base"))" = 0 ] || fail "keys all measured count as new"
+    # shellcheck disable=SC2046
+    [ "$(new_keys "$where" $(values "$(cat "$work/core.keys")"))" = 5 ] || fail "a core change does not make every key new (CI only)"
+    # shellcheck disable=SC2046
+    [ "$(new_keys "$where" $(values "$(cat "$work/notes.keys")"))" = 0 ] || fail "a change to the notes makes a key new (it must run here)"
     # The reuse: a record held to today's limit, a planted size regression red, a key that
     # made other bytes red.
     store="$work/store" && mkdir -p "$store"
@@ -306,10 +431,11 @@ build() {
         fi
         if [ -n "$target" ]; then
             CARGO_TARGET_DIR="$dir" cargo build --quiet --locked --profile service \
-                --target "$target" -p "$package" || exit 1
+                --target "$target" "$(scripts/shipped-remap.sh "$target")" -p "$package" || exit 1
             file="$dir/$target/service/$file"
         else
-            CARGO_TARGET_DIR="$dir" cargo build --quiet --profile service -p "$package" || exit 1
+            CARGO_TARGET_DIR="$dir" cargo build --quiet --profile service \
+                "$(scripts/shipped-remap.sh)" -p "$package" || exit 1
             file="$dir/service/$file"
         fi
         size=$(stat -c %s "$file")
@@ -413,6 +539,26 @@ for p in "${plans[@]}"; do
     fi
 done
 
+if [ "${SIZE_GATE_CI_ONLY:-0}" = 1 ] && [ "$measure" = 0 ]; then
+    plan_keys=()
+    for p in "${plans[@]}"; do
+        plan_keys+=("${keys[${p%%|*}]}")
+    done
+    new=$(new_keys "$store" "${plan_keys[@]}")
+    if [ "$new" -gt 0 ]; then
+        why="ci-only:$new-of-${#plans[@]}-size-keys-new"
+        echo "    not built here: $new of ${#plans[@]} size keys new; CI builds and measures them ($why)"
+        if [ -n "${GATE_LANE_STATE_DIR:-}" ]; then
+            echo "not-run($why)" > "$GATE_LANE_STATE_DIR/size.status"
+        fi
+        if [ -n "$self_test" ]; then
+            wait "$self_test" || failures=$((failures + 1))
+            sed 's/^/    /' "$results/self-test"
+        fi
+        exit $((failures > 0))
+    fi
+fi
+
 for p in "${plans[@]}"; do
     IFS='|' read -r name package file label limit target <<< "$p"
     build "${keys[$name]}" "$name" "$package" "$file" "$label" "$limit" "$target"
@@ -431,21 +577,29 @@ if [ -n "$self_test" ]; then
     sed 's/^/    /' "$results/self-test"
 fi
 
-# A full measurement: liborion_c.so again, from a copy of the source at another path, byte for
-# byte the same; then the time of this one, if all passed.
+# A full measurement: liborion_c.so again, from a copy of the source at another path and with
+# a copy of the Cargo home at another path, byte for byte the same (scripts/shipped-remap.sh
+# writes the home's path out of it); then the time of this one, if all passed.
 if [ "$measure" = 1 ]; then
     copy="$lanes/path-check"
     mkdir -p "$copy/src"
     git ls-files -z --cached --others --exclude-standard \
         | rsync -a --delete --from0 --files-from=- ./ "$copy/src/"
-    if (cd "$copy/src" && CARGO_TARGET_DIR="$copy/target" cargo build --quiet --profile service -p orion-capi); then
+    rm -rf "$copy/home"
+    mkdir "$copy/home"
+    for part in registry git config.toml; do
+        [ ! -e "${CARGO_HOME:-$HOME/.cargo}/$part" ] || cp -a --reflink=auto "${CARGO_HOME:-$HOME/.cargo}/$part" "$copy/home/"
+    done
+    if (cd "$copy/src" && export CARGO_HOME="$copy/home" CARGO_NET_OFFLINE=true &&
+        CARGO_TARGET_DIR="$copy/target" cargo build --quiet --profile service \
+            "$(scripts/shipped-remap.sh)" -p orion-capi); then
         if [ ! -f "$copy/target/service/liborion_c.so" ] || [ ! -f "$lanes/capi-host/service/liborion_c.so" ]; then
             echo "    FAIL: the path check has no liborion_c.so to compare at $copy/target/service or $lanes/capi-host/service"
             failures=$((failures + 1))
         elif cmp -s "$copy/target/service/liborion_c.so" "$lanes/capi-host/service/liborion_c.so"; then
-            echo "    liborion_c.so from a copy at another path: the same bytes"
+            echo "    liborion_c.so from a copy at another path, with a Cargo home at another path: the same bytes"
         else
-            echo "    FAIL: liborion_c.so built at another path has other bytes; a key measured in one worktree would not hold in another"
+            echo "    FAIL: liborion_c.so built at another path, with a Cargo home at another path, has other bytes; a key measured in one worktree or with one home would not hold in another"
             scripts/elf-diff.py "$lanes/capi-host/service/liborion_c.so" "$copy/target/service/liborion_c.so" || true
             failures=$((failures + 1))
         fi

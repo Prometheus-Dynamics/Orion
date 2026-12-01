@@ -5,6 +5,8 @@
 mod based_on;
 #[path = "board.rs"]
 mod board;
+#[path = "host_name.rs"]
+mod host_name;
 #[path = "linking.rs"]
 mod linking;
 #[path = "modes.rs"]

@@ -52,6 +52,7 @@ fn opened(rig: &mut TopicRig, declare: &Sent, handle: u32) {
         handle,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
 }
 
@@ -296,6 +297,7 @@ fn scatter_gather_parts_and_in_place_bytes_match_wire_format_with_zero_allocs() 
         handle: 77,
         shared_memory: false,
         ring_bytes: 8192,
+        boot: 0,
     });
 
     let header = [0xA5_u8; 40];
@@ -419,6 +421,7 @@ fn publish_slices_and_iter_len_gather_strided_slices_zero_alloc() {
         handle: 88,
         shared_memory: false,
         ring_bytes: 0,
+        boot: 0,
     });
 
     // 4 rows of 16 bytes inside a stride-32 source buffer (simulating a sub-window crop).

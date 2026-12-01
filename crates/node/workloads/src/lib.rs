@@ -16,6 +16,7 @@
 //! | Gone | It ended and is not started again. The record stays until it is removed |
 //! | Failed | It failed. With a restart due it is started again then; otherwise it stays |
 //! | Lost | Its executor went away, so nobody knows |
+//! | Stopped | It is kept and is not to run: nothing runs it, and nothing starts it |
 //!
 //! The rules that are not in the table:
 //!
@@ -31,6 +32,9 @@
 //!   executor, it did not fail.
 //! - Putting a workload that is already here with the same content changes nothing. With
 //!   other content, the run is stopped and started again with the new.
+//! - A stopped workload is never started: not when an executor comes, not by its restart
+//!   policy. Put stopped while it runs, its run is asked to stop, and it is `Stopped` once the
+//!   run is gone. A run of it an executor has is stopped. Put again not stopped, it starts.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
@@ -292,7 +296,10 @@ impl Tracker {
         tracked.running_since = None;
         tracked.stopping_since = None;
         tracked.killed = false;
-        if let Some(why) = self.held.get(name).cloned() {
+        if tracked.workload.stopped {
+            // Kept, and not to run.
+            self.set(name, tracked, WorkloadState::Stopped, "");
+        } else if let Some(why) = self.held.get(name).cloned() {
             // Something it needs is not there yet. It waits, and says for what.
             self.set(name, tracked, WorkloadState::Pending, &why);
         } else if self.executors.contains(&tracked.workload.kind) {
@@ -339,7 +346,7 @@ impl Tracker {
             self.dropped(name, detail);
             return false;
         }
-        if std::mem::take(&mut tracked.replace) {
+        if std::mem::take(&mut tracked.replace) || tracked.workload.stopped {
             tracked.attempts = 0;
             self.settle(name, tracked);
             return true;
@@ -408,6 +415,8 @@ impl Tracker {
             self.set(name, tracked, WorkloadState::Stopping, detail);
         } else if !tracked.wanted {
             self.stop(name, tracked, "removed", now);
+        } else if tracked.workload.stopped {
+            self.stop(name, tracked, "stopped", now);
         } else if tracked.replace {
             self.stop(name, tracked, "stopping to start with new content", now);
         } else {
@@ -495,12 +504,12 @@ impl Tracker {
                 // again when it is gone.
                 tracked.replace = true;
                 if tracked.state != WorkloadState::Lost {
-                    self.stop(
-                        &name,
-                        &mut tracked,
-                        "stopping to start with new content",
-                        now,
-                    );
+                    let why = if tracked.workload.stopped {
+                        "stopped"
+                    } else {
+                        "stopping to start with new content"
+                    };
+                    self.stop(&name, &mut tracked, why, now);
                 }
             }
         }

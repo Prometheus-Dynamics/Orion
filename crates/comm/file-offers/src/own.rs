@@ -46,6 +46,21 @@ pub trait OwnFiles {
     /// `ready` when they are made; until then, every fetch of it waits.
     fn read(&mut self, name: &str, sessions: &Sessions, ready: Ready) -> Reading;
 
+    /// As [`OwnFiles::read`], for a reader that is a program on this board (`local`), or one
+    /// elsewhere. Only a file [`OwnFiles::by_reader`] names is read this way; the rest are
+    /// the same for all.
+    fn read_by(&mut self, name: &str, sessions: &Sessions, _local: bool, ready: Ready) -> Reading {
+        self.read(name, sessions, ready)
+    }
+
+    /// Whether `name` says to a reader on this board what it does not say to one elsewhere,
+    /// as what means something only here (the interface a link-local address was heard on):
+    /// it is made, and its bytes held, for each apart, and never handed from one to the other.
+    /// It must be made at once ([`Reading::Now`]).
+    fn by_reader(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Whether `name` is read to follow something that changes: then every fetch of it from
     /// the start makes it again, where another file's bytes hold for [`SNAPSHOT_MS`]. A
     /// fetch that goes on from where one broke off is given the bytes that one began with,
@@ -211,16 +226,22 @@ impl Own {
             .map(|made| (made.bytes.clone(), made.digest))
     }
 
-    /// Keeps `bytes` as `name`'s, cut at its bound.
-    fn keep(&mut self, name: &str, mut bytes: Vec<u8>, now_ms: u64) -> (Rc<[u8]>, [u8; 32]) {
+    /// Keeps `bytes` as `name`'s, cut at its bound, held as `kept_as`.
+    fn keep(
+        &mut self,
+        name: &str,
+        kept_as: &str,
+        mut bytes: Vec<u8>,
+        now_ms: u64,
+    ) -> (Rc<[u8]>, [u8; 32]) {
         if let Some(bound) = self.bound(name) {
             bytes.truncate(usize::try_from(bound).unwrap_or(usize::MAX));
         }
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let bytes: Rc<[u8]> = bytes.into();
-        self.snapshots.retain(|snapshot| snapshot.name != name);
+        self.snapshots.retain(|snapshot| snapshot.name != kept_as);
         self.snapshots.push(Snapshot {
-            name: name.to_owned(),
+            name: kept_as.to_owned(),
             made_ms: now_ms,
             bytes: bytes.clone(),
             digest,
@@ -259,18 +280,26 @@ impl Own {
             return Err(NotGiven::Busy);
         }
         let chunk = chunk.max(1);
+        // A file that says more to a reader on this board is held apart for each kind.
+        let local = sessions.get(client).is_some_and(|info| info.local);
+        let by_reader = self.files.by_reader(name);
+        let kept_as = if by_reader {
+            format!("{name}\0{}", if local { "local" } else { "elsewhere" })
+        } else {
+            name.to_owned()
+        };
         // A live file fetched from the start is made again; one fetched on from where a
         // fetch broke off is given the bytes it began with.
         let held = if from == 0 && self.files.live(name) {
             None
         } else {
-            self.held(name, now_ms)
+            self.held(&kept_as, now_ms)
         };
         let held = match held {
             Some(held) => held,
             None if self.is_index(name) => {
                 let index = self.index();
-                self.keep(name, index, now_ms)
+                self.keep(name, name, index, now_ms)
             }
             None if self.bound(name).is_none() => {
                 return Err(NotGiven::Rejected(format!("{name}: no such file")));
@@ -288,8 +317,17 @@ impl Own {
                     name: name.to_owned(),
                     id: self.next,
                 };
-                match self.files.read(name, sessions, ready) {
-                    Reading::Now(bytes) => self.keep(name, bytes, now_ms),
+                let reading = if by_reader {
+                    self.files.read_by(name, sessions, local, ready)
+                } else {
+                    self.files.read(name, sessions, ready)
+                };
+                match reading {
+                    Reading::Now(bytes) => self.keep(name, &kept_as, bytes, now_ms),
+                    // Made later, it would be handed to whoever waits for it by name.
+                    Reading::Later if by_reader => {
+                        return Err(NotGiven::Rejected(format!("{name}: cannot be read now")));
+                    }
                     Reading::Later => {
                         self.making.push((name.to_owned(), self.next));
                         self.wait(client, transfer, name, from, chunk);
@@ -366,7 +404,7 @@ impl Own {
             .into_iter()
             .partition(|waiting| waiting.name == name);
         self.waiting = others;
-        let held = made.map(|bytes| self.keep(name, bytes, now_ms));
+        let held = made.map(|bytes| self.keep(name, name, bytes, now_ms));
         for Waiting {
             client,
             transfer,
@@ -412,7 +450,9 @@ impl Own {
             return true;
         }
         let giving = &mut self.giving[at];
-        giving.acked = giving.acked.max(taken.received);
+        // Held to what was sent: a reader that says it took more is not believed, or the
+        // window over it would overflow.
+        giving.acked = giving.acked.max(taken.received.min(giving.sent));
         feed(giving, sessions);
         true
     }

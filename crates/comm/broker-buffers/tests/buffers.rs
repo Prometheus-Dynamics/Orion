@@ -284,6 +284,11 @@ impl Viewer {
             request: Bytes(b"640x480"),
             max_held,
             max_hold_ms: 0,
+            back_ms: 0,
+            count: 0,
+            after: orion_types::SampleTime::ZERO,
+            after_n: 0,
+            boot: 0,
         };
         let (eventfd, page) = self.doorbell.bell_fds().expect("bell");
         let mut fds = vec![eventfd, page];

@@ -78,6 +78,11 @@ The work is a pre-planned list of PRs into `next`.
   for as long as anything uses what is in it: bind it to a name, or hold it in the struct
   that uses it, as its last field. A child process that writes temporary files of its own (a
   browser) gets its `TMPDIR` inside the scratch.
+- A test that waits tens of seconds for a browser or another heavy child bounds the wait with
+  an `orion_usable::Bound` (`crates/testing/usable`), not a wall-clock timeout: wall time less
+  the longest any of its threads, or its children's, waited ready to run. On a loaded machine
+  it is held to the time it could use; at ten times its limit on the clock it fails as starved.
+  Its message says which it was: slow, stalled or starved.
 - Each gate step carries, after its label, the slowest time it has taken in a gate that passed,
   here or in CI; its bound is three times that, at least a minute. Past it the step and all it
   started are ended and the gate fails, naming it. A step that ends with a process of its own
@@ -113,8 +118,9 @@ The work is a pre-planned list of PRs into `next`.
   auto-off only as a configured policy, backoff state visible. Access paths are never backed off.
 - One bad connection, peer, provider or link never takes the rest down.
 - `unsafe` only in `crates/core/measure`, the CRC
-  instructions in `crates/core/wire/src/crc.rs`, `crates/client/capi` and `crates/device/*` ports, with
-  a `SAFETY` comment on each block.
+  instructions in `crates/core/wire/src/crc.rs`, `crates/client/capi`, `crates/device/*` ports, and
+  the test executor's process spawn (`crates/testing/sample-executor/src/spawn.rs`), with a
+  `SAFETY` comment on each block. `scripts/check-boundaries.sh` holds the list.
 - Everything is behind features. Lean is the default. A recovery build has no node logic.
 - Breaking other repositories is fine. They are not built here and they catch up afterward.
 - Hardware you can't reach is marked `untested on board`. Don't hold work back for a board run.

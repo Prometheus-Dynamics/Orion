@@ -1,7 +1,8 @@
 //! Where SSH listens: on its address, or kept to each of its interfaces at that address. A
 //! listener kept to an interface follows it: one that is not there yet is waited for, and one
 //! that goes, or is made again under the same name (a USB gadget's network, rebuilt), is
-//! listened on again once it is there.
+//! listened on again once it is there. At `0.0.0.0` each has one beside it at `[::]`, the same
+//! port, for a host that hears the board only at its link-local IPv6 address.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -110,24 +111,50 @@ fn start(at: SocketAddr, interfaces: &[String]) -> std::io::Result<Listeners> {
     let mut local_addr = None;
     let mut tasks = Vec::new();
     for name in names {
-        let first = match kept(at, name.as_deref()) {
-            Ok(opened) => Some(opened),
-            Err(error) if name.is_some() && absent(&error) => None,
-            Err(error) => return Err(error),
-        };
-        if let Some((listener, _)) = &first {
-            let addr = listener.local_addr()?;
-            local_addr = local_addr.or(Some(addr));
-            // The address last: what reads this line for the port takes what follows the last ':'.
-            tracing::info!("ssh: {}: open on {addr}", name.as_deref().unwrap_or("any"));
+        let opened = one(at, name.clone(), &taken, &mut tasks)?;
+        local_addr = local_addr.or(opened);
+        // Beside `0.0.0.0`, `[::]` at the port it got: a board whose only address is its
+        // link-local IPv6 one is reached there.
+        let port = opened.map_or(at.port(), |opened| opened.port());
+        if let Some(beside) = orion_server::beside_on_ipv6(at, port) {
+            match one(beside, name, &taken, &mut tasks) {
+                Ok(_) => {}
+                Err(error) if orion_server::no_ipv6(&error) => {
+                    orion_server::left_out("ssh", beside)
+                }
+                Err(error) => return Err(error),
+            }
         }
-        tasks.push(tokio::spawn(serve(at, name, first, taken.clone())));
     }
     Ok(Listeners {
         local_addr: local_addr.unwrap_or(at),
         accepted,
         tasks,
     })
+}
+
+/// One listener at `at`, kept to `name` if there is one, in a task of its own: where it is
+/// open, or none while its interface is waited for.
+fn one(
+    at: SocketAddr,
+    name: Option<String>,
+    taken: &mpsc::Sender<(TcpStream, SocketAddr)>,
+    tasks: &mut Vec<JoinHandle<()>>,
+) -> std::io::Result<Option<SocketAddr>> {
+    let first = match kept(at, name.as_deref()) {
+        Ok(opened) => Some(opened),
+        Err(error) if name.is_some() && absent(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let mut open = None;
+    if let Some((listener, _)) = &first {
+        let addr = listener.local_addr()?;
+        open = Some(addr);
+        // The address last: what reads this line for the port takes what follows the last ':'.
+        tracing::info!("ssh: {}: open on {addr}", name.as_deref().unwrap_or("any"));
+    }
+    tasks.push(tokio::spawn(serve(at, name, first, taken.clone())));
+    Ok(open)
 }
 
 /// Takes connections on one listener, for as long as there is someone to give them to,

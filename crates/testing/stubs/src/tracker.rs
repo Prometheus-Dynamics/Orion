@@ -1,89 +1,179 @@
-//! A workload tracker: what should run, handed to an executor that offered the kind, and
-//! where each run is as the executor reports it.
+//! The workloads of the test board: node logic's own (`orion_executors::Workloads`), over a
+//! store of their own, every file taken as there. What should run is handed to an executor
+//! that offered its kind, and where each run is is told as the executor reports it, exactly as
+//! on a board: this is not a copy that can say otherwise.
 
-use orion_msg_workloads::{
-    ExecutorInventory, ExecutorKill, ExecutorOffer, ExecutorReport, ExecutorStart, ExecutorStop,
-    WorkloadPut, WorkloadRemove, WorkloadState, WorkloadStatus,
-};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use orion_executors::{Everything, RestartConfig, Workloads};
+use orion_msg_records::RecordClass;
+use orion_msg_workloads::WorkloadStatus;
+use orion_reply::{Asked, Out};
 use orion_server::{
-    Admits, Checked, Cx, Delivery, Error, Incoming, Policy, Service, SessionId, Sessions, What,
+    Admits, Checked, Cx, Error, Incoming, Policy, Service, SessionId, Sessions, What,
 };
-use orion_types::{NodeName, WorkloadName};
-use orion_wire::{Bytes, FrameView, kind};
+use orion_store::{Store, StoreConfig};
+use orion_types::{HlcTimestamp, NodeName};
+use orion_wire::body::encode_fields;
+use orion_wire::{Decode, FrameView, kind};
 
-#[derive(Debug)]
-struct Tracked {
-    name: WorkloadName,
-    state: WorkloadState,
-    detail: String,
-    /// Who asked about it, and is told when it changes.
-    asked: Vec<SessionId>,
-    executor: Option<SessionId>,
+use crate::router::{ROOM, Through};
+
+/// The first level whose workload statuses carry their record's stamp.
+const STAMPED: u16 = 7;
+
+/// What node logic sends, sent as a board of `level` does: below level 7 a status carries no
+/// stamp, which a client reads as zero.
+struct Spoken<'a> {
+    through: Through<'a>,
+    level: u16,
 }
 
-/// The tracker.
-#[derive(Debug)]
-pub struct Tracker {
-    node: NodeName,
-    executors: Vec<(SessionId, Vec<String>)>,
-    workloads: Vec<Tracked>,
+impl Out for Spoken<'_> {
+    fn frame(&mut self, session: u32, kind: u8, payload: &[u8], may_drop: bool) {
+        if kind == kind::WORKLOAD_STATUS
+            && self.level < STAMPED
+            && let Ok(mut status) = WorkloadStatus::decode(payload)
+        {
+            status.stamp = HlcTimestamp::ZERO;
+            let mut older = vec![0; payload.len()];
+            if let Ok(len) = encode_fields(&status, &mut older) {
+                self.through.frame(session, kind, &older[..len], may_drop);
+            }
+            return;
+        }
+        self.through.frame(session, kind, payload, may_drop);
+    }
+
+    fn scratch(&mut self) -> &mut Vec<u8> {
+        self.through.scratch()
+    }
+}
+
+struct Inner {
+    level: u16,
+    workloads: Workloads,
+    store: Store,
+    started: Instant,
+    scratch: Vec<u8>,
+}
+
+impl Inner {
+    fn clock(&self) -> (u64, u64) {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        (self.started.elapsed().as_millis() as u64, wall)
+    }
+
+    /// Places what waits for it, as node logic does after each turn.
+    fn place(&mut self, sessions: &mut Sessions) {
+        let (now, wall) = self.clock();
+        if self.workloads.place_due()
+            || self
+                .workloads
+                .placement_deadline()
+                .is_some_and(|due| due <= now)
+        {
+            let Self {
+                workloads,
+                store,
+                scratch,
+                level,
+                ..
+            } = self;
+            workloads.place(
+                store,
+                &Everything,
+                now,
+                wall,
+                &mut Spoken {
+                    through: Through { sessions, scratch },
+                    level: *level,
+                },
+            );
+        }
+    }
+}
+
+/// The tracker: node logic's workloads, shared by the service and whoever ticks it.
+#[derive(Clone)]
+pub struct Tracker(Rc<RefCell<Inner>>);
+
+impl std::fmt::Debug for Tracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.0.borrow();
+        write!(
+            f,
+            "Tracker({} tracked, {} executors)",
+            inner.workloads.tracker().len(),
+            inner.workloads.executors()
+        )
+    }
 }
 
 impl Tracker {
-    /// A tracker on `node`.
+    /// The workloads of `node`, a board of `level`, none yet.
     #[must_use]
-    pub const fn new(node: NodeName) -> Self {
-        Self {
-            node,
-            executors: Vec::new(),
-            workloads: Vec::new(),
-        }
+    pub fn new(node: NodeName, level: u16) -> Self {
+        let store = Store::new(node.clone(), StoreConfig::default());
+        let workloads = Workloads::restored(node, RestartConfig::default(), &store, &Everything, 0);
+        Self(Rc::new(RefCell::new(Inner {
+            level,
+            workloads,
+            store,
+            started: Instant::now(),
+            scratch: vec![0; ROOM],
+        })))
     }
 
-    fn tell(&self, sessions: &mut Sessions, tracked: &Tracked) {
-        let status = WorkloadStatus {
-            name: tracked.name.clone(),
-            state: tracked.state,
-            node: Some(self.node.clone()),
-            detail: &tracked.detail,
-            stamp: orion_types::HlcTimestamp::ZERO,
-        };
-        for session in &tracked.asked {
-            let _ = sessions.send(*session, &status, Delivery::Must);
-        }
+    /// The workload records whose names start with `prefix`: name, stamp and value.
+    #[must_use]
+    pub fn records(&self, prefix: &str) -> Vec<(String, HlcTimestamp, Vec<u8>)> {
+        self.0
+            .borrow()
+            .store
+            .list(RecordClass::Workload, prefix)
+            .map(|record| (record.key, record.version.stamp, record.version.value))
+            .collect()
     }
 
-    fn set(
-        &mut self,
-        sessions: &mut Sessions,
-        name: &WorkloadName,
-        state: WorkloadState,
-        detail: &str,
-    ) {
-        if let Some(at) = self
+    /// Lets time pass: what is due to start again starts, and what waited for placement is
+    /// placed.
+    pub fn tick(&self, sessions: &mut Sessions) {
+        let mut inner = self.0.borrow_mut();
+        let (now, wall) = inner.clock();
+        if inner
             .workloads
-            .iter()
-            .position(|tracked| tracked.name == *name)
+            .next_deadline()
+            .is_some_and(|due| due <= now)
         {
-            self.workloads[at].state = state;
-            self.workloads[at].detail = detail.to_owned();
-            self.tell(sessions, &self.workloads[at]);
-            if state == WorkloadState::Gone {
-                self.workloads.remove(at);
-            }
+            let Inner {
+                workloads,
+                store,
+                scratch,
+                level,
+                ..
+            } = &mut *inner;
+            workloads.tick(
+                store,
+                now,
+                wall,
+                &mut Spoken {
+                    through: Through { sessions, scratch },
+                    level: *level,
+                },
+            );
         }
+        inner.place(sessions);
     }
 }
 
 impl Service for Tracker {
     fn kinds(&self) -> &'static [u8] {
-        &[
-            kind::WORKLOAD_PUT,
-            kind::WORKLOAD_REMOVE,
-            kind::EXECUTOR_OFFER,
-            kind::EXECUTOR_REPORT,
-            kind::EXECUTOR_INVENTORY,
-        ]
+        Workloads::KINDS
     }
 
     fn asks<'a>(&self, _frame: &FrameView<'a>) -> Result<(What<'a>, Policy), Error> {
@@ -95,154 +185,71 @@ impl Service for Tracker {
 
     fn handle(&mut self, request: Checked<Incoming<'_>>, cx: &mut Cx<'_>) -> Result<(), Error> {
         let incoming = request.get();
-        let from = cx.from();
-        match incoming.kind() {
-            kind::WORKLOAD_PUT => {
-                let put: WorkloadPut<'_> = incoming.body()?;
-                let executor = self
-                    .executors
-                    .iter()
-                    .find(|(_, kinds)| kinds.iter().any(|kind| kind == put.kind.as_str()))
-                    .map(|(session, _)| *session);
-                self.workloads.retain(|tracked| tracked.name != put.name);
-                self.workloads.push(Tracked {
-                    name: put.name.clone(),
-                    state: WorkloadState::Pending,
-                    detail: if executor.is_some() {
-                        String::new()
-                    } else {
-                        "no executor runs this kind".into()
-                    },
-                    asked: vec![from],
-                    executor,
-                });
-                let sessions = cx.sessions();
-                if let Some(tracked) = self.workloads.last() {
-                    self.tell(sessions, tracked);
-                }
-                if let Some(executor) = executor {
-                    sessions.send(
-                        executor,
-                        &ExecutorStart {
-                            name: put.name.clone(),
-                            kind: put.kind.clone(),
-                            spec: put.spec,
-                            cpus: Bytes(put.cpus.0),
-                        },
-                        Delivery::Must,
-                    )?;
-                }
-                Ok(())
-            }
-            kind::WORKLOAD_REMOVE => {
-                let remove: WorkloadRemove = incoming.body()?;
-                let tracked = self
-                    .workloads
-                    .iter_mut()
-                    .find(|tracked| tracked.name == remove.name)
-                    .ok_or(Error::NotFound)?;
-                if !tracked.asked.contains(&from) {
-                    tracked.asked.push(from);
-                }
-                let executor = tracked.executor;
-                let sessions = cx.sessions();
-                match executor {
-                    Some(executor) if remove.force => {
-                        sessions.send(
-                            executor,
-                            &ExecutorKill {
-                                name: remove.name.clone(),
-                            },
-                            Delivery::Must,
-                        )?;
-                        // Forced: the record goes whether or not the run is confirmed gone.
-                        self.set(
-                            sessions,
-                            &remove.name,
-                            WorkloadState::Gone,
-                            "removed by force",
-                        );
-                    }
-                    Some(executor) => {
-                        sessions.send(
-                            executor,
-                            &ExecutorStop {
-                                name: remove.name.clone(),
-                            },
-                            Delivery::Must,
-                        )?;
-                        self.set(sessions, &remove.name, WorkloadState::Stopping, "");
-                    }
-                    None => self.set(sessions, &remove.name, WorkloadState::Gone, ""),
-                }
-                Ok(())
-            }
-            kind::EXECUTOR_OFFER => {
-                let offer: ExecutorOffer<'_> = incoming.body()?;
-                self.executors.retain(|(session, _)| *session != from);
-                self.executors.push((
-                    from,
-                    offer
-                        .kinds
-                        .iter()
-                        .flatten()
-                        .map(|offered| offered.kind.to_string())
-                        .collect(),
-                ));
-                Ok(())
-            }
-            kind::EXECUTOR_INVENTORY => {
-                // Runs the executor already has are taken back by name.
-                let inventory: ExecutorInventory<'_> = incoming.body()?;
-                let sessions = cx.sessions();
-                for item in inventory.workloads.iter().flatten() {
-                    if !self
-                        .workloads
-                        .iter()
-                        .any(|tracked| tracked.name == item.name)
-                    {
-                        self.workloads.push(Tracked {
-                            name: item.name.clone(),
-                            state: item.state,
-                            detail: String::new(),
-                            asked: Vec::new(),
-                            executor: Some(from),
-                        });
-                    }
-                    self.set(sessions, &item.name, item.state, "");
-                }
-                Ok(())
-            }
-            _ => {
-                let report: ExecutorReport<'_> = incoming.body()?;
-                self.set(cx.sessions(), &report.name, report.state, report.detail);
-                Ok(())
-            }
+        let asked = Asked {
+            session: cx.from().0,
+            seq: cx.request_seq(),
+            kind: incoming.kind(),
+            class: 0,
+            uid: 0,
+            caller: "",
+            payload: incoming.frame().payload(),
+        };
+        let mut inner = self.0.borrow_mut();
+        let (now, wall) = inner.clock();
+        let answered = {
+            let Inner {
+                workloads,
+                store,
+                scratch,
+                level,
+                ..
+            } = &mut *inner;
+            let sessions = cx.sessions();
+            workloads.request(
+                &asked,
+                store,
+                &Everything,
+                now,
+                wall,
+                &mut Spoken {
+                    through: Through { sessions, scratch },
+                    level: *level,
+                },
+            )
+        };
+        inner.place(cx.sessions());
+        match answered {
+            Err(error) => match inner.workloads.take_said() {
+                Some(words) => cx.refuse(error, &words),
+                None => Err(error),
+            },
+            Ok(()) => Ok(()),
         }
     }
 
     fn closed(&mut self, session: SessionId, sessions: &mut Sessions) {
-        self.executors.retain(|(executor, _)| *executor != session);
-        let lost: Vec<WorkloadName> = self
-            .workloads
-            .iter_mut()
-            .filter(|tracked| tracked.executor == Some(session))
-            .map(|tracked| {
-                tracked.executor = None;
-                tracked.name.clone()
-            })
-            .collect();
-        for tracked in &mut self.workloads {
-            tracked.asked.retain(|asked| *asked != session);
-        }
-        for name in lost {
-            self.set(
-                sessions,
-                &name,
-                WorkloadState::Lost,
-                "its executor went away",
+        let mut inner = self.0.borrow_mut();
+        let (now, wall) = inner.clock();
+        {
+            let Inner {
+                workloads,
+                store,
+                scratch,
+                level,
+                ..
+            } = &mut *inner;
+            workloads.gone(
+                session.0,
+                store,
+                now,
+                wall,
+                &mut Spoken {
+                    through: Through { sessions, scratch },
+                    level: *level,
+                },
             );
         }
+        inner.place(sessions);
     }
 
     fn quiet(&mut self, _session: SessionId, _quiet_ms: u64, _sessions: &mut Sessions) {}

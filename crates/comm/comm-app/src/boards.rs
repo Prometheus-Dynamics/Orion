@@ -1,7 +1,9 @@
 //! The other boards heard on the local network, as `orion/boards` says them: what each
 //! announces of itself, and how far this board's keys know it.
 //!
-//! One line a board: its name, its addresses, its port, its key's fingerprint, its cluster,
+//! One line a board: its name, its addresses (a link-local IPv6 one with the interface it was
+//! heard on, `fe80::1%eth0`, for a reader on this board alone: that interface is this board's,
+//! and means nothing elsewhere), its port, its key's fingerprint, its cluster,
 //! what it is doing, its security switch, its clock, how this board's keys know it, and how
 //! long ago it was last heard. A value it does not say is `-`.
 //!
@@ -91,9 +93,27 @@ fn word(value: Option<&str>) -> String {
     }
 }
 
-fn line(text: &mut String, found: &Found, keys: &SharedKeys, secured: bool, now: Instant) {
+fn line(
+    text: &mut String,
+    found: &Found,
+    keys: &SharedKeys,
+    secured: bool,
+    local: bool,
+    now: Instant,
+) {
     let txt = found.txt.as_slice();
-    let addresses: Vec<String> = found.addresses.iter().map(ToString::to_string).collect();
+    // A zone is this board's interface: never said to a reader elsewhere.
+    let addresses: Vec<String> = found
+        .addresses
+        .iter()
+        .map(|at| {
+            if local {
+                at.to_string()
+            } else {
+                at.ip.to_string()
+            }
+        })
+        .collect();
     let fingerprint = key(txt).map(|key| orion_keys::fingerprint(&key));
     let _ = writeln!(
         text,
@@ -112,15 +132,28 @@ fn line(text: &mut String, found: &Found, keys: &SharedKeys, secured: bool, now:
 }
 
 /// What `orion/boards` says at `now`.
-pub(crate) fn text(boards: &Boards, keys: &SharedKeys, secured: bool, now: Instant) -> String {
-    said(boards.found(), boards.refused(), keys, secured, now)
+pub(crate) fn text(
+    boards: &Boards,
+    keys: &SharedKeys,
+    secured: bool,
+    local: bool,
+    now: Instant,
+) -> String {
+    said(boards.found(), boards.refused(), keys, secured, local, now)
 }
 
 /// The same, of what was `found`, with `refused` announcements not kept.
-fn said(found: Vec<Found>, refused: u64, keys: &SharedKeys, secured: bool, now: Instant) -> String {
+fn said(
+    found: Vec<Found>,
+    refused: u64,
+    keys: &SharedKeys,
+    secured: bool,
+    local: bool,
+    now: Instant,
+) -> String {
     let mut text = String::from(HEADER);
     for found in &found {
-        line(&mut text, found, keys, secured, now);
+        line(&mut text, found, keys, secured, local, now);
     }
     if refused > 0 {
         let _ = writeln!(
@@ -228,7 +261,15 @@ mod tests {
             port: 9200,
             addresses: addresses
                 .iter()
-                .map(|a| a.parse().expect("an address"))
+                .map(|a| {
+                    let (ip, zone) = a
+                        .split_once('%')
+                        .map_or((*a, None), |(ip, zone)| (ip, Some(zone.to_owned())));
+                    orion_mdns::At {
+                        ip: ip.parse().expect("an address"),
+                        zone,
+                    }
+                })
                 .collect(),
             txt,
             heard: now.checked_sub(Duration::from_millis(ago)).expect("then"),
@@ -241,25 +282,45 @@ mod tests {
         timed.push(b"clock=synced".to_vec());
         let text = said(
             vec![
-                found("arm", timed, &["10.0.0.3", "fe80::1"], 1200),
+                found("arm", timed, &["10.0.0.3", "fe80::1%usb0"], 1200),
                 found("zed instance", odd, &[], 7),
             ],
             0,
             &keys,
             true,
+            true,
             now,
         );
         let fingerprint = orion_keys::fingerprint(&KEY);
-        assert_eq!(
-            text,
+        let expected = |arm: &str| {
             format!(
                 "{HEADER}\
-                 arm 10.0.0.3,fe80::1 9200 {fingerprint} lab running on synced discovered 1200\n\
+                 arm {arm} 9200 {fingerprint} lab running on synced discovered 1200\n\
                  zed_instance - 9200 {fingerprint} two_words_and_a_tab running on - unreadable 7\n"
             )
+        };
+        assert_eq!(text, expected("10.0.0.3,fe80::1%usb0"));
+        // To a reader elsewhere, the zone, this board's interface, is not said.
+        let mut arm = txt("arm", &KEY, WIRE);
+        arm.push(b"clock=synced".to_vec());
+        let mut zed = txt("has space", &KEY, WIRE);
+        zed.retain(|string| !string.starts_with(b"cl=") && !string.starts_with(b"id="));
+        zed.push(b"cl=two words\tand a tab".to_vec());
+        zed.push(b"clock=".to_vec());
+        let elsewhere = said(
+            vec![
+                found("arm", arm, &["10.0.0.3", "fe80::1%usb0"], 1200),
+                found("zed instance", zed, &[], 7),
+            ],
+            0,
+            &keys,
+            true,
+            false,
+            now,
         );
+        assert_eq!(elsewhere, expected("10.0.0.3,fe80::1"));
         // Announcements of boards past those kept: said after the boards.
-        let text = said(Vec::new(), 3, &keys, true, now);
+        let text = said(Vec::new(), 3, &keys, true, true, now);
         assert_eq!(
             text,
             format!("{HEADER}not listed: 3 announcements of boards past the 64 kept\n")

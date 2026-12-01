@@ -1,5 +1,9 @@
 /** The WebSocket subprotocol that carries Orion's frames. */
 export declare const PROTOCOL = "orion.v1";
+/** The protocol level from which a board sends a subscriber what was published before it. */
+export declare const HISTORY_LEVEL = 8;
+/** The protocol level from which a board says its host name and takes one. */
+export declare const HOST_NAME_LEVEL = 11;
 /** The type of a topic's field. */
 export declare enum FieldType {
     Bool = 1,
@@ -33,7 +37,41 @@ export interface Sample {
     time: bigint;
     /** Whether later samples depend on this one: a key frame. */
     othersDepend: boolean;
+    /** Published before the subscriber asked: sent from the topic's history. */
+    history: boolean;
+    /**
+     * On the first sample sent from history, when something before it may be missing: what was
+     * asked reached past what the topic still keeps or past what could be sent, or the cursor
+     * is from before the board last started.
+     */
+    truncated: boolean;
     payload: Uint8Array;
+}
+/**
+ * Where a subscriber is in a topic: the newest time it has read, and how many samples at
+ * exactly that time. Good on the board whose start it names, and across the page's
+ * reconnects: given back in `Back.after`, the board sends what was missed while away.
+ */
+export interface Cursor {
+    /** The newest time read, in nanoseconds. */
+    time: bigint;
+    /** How many samples at exactly `time` were read. */
+    n: number;
+    /** The board's boot the time counts from. */
+    boot: bigint;
+}
+/**
+ * What a subscriber asks of what was published before it subscribed. Nothing asked is
+ * samples from now on. What matches is sent first, oldest first, each marked `history`, then
+ * what is published from then on, with nothing lost or sent twice at the seam.
+ */
+export interface Back {
+    /** Samples published up to this long before subscribing. 0 for no such bound. */
+    withinMs?: number;
+    /** At most this many of each field's. 0 for no count; with neither of the others, this many of each field's newest. */
+    count?: number;
+    /** Carry on from where a subscriber was: `Subscription.cursor()`. */
+    after?: Cursor | null;
 }
 /** Where a topic is. */
 export declare enum Status {
@@ -74,6 +112,16 @@ export interface Result {
     output: Uint8Array;
     detail: string;
 }
+/**
+ * The board's host name: the kernel's, and `<name>.local`, never its node name; the one it
+ * had from its image, still answered as `<default>.local`; and what was not done, in words
+ * (`hostname not set: no login helper`), empty when all was.
+ */
+export interface HostNameNow {
+    name: string;
+    default: string;
+    said: string;
+}
 /** A request the board refused, with its stable code. */
 export declare class Refused extends Error {
     readonly code: number;
@@ -89,6 +137,15 @@ export declare class Refused extends Error {
  */
 export declare class TurnedAway extends Error {
     constructor(message: string);
+}
+/**
+ * Asked of a board too old to know it: its protocol level is below the one needed. Nothing was
+ * sent.
+ */
+export declare class TooOld extends Error {
+    readonly level: number;
+    readonly needed: number;
+    constructor(level: number, needed: number);
 }
 /** How long `Orion.connect` waits between tries: a way in is tried again soon, and never backed off. */
 export declare const CONNECT_AGAIN_MS = 250;
@@ -126,12 +183,19 @@ export declare class Subscription {
     onstatus: ((status: Status) => void) | null;
     /** @internal */
     handle: number | null;
+    /** @internal The board's boot, from its answer. */
+    boot: bigint;
+    private place;
     /** @internal */
     constructor(orion: Orion, topic: string, 
     /** @internal */
     onsample: (sample: Sample) => void);
     /** Ends the subscription. */
     close(): void;
+    /** Where it is in the topic, once it has read a sample; `Back.after` carries on from it. */
+    cursor(): Cursor | null;
+    /** @internal It read a sample of `time`. */
+    saw(time: bigint): void;
 }
 /** A topic this page publishes. */
 export declare class Publisher {
@@ -156,6 +220,8 @@ export declare class Orion {
     private readonly socket;
     /** The board's name. */
     node: string;
+    /** The board's protocol level, from its welcome: 0 from a board too old to say. */
+    level: number;
     /** Called once when the connection ends, for whatever reason. */
     onclose: (() => void) | null;
     private seq;
@@ -202,9 +268,11 @@ export declare class Orion {
     /**
      * Subscribes to `topic`, or to `node/topic` for another board's. `onsample` is given each
      * sample as it arrives. Resolves when the board has taken the subscription; the topic
-     * may not have been declared yet, and `status` and `onstatus` say when it is.
+     * may not have been declared yet, and `status` and `onstatus` say when it is. `back` asks
+     * for what was published before (`Back`); a board too old to send it is not asked, and the
+     * promise is rejected with `TooOld`.
      */
-    subscribe(topic: string, onsample: (sample: Sample) => void): Promise<Subscription>;
+    subscribe(topic: string, onsample: (sample: Sample) => void, back?: Back): Promise<Subscription>;
     /** @internal */
     unsubscribe(subscription: Subscription): void;
     /** Declares a topic this page publishes. */
@@ -215,6 +283,18 @@ export declare class Orion {
         expiryMs?: number;
         maxPayload: number;
     }): Promise<Publisher>;
+    /**
+     * The board's host name, changing nothing. A board too old to say is not asked: the
+     * promise is rejected with `TooOld`.
+     */
+    hostName(): Promise<HostNameNow>;
+    /**
+     * Gives the board the host name `name`, one DNS label taken as lowercase, or the one it had
+     * from its image for `null` or "". Rejected with `Refused` for a name that is not one label,
+     * or without the grant `name.set`; with `TooOld` by a board too old to take it, not asked.
+     */
+    setHostName(name: string | null): Promise<HostNameNow>;
+    private named;
     /** @internal */
     sample(handle: number, field: number, time: bigint, payload: Uint8Array, othersDepend: boolean): void;
     /**

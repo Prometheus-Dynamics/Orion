@@ -2,6 +2,9 @@
 //! what it's told and reports what is true, and keeps no journal of its own.
 
 #![no_std]
+// What a peer sends is read with `get`, never `[i]` or `[a..b]`: a panic there would be the
+// peer's to cause (I95).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use orion_types::{FileName, HlcTimestamp, NodeName, WorkloadKind, WorkloadName};
 use orion_wire::{Bytes, List, body, kind, open_enum};
@@ -23,6 +26,8 @@ open_enum! {
         Failed = 6,
         /// Its executor or node went away, so nobody knows.
         Lost = 7,
+        /// It is kept and is not to run: nothing runs it, and nothing starts it. Level 10.
+        Stopped = 8,
     }
 }
 
@@ -103,6 +108,9 @@ body! {
         /// Zero says there is no record yet: make it, never replace one. `None` writes
         /// whatever is there. Level 7; not kept in the record.
         pub based_on: Option<HlcTimestamp>,
+        /// Whether it is kept and not to run (`true`), or to run (`false`). `None`, as a writer
+        /// below level 10 sends, keeps what the record says: a new workload runs. Level 10.
+        pub stopped: Option<bool>,
     }
 }
 
@@ -309,6 +317,7 @@ mod levels {
             cpus: Bytes(&[]),
             restart: RestartPolicy::Always,
             based_on: None,
+            stopped: None,
         };
         let len = encode_fields(&new, &mut buf).expect("encode");
         assert_eq!(
@@ -340,5 +349,87 @@ mod levels {
         .expect("encode");
         let read = WorkloadStatus::decode(&buf[..len]).expect("a level-7 client reads it");
         assert_eq!(read.stamp, HlcTimestamp::ZERO);
+    }
+
+    open_enum! {
+        /// `WorkloadState` as level 9 had it: no `Stopped`.
+        pub enum StateAt9: u8 {
+            Pending = 1,
+            Starting = 2,
+            Running = 3,
+            Stopping = 4,
+            Gone = 5,
+            Failed = 6,
+            Lost = 7,
+        }
+    }
+
+    body! {
+        /// `WorkloadStatus` as level 9 had it, with its states.
+        pub struct StatusAt9<'a> {
+            pub name: WorkloadName,
+            pub state: StateAt9,
+            pub node: Option<NodeName>,
+            pub detail: &'a str,
+            ;
+            pub stamp: HlcTimestamp,
+        }
+    }
+
+    body! {
+        /// `WorkloadPut` as level 9 had it.
+        pub struct PutAt9<'a> {
+            pub name: WorkloadName,
+            pub kind: WorkloadKind,
+            pub spec: Bytes<'a>,
+            pub files: List<'a, NeededFile>,
+            pub node: Option<NodeName>,
+            pub labels: List<'a, RequiredLabel<'a>>,
+            pub cpus: Bytes<'a>,
+            pub restart: RestartPolicy,
+            ;
+            pub based_on: Option<HlcTimestamp>,
+        }
+    }
+
+    #[test]
+    fn a_level_9_side_and_a_level_10_side_read_each_others_workload_messages() {
+        let mut buf = vec![0_u8; 256];
+        // A level-9 client's put, read by a level-10 node: it does not say whether it is
+        // stopped, so the record's word stands.
+        let len = encode_fields(
+            &PutAt9 {
+                name: name(),
+                kind: "graph".parse().expect("a kind"),
+                spec: Bytes(b"spec"),
+                files: List::new(&[]),
+                node: None,
+                labels: List::new(&[]),
+                cpus: Bytes(&[]),
+                restart: RestartPolicy::Always,
+                based_on: None,
+            },
+            &mut buf,
+        )
+        .expect("encode");
+        let put = WorkloadPut::decode(&buf[..len]).expect("a level-10 node reads it");
+        assert_eq!(put.stopped, None);
+
+        // A level-10 node's status of a stopped workload, read by a level-9 client: a state it
+        // does not know, not an error.
+        let len = encode_fields(
+            &WorkloadStatus {
+                name: name(),
+                state: WorkloadState::Stopped,
+                node: None,
+                detail: "",
+                stamp: HlcTimestamp::new(5_000, 1, 9),
+            },
+            &mut buf,
+        )
+        .expect("encode");
+        let read = StatusAt9::decode(&buf[..len]).expect("a level-9 client reads it");
+        assert_eq!(read.state, StateAt9::Unknown(8));
+        assert_eq!(read.stamp, HlcTimestamp::new(5_000, 1, 9));
     }
 }

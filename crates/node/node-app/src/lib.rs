@@ -27,6 +27,7 @@ mod peers;
 #[cfg(feature = "pull")]
 mod pull;
 pub mod records;
+mod revision;
 mod send;
 mod served;
 #[cfg(feature = "slow")]
@@ -56,6 +57,7 @@ use logic::{Direct, Logic};
 pub use orion_action_list::Actions;
 pub use orion_reply::{Asked, Out};
 pub use records::Records;
+pub use revision::RECORDS_TOPIC;
 
 /// The topic node logic publishes what happens to action runs on.
 pub const ACTIONS_TOPIC: &str = "orion.actions";
@@ -79,6 +81,9 @@ pub struct NodeSettings {
     /// `files.root.<name> = <directory> rw|ro`: the roots, one line each, which clients reach
     /// as `roots/<name>/` ([`orion_file_roots`]). None unless the image names them.
     pub roots: Vec<orion_file_roots::Root>,
+    /// The `files.root.<name>` lines that are not roots: not offered, each said once in the
+    /// log and in the hello fact `files`, and the rest offered.
+    pub roots_refused: Vec<orion_file_roots::Refused>,
     /// `files.receivers`: the prefixes that belong to programs that receive files. A file for
     /// one of them is never stored here: with no receiver there yet, it is refused as
     /// unavailable. None unless the image names them.
@@ -107,6 +112,18 @@ pub struct NodeSettings {
     /// `audit.file`: the audit log. `audit.log` in the state directory unless it is said;
     /// `off` for none.
     pub audit: Option<AuditConfig>,
+}
+
+/// The most a hello fact may be, in bytes (the hello's own bound).
+const FACT_BYTES: u32 = 1024;
+
+/// `text`, cut to at most `bytes` at a character's edge.
+fn cut(text: &str, bytes: u32) -> &str {
+    let mut end = text.len().min(bytes as usize);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// `files.receivers`: each a prefix as a receiver asks for one, one or more parts of a name
@@ -152,12 +169,14 @@ impl NodeSettings {
             }
             None => None,
         };
+        let (roots, roots_refused) = orion_file_roots::from_source(source);
         Ok(Self {
             config,
             audit,
             files_dir,
             files_max_size: source.get("files.max_size", 16_u64 << 30)?,
-            roots: orion_file_roots::from_source(source)?,
+            roots,
+            roots_refused,
             files_receivers: receivers(source)?,
             outbox_bytes: source
                 .get("comm.outbox_bytes", orion_wire::OUTBOX_BYTES)?
@@ -204,9 +223,12 @@ pub struct Node {
     served_writing: Option<tokio::task::JoinHandle<()>>,
     /// When the oldest change not yet saved was made.
     unsaved_since: Option<Instant>,
-    /// Why no file under a root or the store can be opened here, if that is so: said as the
-    /// hello fact `files`.
-    files_refused: Option<&'static str>,
+    /// Why no file under a root or the store can be opened here, and each root refused, a
+    /// line each, if any: said as the hello fact `files`.
+    files_refused: Option<String>,
+    /// When node logic started, in milliseconds after the epoch: said beside the records'
+    /// revision, which starts again with it.
+    started_ms: u64,
     scratch: Vec<u8>,
 }
 
@@ -294,12 +316,19 @@ impl Node {
         // Looked at once, here: where the sandbox refuses the call everything under a root or
         // the store is opened with, it is said by name, not found out one file at a time.
         let places = settings.roots.iter().map(|root| root.path.as_path());
-        let files_refused = std::iter::once(settings.files_dir.as_path())
+        let probed = std::iter::once(settings.files_dir.as_path())
             .chain(places)
             .find_map(|dir| orion_file_store::probe(dir).err());
-        if let Some(why) = files_refused {
+        if let Some(why) = probed {
             tracing::error!("files: {why}");
         }
+        // A line each: what cannot be opened, then each root refused.
+        let mut lines: Vec<String> = probed.map(str::to_owned).into_iter().collect();
+        for refused in &settings.roots_refused {
+            tracing::error!("files: {refused}");
+            lines.push(refused.to_string());
+        }
+        let files_refused = (!lines.is_empty()).then(|| lines.join("\n"));
         let (served, said) = served::Served::load(&settings.config.state_dir);
         info!("{said}");
         logic.served = served;
@@ -321,6 +350,7 @@ impl Node {
             served_writing: None,
             unsaved_since: None,
             files_refused,
+            started_ms: u64::try_from(logic::wall().as_millis()).unwrap_or(u64::MAX),
             scratch: vec![0; 64 * 1024],
         })
     }
@@ -542,9 +572,10 @@ impl Node {
                 None
             }
         };
+        let mut revision = revision::Revision::declare(&topics, self.started_ms);
         // Where files cannot be opened, the board says so in its hello: a fact, for as long
         // as node logic is here.
-        let _files_fact = self.files_refused.and_then(|why| {
+        let _files_fact = self.files_refused.as_deref().and_then(|why| {
             let declared = topics.declare(&TopicDecl {
                 name: "hello.files",
                 fields: &[orion_msg_topics::Field {
@@ -555,14 +586,14 @@ impl Node {
                 }],
                 history: 2,
                 expiry_ms: 0,
-                max_payload: 256,
+                max_payload: FACT_BYTES,
                 on_subscribe: Default::default(),
             });
             let published = declared.and_then(|mut fact| {
                 fact.publish(
                     shm_ring::FieldId(0),
                     orion_types::SampleTime::now(),
-                    why.as_bytes(),
+                    cut(why, FACT_BYTES).as_bytes(),
                 )?;
                 Ok(fact)
             });
@@ -583,6 +614,9 @@ impl Node {
             }
             if let Err(error) = self.turn(&client, progress.as_mut()) {
                 return (!stopping).then_some(error);
+            }
+            if let Some(revision) = &mut revision {
+                revision.say(self.logic.borrow().records.revision());
             }
             if stopping && self.logic.borrow().actions.running() == 0 {
                 return None;

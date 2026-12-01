@@ -72,6 +72,7 @@ impl Service for OldPool {
             handle: 1,
             shared_memory: true,
             ring_bytes: 0,
+            boot: 0,
         };
         cx.reply_with_fds(&opened, [frames.read_fd().map_err(io)?])?;
         let buffers = [BufferInfo {

@@ -37,6 +37,7 @@ fn open_rig() -> TopicRig {
         handle: 40,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     rig
 }
@@ -155,6 +156,7 @@ fn health_reporter_and_monitor_cadence_reconnect_and_reboot_detection() {
         handle: 41,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     assert_eq!(
         rep.poll(

@@ -12,9 +12,15 @@ mod comm;
 #[cfg(all(feature = "offers", feature = "recovery"))]
 #[path = "configured.rs"]
 mod configured;
+#[cfg(all(feature = "announce", feature = "login-helper", feature = "offers"))]
+#[path = "host_name.rs"]
+mod host_name;
 #[cfg(all(feature = "tcp", feature = "ssh"))]
 #[path = "interfaces.rs"]
 mod interfaces;
+#[cfg(all(feature = "announce", feature = "self-status", feature = "offers"))]
+#[path = "link_local.rs"]
+mod link_local;
 #[cfg(all(feature = "offers", feature = "recovery"))]
 #[path = "own_files.rs"]
 mod own_files;

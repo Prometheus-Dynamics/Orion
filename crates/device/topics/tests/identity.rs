@@ -36,6 +36,7 @@ fn open_rig() -> TopicRig {
         handle: 50,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     rig
 }
@@ -124,6 +125,7 @@ fn identity_announcer_announces_on_session_reconnect_and_firmware_update() {
         handle: 51,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     assert_eq!(
         ann.poll(

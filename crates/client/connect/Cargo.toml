@@ -25,10 +25,17 @@ tokio = { workspace = true, features = ["net", "time"], optional = true }
 # The board's own socket, descriptors with frames, serial ports and waiting with `poll`.
 [target.'cfg(target_os = "linux")'.dependencies]
 shm-fdpass = { workspace = true }
-rustix = { version = "1", default-features = false, features = ["std", "event", "termios", "fs", "pipe"] }
+rustix = { version = "1", default-features = false, features = ["std", "event", "termios", "fs", "pipe", "net"] }
+
+# A link-local address's zone, by the interface's name, where there is no `SIOCGIFINDEX`: listed
+# with its index. On Linux the kernel is asked, which costs the client nothing.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+if-addrs = { version = "0.15.0", default-features = false, features = ["link-local"] }
 
 # The tests that need a comm core run on Linux, where it is.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# What the interfaces are, to check a zone by name against.
+if-addrs = { version = "0.15.0", default-features = false, features = ["link-local"] }
 orion-hello = { path = "../../comm/hello" }
 orion-keys = { path = "../../comm/keys" }
 orion-link-serial = { path = "../../comm/link-serial" }

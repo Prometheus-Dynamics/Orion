@@ -107,6 +107,7 @@ executors (`Start`, `Stop`, `Kill`) and changes of state for whoever is told.
 | Gone | it ended and is not started again; the record stays until it is removed |
 | Failed | it failed; with a restart due it is started again then, otherwise it stays |
 | Lost | its executor went away, so nobody knows |
+| Stopped | it is kept and is not to run: nothing runs it, and nothing starts it (level 10) |
 
 - **Stop, then kill.** A run that was asked to stop and has not after the grace time
   (10 s) is told to end, once. If it survives that too it stays `Stopping`, with its record,
@@ -133,6 +134,16 @@ executors (`Start`, `Stop`, `Kill`) and changes of state for whoever is told.
   remove it and put it. Other content stops the run and starts it with the new when it is
   gone. A put for a workload that is being removed keeps it: it is started again when the old
   run is gone.
+- **Kept stopped** (level 10). A put with `stopped` set keeps the workload and does not run
+  it: put so from the first it is never started; put so while it runs, its run is asked to stop
+  and it is `Stopped` once the run is gone, its record kept. A stopped workload is not started
+  by an executor that comes, by its restart policy, or by a wait for a restart running out; a
+  run of it an executor has is stopped, as one Orion does not want is. Removed, its record goes
+  at once. Put with `stopped` unset (`false`), it starts as a new workload does. A put that does
+  not say (`None`, all a client below level 10 can send) keeps what the record says: a new
+  workload runs, and a stopped one stays stopped, its spec changed if the put changes it. So a
+  client below level 10 can edit or remove a stopped workload but cannot start it: starting
+  one needs level 10. The record always holds what was decided, `Some`.
 
 ## Peer sync
 
@@ -406,6 +417,25 @@ again in the slot. `orion-files-sink` is how such a program takes them.
   most 1 MiB of a transfer; more is `busy`. A sender that begins again, having heard nothing,
   is passed on at once and what waited is dropped: the receiver says where to go on from.
 
+### What the receiver keeps
+
+The node keeps nothing of a file that goes to a receiver, so what the receiver keeps (an image
+in a slot, a cache of them) is the receiver's to bound. Orion adds no limit of its own: only
+the receiver knows what it holds and what it could evict to make room.
+
+- **The receiver bounds it.** It decides how much it keeps and what it evicts. Orion never
+  asks how much room it has.
+- **No room is a rejection, in words.** The receiver answers the `FileBegin` with
+  `FileStatus { state: Rejected, detail }`, `detail` saying why (`no room: 0 bytes kept of
+  100000`). It decides from the size the begin declares, so the sender stops before sending
+  anything, and the words reach the sender's client as the transfer's `detail`. A receiver
+  that runs out of room later rejects then, and the sender stops at once.
+- **Eviction is the receiver's.** A file it evicts later is not told to whoever sent it. A
+  program that wants to know what the receiver holds asks the receiver: a topic it publishes,
+  or a file it offers.
+- **Across a restart**, what the receiver keeps lasts as the receiver decides. The node keeps
+  no record of the files that went to a receiver.
+
 ## Sending a kept file to a receiver: `files.send`
 
 Node logic has actions of its own: `files.send`, and the actions on the image's roots (next
@@ -433,7 +463,13 @@ slot, and as many devices as it is run for.
 
 The image lets clients reach directories of its choosing, its roots, and nothing else. Each is
 one line of the settings, `files.root.<name> = <directory> rw` (or `ro`); the environment's
-`ORION_FILES_ROOT_<NAME>` says the same. A name is 1 to 32 of `a-z`, `0-9`, `-` and `_`. A file
+`ORION_FILES_ROOT_<NAME>` says the same. A name is 1 to 32 of `a-z`, `0-9`, `-` and `_` (a `.` in
+the key reads as `_`). Each line is read on its own: one that is not a root (a name that is not
+one, a path that is not whole, a mode neither `rw` nor `ro`) is refused, the rest are offered,
+node logic logs `files: root <name> refused: <why>` at error once at start, and the board's
+hello fact `files` has that line, one a root. `orion file fetch` from a refused root says it
+after its own error (`the board says: root cache refused: "relative" is not a whole path`),
+not only that nothing offers it. A file
 in a root is `roots/<name>/<path>`, in the namespace that push and fetch already use, and is
 reached the same way with security on or off: the switch decides who, the roots decide where.
 `orion-file-roots`.
@@ -450,7 +486,7 @@ reached the same way with security on or off: the switch decides who, the roots 
   does not set it. Node logic looks once at start, at the store and each root. Where the call
   is refused it logs an error, every push, fetch and listing in a root says `openat2 is
   refused here (a unit with RestrictSUIDSGID=yes does that): nothing under a root or the store
-  can be opened`, and the board's hello carries it as the fact `files`. What the setting
+  can be opened`, and the board's hello carries it as the first line of the fact `files`. What the setting
   guarded is not left open: node logic never sets a mode from what a client sends, and has no
   chmod. A file it makes is `0666` less the umask and a directory `0777` less the umask; a
   directory in a setgid root gets its setgid bit from the root, by the kernel.

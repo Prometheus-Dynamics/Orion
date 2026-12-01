@@ -48,7 +48,7 @@ pub(crate) fn connect(socket: &Path, name: &str, roles: Roles) -> Orion {
 }
 
 /// Something running beside the tool until it is dropped: a provider, an executor.
-struct Beside {
+pub(crate) struct Beside {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -205,7 +205,7 @@ impl Executor for Scripts {
 }
 
 /// An executor of `script` workloads, serving until told to stop.
-fn executor(socket: &Path) -> Beside {
+pub(crate) fn executor(socket: &Path) -> Beside {
     let socket = socket.to_owned();
     let (ready, started) = std::sync::mpsc::channel();
     let beside = Beside::start(move |stop| {
@@ -418,6 +418,53 @@ fn topic_read_watch_and_publish() {
         "{out}"
     );
     drop(ticking);
+
+    // Watch from a while back: what was published in the last ten seconds first, on the
+    // board and across the network alike. The minute-old one is not asked for.
+    let gauge = connect(board.socket(), "gauge", Roles::CLIENT);
+    let mut level = gauge
+        .declare(&TopicDecl {
+            name: "tank.level",
+            fields: &fields![count: Int],
+            history: 64,
+            expiry_ms: 0,
+            max_payload: 8,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare");
+    let now = SampleTime::now().as_nanos();
+    for (ago_ms, value) in [(60_000_u64, 1_i64), (300, 2), (200, 3), (100, 4)] {
+        let time = SampleTime::from_nanos(now - ago_ms * 1_000_000);
+        level
+            .publish(FieldId(0), time, &value.to_le_bytes())
+            .expect("publish");
+    }
+    let counts = |out: &str| -> Vec<i64> {
+        out.lines()
+            .map(|line| {
+                let (_, count) = line.split_once(" count = ").expect("a sample's line");
+                count.parse().expect("a count")
+            })
+            .collect()
+    };
+    let network = format!("orion+tcp://{}", board.network());
+    let across = |line: &str| {
+        let mut words = vec!["--address".to_owned(), network.clone()];
+        words.extend(line.split_whitespace().map(str::to_owned));
+        run(&words)
+    };
+    for (code, out, _) in [
+        ctl(
+            &board,
+            "topic watch tank.level --back 10000 --count 3 --for 5000",
+        ),
+        across("topic watch tank.level --back 10000 --count 3 --for 5000"),
+    ] {
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(counts(&out), [2, 3, 4], "{out}");
+    }
+    drop(level);
+
     let (code, out, _) = ctl(&board, "topic watch nobody.here --for 100");
     assert_eq!(
         (code, out.as_str()),
@@ -542,7 +589,7 @@ fn workload_put_and_remove() {
     assert_eq!(code, 1);
     assert_eq!(
         out,
-        "nightly is Pending on board: no executor runs this kind\nnightly did not get there in time\n"
+        "nightly is Pending on board: no executor offers its kind\nnightly did not get there in time\n"
     );
 
     let _executor = executor(board.socket());
@@ -555,7 +602,10 @@ fn workload_put_and_remove() {
     assert_eq!(out.lines().last(), Some("nightly is Running on board"));
 
     // One the executor cannot start is reported failed, with the executor's reason.
-    let (code, out, _) = ctl(&board, "workload put bad --kind script --spec broken");
+    let (code, out, _) = ctl(
+        &board,
+        "workload put bad --kind script --spec broken --restart never",
+    );
     assert_eq!(code, 1);
     assert_eq!(
         out.lines().last(),

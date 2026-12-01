@@ -651,3 +651,109 @@ fn a_page_of_long_names_is_cut_by_its_bytes_and_goes_on_after() {
         .collect();
     assert_eq!(seen, want);
 }
+
+/// A root the settings got wrong is refused on its own: the rest are offered, the board says
+/// why in its hello, and `orion file fetch` from it says why too, not only that nothing was
+/// found.
+#[test]
+fn a_root_set_wrong_is_refused_alone_and_said_in_the_hello_and_by_a_fetch_from_it() {
+    let rooted = rooted(
+        "refused",
+        Options {
+            conf: "files.root.cache = relative rw\nfiles.root.cache2 = /tmp rx\n".into(),
+            ..Options::default()
+        },
+    );
+    let orion = rooted.board.connect("tool").expect("connect");
+    // The others are offered as they were.
+    let (given, bytes) = fetch(&orion, "roots/logs/boot.log");
+    assert_eq!(given.state, FileState::Committed, "{}", given.detail);
+    assert_eq!(bytes, b"booted\n");
+
+    // The hello says each, a line each.
+    let cache = "root cache refused: \"relative\" is not a whole path";
+    let mode = "root cache2 refused: \"rx\" is neither rw nor ro";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let fact = loop {
+        let node = orion.node().expect("node");
+        if let Some(fact) = node.facts.iter().find(|fact| fact.name == "files") {
+            break String::from_utf8(fact.value.clone()).expect("text");
+        }
+        assert!(Instant::now() < deadline, "no files fact: {:?}", node.facts);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let lines: Vec<&str> = fact.lines().collect();
+    assert_eq!(lines.len(), 2, "{fact}");
+    assert_eq!(lines[0], cache, "{fact}");
+    assert_eq!(lines[1], mode, "{fact}");
+
+    // And a fetch from one, as a person asks, says why.
+    let into = Scratch::new("refused-into");
+    let args = [
+        "--address",
+        &rooted.board.socket().display().to_string(),
+        "file",
+        "fetch",
+        "roots/cache/a",
+        &into.join("a").display().to_string(),
+    ]
+    .map(str::to_owned);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = orion_ctl::run(&args, &mut out, &mut err);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains(&format!("the board says: {cache}")), "{said}");
+    // A root that is there, with no such file, says only that.
+    let args = [
+        "--address",
+        &rooted.board.socket().display().to_string(),
+        "file",
+        "fetch",
+        "roots/logs/none",
+        &into.join("b").display().to_string(),
+    ]
+    .map(str::to_owned);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(orion_ctl::run(&args, &mut out, &mut err), 1);
+    assert!(!String::from_utf8_lossy(&out).contains("the board says"));
+
+    // Where every root is refused, `roots/` is not offered at all: a fetch says why still.
+    let alone = TestBoard::start_with(
+        "refused-all",
+        Options {
+            name: "refused-all".into(),
+            conf: "files.root.cache = relative rw\n".into(),
+            ..Options::default()
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let said = loop {
+        let args = [
+            "--address",
+            &alone.socket().display().to_string(),
+            "file",
+            "fetch",
+            "roots/cache/a",
+            &into.join("c").display().to_string(),
+        ]
+        .map(str::to_owned);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = orion_ctl::run(&args, &mut out, &mut err);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(code, 1, "{said}");
+        // Said once node logic has published its hello fact.
+        if said.contains("the board says") || Instant::now() > deadline {
+            break said;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(said.contains(&format!("the board says: {cache}")), "{said}");
+}

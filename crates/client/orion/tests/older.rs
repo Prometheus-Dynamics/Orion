@@ -163,3 +163,191 @@ fn a_level_6_board_takes_plain_writes_and_is_never_sent_one_based_on_a_version()
         assert!(!matches!(error, ClientError::Level { .. }), "{error:?}");
     }
 }
+
+/// A board one level below history: a subscriber that asks for none is as ever, and one that
+/// asks for some is not sent, because that board would send from now on as if nothing were
+/// asked.
+#[test]
+fn a_level_7_board_is_never_asked_for_history() {
+    use orion::topics::{Back, Cursor};
+
+    let dir = orion_scratch::Scratch::new("older-level-7");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 7,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    let history = |error: &Error| {
+        let level = |error: &ClientError| {
+            matches!(
+                error,
+                ClientError::Level {
+                    feature: Feature::History,
+                    needs: 8,
+                    node: 7
+                }
+            )
+        };
+        match error {
+            Error::Client(error) | Error::Topic(orion::topics::TopicError::Client(error)) => {
+                level(error)
+            }
+            Error::Topic(_) => false,
+        }
+    };
+    let asks = [
+        Back {
+            within: Duration::from_secs(1),
+            ..Back::default()
+        },
+        Back {
+            count: 1,
+            ..Back::default()
+        },
+        Back {
+            after: Some(Cursor::default()),
+            ..Back::default()
+        },
+    ];
+    for back in asks {
+        let error = orion
+            .subscribe_back("tank.level", &back)
+            .expect_err("not sent");
+        assert!(history(&error), "{error:?}");
+        assert!(error.to_string().contains("level 8"), "{error}");
+    }
+    // Asking for nothing from history is a plain subscribe.
+    orion
+        .subscribe_back("tank.level", &Back::default())
+        .expect("plain");
+}
+
+/// A board one level below watches: a watch on a prefix is not sent to it, saying it needs
+/// level 9, and the session goes on, subscribing to topics one by one as ever.
+#[test]
+fn a_level_8_board_is_never_asked_to_watch_a_prefix() {
+    let dir = orion_scratch::Scratch::new("older-level-8");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 8,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    let error = orion.watch("tank.").expect_err("not sent");
+    let level = |error: &ClientError| {
+        matches!(
+            error,
+            ClientError::Level {
+                feature: Feature::TopicWatch,
+                needs: 9,
+                node: 8
+            }
+        )
+    };
+    let refused = match &error {
+        Error::Client(error) | Error::Topic(orion::topics::TopicError::Client(error)) => {
+            level(error)
+        }
+        Error::Topic(_) => false,
+    };
+    assert!(refused, "{error:?}");
+    assert!(error.to_string().contains("level 9"), "{error}");
+    orion.subscribe("tank.level").expect("plain");
+}
+
+/// A board one level below stopped workloads: a workload is not stopped, started or put
+/// stopped there, since it would take the put as one to run; a plain put is as ever.
+#[test]
+fn a_level_9_board_is_never_asked_to_keep_a_workload_stopped() {
+    use orion::workloads::{RestartPolicy, Workload};
+
+    let dir = orion_scratch::Scratch::new("older-level-9");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 9,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    let level = |error: &ClientError| {
+        matches!(
+            error,
+            ClientError::Level {
+                feature: Feature::StoppedWorkload,
+                needs: 10,
+                node: 9
+            }
+        )
+    };
+    let workload = Workload {
+        name: "camera",
+        kind: "script",
+        spec: b"run",
+        node: None,
+        restart: RestartPolicy::Never,
+    };
+    let error = orion
+        .workloads()
+        .put_stopped(&workload, &[])
+        .expect_err("not sent");
+    assert!(level(&error), "{error:?}");
+    assert!(error.to_string().contains("level 10"), "{error}");
+    let error = orion.workloads().stop("camera").expect_err("not sent");
+    assert!(level(&error), "{error:?}");
+    let error = orion.workloads().start("camera").expect_err("not sent");
+    assert!(level(&error), "{error:?}");
+    // Nothing reached the board: there is no such workload there.
+    orion
+        .workloads()
+        .put(&workload)
+        .expect("a plain put is sent");
+    let told = orion
+        .workloads()
+        .wait("camera", Duration::from_secs(10), |_| true)
+        .expect("not refused")
+        .expect("told where it is");
+    assert_eq!(told.state, orion::workloads::WorkloadState::Pending);
+}
+
+/// A board one level below the host name is never asked to set it.
+#[test]
+fn a_level_10_board_is_never_asked_its_host_name_or_to_set_it() {
+    let dir = orion_scratch::Scratch::new("older-level-10");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 10,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    for name in [Some(Some("left")), Some(None), None] {
+        let error = match name {
+            Some(name) => orion.set_host_name(name),
+            None => orion.host_name(),
+        }
+        .expect_err("not sent");
+        assert!(
+            matches!(
+                &error,
+                Error::Client(ClientError::Level {
+                    feature: Feature::HostName,
+                    needs: 11,
+                    node: 10
+                })
+            ),
+            "{name:?}: {error:?}"
+        );
+        assert!(error.to_string().contains("level 11"), "{error}");
+    }
+}

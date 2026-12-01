@@ -284,6 +284,11 @@ async fn serve(
                             request: Bytes(&[]),
                             max_held: 0,
                             max_hold_ms: 0,
+                            back_ms: 0,
+                            count: 0,
+                            after: orion_types::SampleTime::ZERO,
+                            after_n: 0,
+                            boot: 0,
                         },
                     )
                     .await;

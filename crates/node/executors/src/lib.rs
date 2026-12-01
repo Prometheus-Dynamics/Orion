@@ -71,6 +71,13 @@ fn stamp(store: &Store, name: &WorkloadName) -> HlcTimestamp {
         .map_or(HlcTimestamp::ZERO, |version| version.stamp)
 }
 
+/// Whether the record of the workload `name` says it is stopped, if there is a record.
+fn kept_stopped(store: &Store, name: &WorkloadName) -> Option<bool> {
+    let version = store.get(RecordClass::Workload, name.as_str())?;
+    let kept = WorkloadPut::decode(&version.value).ok()?;
+    Some(kept.stopped.unwrap_or(false))
+}
+
 /// An executor: the kinds it offered, and whether it has said what it has.
 #[derive(Debug)]
 struct Offering {
@@ -361,18 +368,25 @@ impl Workloads {
         match asked.kind {
             kind::WORKLOAD_PUT => {
                 let put: WorkloadPut<'_> = asked.body()?;
-                let workload = Workload::from_put(&put)?;
+                self.based(store, &put.name, put.based_on)?;
+                // A put that does not say whether it is stopped (a writer below level 10)
+                // keeps what the record says: a new workload runs.
+                let mut workload = Workload::from_put(&put)?;
+                workload.stopped = put
+                    .stopped
+                    .or_else(|| kept_stopped(store, &put.name))
+                    .unwrap_or(false);
                 let name = workload.name.clone();
-                self.based(store, &name, put.based_on)?;
                 // What should run is a record: kept, saved, and known to the other nodes. As
-                // it was sent, but for what the write was based on: that is of this one write,
-                // and no part of what should run.
+                // it was sent, but for what the write was based on, which is of this one write
+                // and no part of what should run, and with whether it is stopped said.
                 let unbased;
-                let record = if put.based_on.is_some() {
+                let record = if put.based_on.is_some() || put.stopped.is_none() {
                     let mut bytes = vec![0_u8; asked.payload.len() + 8];
                     let len = encode_fields(
                         &WorkloadPut {
                             based_on: None,
+                            stopped: Some(workload.stopped),
                             ..put.clone()
                         },
                         &mut bytes,

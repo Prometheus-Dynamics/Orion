@@ -129,7 +129,7 @@ The sections below are the crates the handle is made of.
 | Address | Written | What it is |
 | --- | --- | --- |
 | Local | `/run/orion/orion.sock` or `unix:<path>` | the socket of the comm core on this board. Descriptors travel here and nowhere else. |
-| Network | `orion+tcp://host[:port]`, with `#<key in hex>` to accept only that node | a comm core on the network. Port 9200 unless told. |
+| Network | `orion+tcp://host[:port]`, with `#<key in hex>` to accept only that node | a comm core on the network. Port 9200 unless told. A link-local IPv6 address has its zone as this machine names the interface: `orion+tcp://[fe80::2%eth0]`, or its number, `[fe80::2%12]`, as Windows writes it. A number is read on every system, a name wherever the interface is listed; it is kept as written, when shown and when connecting again. |
 | Serial | `serial:<path>[@baud]`, with `#<key in hex>` to accept only that board | a comm core at the other end of a serial line, 115200 unless told. |
 
 `Session::over_link` takes a link that someone else opened, as one descriptor.
@@ -244,7 +244,10 @@ the board asks for it when it polls, and the session answers whenever it is pump
 `orion/boards` ([`comm.md`](comm.md), "The boards heard"): each one's name, addresses, port, key
 fingerprint, cluster, state, security and clock as it announces them, and `trust`, how the
 board's keys know it (`Enrolled`, `Discovered`, `Revoked`, `KeyMismatch`, `Incompatible`,
-`Open` with security off, `Unreadable`). Nothing in it is proven; nothing connects. A board that
+`Open` with security off, `Unreadable`). Each address is a `HeardAt`: its `ip`, and on the
+board's own socket, for a link-local one, the `zone` it was heard on; `url(port)` is where to
+open a session to it (`orion+tcp://[fe80::2%eth0]:9200`). Over the network the zone is left
+out: it names the board's interface, not this machine's. Nothing in it is proven; nothing connects. A board that
 announces nothing has no such file and is refused `not found`. To follow it, subscribe to
 `orion.boards` and read again when `changes` moves. `node().clock()` says whether the board's clock is set, `synced` or `unset`, so a tool can offer
 the time when it is not (`orion-ctl node time` says so). `enroll(public_key, name, enrollment_key)` asks the board to
@@ -254,7 +257,13 @@ it is sent) and `Pending` until approved without. The answer (`node::Enrollment`
 what the operator may do, and the board's key. `security_precheck(SecurityTo::On | Off)` is
 what Orion has against turning the board's security switch that way, as `missing: ...` /
 `busy: ...` lines and none when nothing is. It changes nothing, and needs a node at level 5
-(`Feature::SecurityPrecheck`).
+(`Feature::SecurityPrecheck`). `set_host_name(Some(name))` gives the board the host name
+`name`, the kernel's and `<name>.local`, never its node name, and `set_host_name(None)` sets it
+back ([`comm.md`](comm.md), "The host name, set over a session"). The answer
+(`node::HostNameNow`) has the name now, the one the board had from its image (still answered),
+and what was not done, in words. It needs `name.set` with security on, and a node at level 11
+(`Feature::HostName`). `host_name()` asks the same answer and changes nothing: no grant is
+needed to read it. A node below level 11 is not asked either way (`Error::Level`).
 
 **There is one way back.** A call that fails with an error for which `is_lost` is true means
 the connection broke or the comm core went quiet. `reconnect` connects again to the same
@@ -308,8 +317,42 @@ what is published from then on. `Latest` first gives it the newest sample of eac
 has one and has not passed `expiry_ms`, each with its own time. A subscriber that reads the ring
 has `subscriber.latest(field)` for that.
 
+A subscriber may ask for what was published before it subscribed: `topics.subscribe_back(topic,
+request, &Back { within, count, after })`, or `orion.subscribe_back(topic, &back)`. `within`
+is how far back, `count` at most how many of each field, and `after` a `Cursor` to carry on from.
+Off the board it is sent what the ring still keeps of that, oldest first, each sample flagged
+`HISTORY`, then what is published from then on, with nothing lost or sent twice between the two.
+The first is also flagged `TRUNCATED` when something asked for may be missing: the ring no
+longer kept it, it did not fit what may wait to be sent (the newest are kept), or the cursor is
+from before the board last started (then it is sent as if it had no cursor). On the board the
+subscriber reads the ring itself, and is given the same: the same samples, picked by the same
+rule (`orion-backfill`), with the same marks, from the oldest the ring keeps. Only the limit
+on what may wait to be sent does not apply there, as nothing waits.
+
+`subscriber.cursor()` is where the subscriber is: the newest time it has read, how many samples
+at exactly that time, and the board's boot those times count from. Ties are why it has the
+count: two samples may share a time. A subscriber that asked for history and reconnects is sent
+what it had not read, from its cursor; one that asked for none starts from now again, as ever.
+A node below level 8 is not asked for history (`ClientError::Level`). `orion topic watch TOPIC
+--back MS` starts that far back.
+
 `wait` sleeps on the subscriber's doorbell and on the session together, so nothing is polled on
 a timer and the session is kept up while the program sleeps.
+
+A `Subscriber` dropped ends its subscription (`Unsubscribe`), unless another subscriber of the
+same session holds the same topic: the comm core keeps one subscription a session.
+
+Every topic under a prefix: `topics.watch("arm.")` or `orion.watch("arm.")` gives a
+`TopicsUnder`. Its `next()` gives `Under::Appeared(name)` when a topic under the prefix is
+there or declared, `Under::Gone(name)` when its publisher goes (and `Appeared` again when one
+declares it again), and `Under::Sample(name, sample)` or `Under::Lost(name, n)` for each topic
+in turn; `wait(for)` is one wait for all of them. Each named topic is subscribed to as it is
+named, so on the board it is read from its ring. `names()` lists them, and at most
+`MAX_UNDER` (256) are kept: one more is left out and `truncated()` says so. After a reconnect
+the watch asks again by itself the first time it is used, and nothing is named twice. Dropping it ends the watch and
+its subscriptions. A node below level 9 is not asked (`ClientError::Level`). Only this board's
+topics: not another node's, not history, and not yet from C or the browser. A program that
+never watches links none of it.
 
 ## Buffer topics
 
@@ -396,6 +439,17 @@ again. A program that reads too slowly for too long does not grow without bound:
 holds 1,024 changes, then stops taking them, and once the program has read what it holds the
 watch asks for everything newer than the last change it was given. No record is missed; one
 that changed several times in between is seen at its latest.
+
+**One number for "something changed".** Node logic publishes the topic `orion.records`:
+`revision`, how many changes to the records it has taken in, and `started_ms`, when it started
+(milliseconds after the epoch). Every change counts, of every class, desired or observed,
+written on this board or merged from another: one for each record changed, and one when more
+changed at once than node logic kept track of. A read never moves it. A program keeps the pair
+it last acted on and acts again when either differs; `started_ms` tells a count that started
+again with node logic from one that went back. The count is the board's own: two boards with
+the same records have different counts. A subscriber is given the newest at once (on the
+board, with `Back { count: 1, .. }`), then each new one. It needs no level: a board without
+it has no such topic.
 
 ## Actions
 
@@ -760,6 +814,16 @@ used to run out its time.
 the board and the SHA-256 of what must be there. Orion starts it only when every one is in
 place, and until then says which it waits for.
 
+A workload can be kept and not run (level 10). `put_stopped(workload, files)` puts it
+`Stopped` from the first: it is never started, for a program installed disabled or staged
+before its configuration. `stop(name)` stops one that runs and keeps it, `Stopped`; `start(name)`
+runs it again. Both read the workload's record and write it again with that changed, based on
+the stamp it was read with, so a write between is refused as stale, not lost. A plain `put` of
+a stopped workload keeps it stopped. A node below level 10 is asked none of these
+(`ClientError::Level`). `orion workload put --stopped`, `orion workload stop NAME` and `orion
+workload start NAME` do the same; a state the tool does not know (from a newer node) is said as
+such, with its number.
+
 ## From a web page
 
 `web/client` is the client for a browser: one TypeScript file with no dependencies, built to
@@ -785,6 +849,30 @@ clicks.publish(0, BigInt(Date.now()) * 1000000n, payload);
 
 const result = await orion.run({ name: "pump.start" }, (step) => show(step.percent));
 ```
+
+`subscription.close()` ends the subscription at the comm core only when no other subscription
+of the page holds the same topic: the comm core keeps one subscription a session, so two of a
+page to one topic share it.
+
+A subscriber may ask for what was published before it, as `subscribe_back` does: a third
+argument `{ withinMs, count, after }`. What matches comes first, each sample with `history`
+set and the first with `truncated` set if something may be missing before it, then what is
+published from then on. `subscription.cursor()` is where it is (`time`, `n`, `boot`); a page
+that keeps it and connects again carries on with `{ after: cursor }`, nothing sent twice or
+missed. The page does not reconnect by itself: it connects again and subscribes again. A
+board below level 8 (`HISTORY_LEVEL`; `orion.level` is what the board said) is not asked, and
+the subscribe is rejected with `TooOld`.
+
+```js
+const level = await orion.subscribe("tank.level", draw, { withinMs: 10_000 });
+// ... the page's connection ends; later:
+const again = await Orion.connect("ws://board.local:8080/orion", "dashboard");
+await again.subscribe("tank.level", draw, { withinMs: 10_000, after: level.cursor() });
+```
+
+`orion.hostName()` is the board's host name (`{ name, default, said }`), and
+`orion.setHostName("left")` sets it, `null` setting it back, as `host_name` and `set_host_name`
+do. A board below level 11 (`HOST_NAME_LEVEL`) is not asked: `TooOld`.
 
 A request the board refuses throws `Refused`, with the board's code in `code`. Records, files
 and workloads are not in the web client. After changing `src/orion.ts`, run
@@ -814,13 +902,42 @@ while (orion_wait(level, 1000) >= 0)
     while (orion_next(level, &sample, bytes, sizeof bytes) == 1) { /* one sample */ }
 ```
 
+History, as `subscribe_back` gives it: `orion_subscribe_back(orion, topic, within_ms, count,
+after, &out)` is first sent what the topic keeps of the last `within_ms`, at most `count` of
+each field's newest, or what came after the cursor `after`. `orion_flags(subscriber)` gives
+the flags of the sample last read: `ORION_HISTORY` on those sent from history, and
+`ORION_TRUNCATED` on the first of them when some of what was asked is no longer kept.
+`orion_cursor(subscriber, &cursor)` says where it is; a program that keeps the `OrionCursor` it
+last had carries on from there when it starts again. A board below level 8 is not asked for
+history: `ORION_E_VERSION`, as for every call a board is too old for.
+
+```c
+OrionCursor saved;                              /* read back from where the program kept it */
+orion_subscribe_back(orion, "tank.level", 0, 0, have_saved ? &saved : NULL, &level);
+/* ... read ... */
+if (orion_cursor(level, &saved) == 1) { /* keep it */ }
+```
+
+The host name: `orion_host_name(orion, &name, buffer, sizeof buffer)` asks it, and
+`orion_set_host_name(orion, "left", &name, buffer, sizeof buffer)` sets it, `NULL` or `""`
+setting it back. The three strings of the answer (`name`, `default_name`, `said`) are written
+into the caller's buffer, which 512 bytes always holds; a smaller one that does not is
+`ORION_E_BUFFER`, nothing written. A board below level 11 is not asked: `ORION_E_VERSION`.
+
+```c
+OrionHostName name; char buffer[512];
+if (orion_host_name(orion, &name, buffer, sizeof buffer) == ORION_OK) puts(name.name);
+```
+
 Every call returns `ORION_OK`, a positive count where the header says so, or a negative
 status; `orion_last_error()` says why in words. Nothing allocates memory the caller frees but
 the handles. No thread is started. A handle belongs to the thread that made its session, and
 must not be used after it is closed.
 
-The version is a major and a minor. Something added raises the minor; anything that would
-break a caller raises the major, and with it the library's name.
+The version is a major and a minor. Something added raises the minor, at the release that
+ships it; anything that would break a caller raises the major, and with it the library's name.
+A program built against an earlier header of the same major runs with a later library
+(`tests/c/1.0/orion.h` is kept for that test).
 
 ## The command line
 
@@ -846,8 +963,10 @@ action    run NAME [--node N | --resource R] [--args TEXT]
                    [--deadline MS [--detached]] [--for MS]
 action    attach CALL [--for MS]
 workload  put NAME --kind K [--spec TEXT | --spec-file PATH] [--node N]
-                   [--restart always|on-failure|never] [--for MS]
+                   [--restart always|on-failure|never] [--stopped] [--for MS]
 workload  remove NAME [--force] [--for MS]
+workload  stop NAME [--for MS]
+workload  start NAME [--for MS]
 file      push DESTINATION PATH
 file      pull DESTINATION URL --size BYTES --sha256 HEX [--for MS]
 file      fetch NAME PATH [--bound BYTES] [--give-up MS]   a file offered on the board; goes on from what PATH holds

@@ -392,3 +392,43 @@ fn in_recovery_the_recovery_keys_decide() {
         }
     }
 }
+
+/// The kernel's host name is set only to a host name, and only for the comm core's user.
+#[test]
+fn the_host_name_is_set_only_to_one_label_and_only_for_the_comm_cores_user() {
+    let uid = rustix::process::getuid().as_raw();
+    let ours = lab("host-name", Switch::On, uid, Duration::from_secs(30));
+    for bad in ["Left", "-left", "left.local", "", &"a".repeat(64)] {
+        let refused = ours.client.host_name(bad).expect_err(bad);
+        assert!(
+            refused.to_string().contains("is not a host name"),
+            "{bad}: {refused}"
+        );
+    }
+    // A good one reaches the kernel, which says whether this process may set it.
+    let before = rustix::system::uname().nodename().to_owned();
+    match ours.client.host_name("left") {
+        Ok(()) => {
+            // Root: put back.
+            rustix::system::sethostname(before.as_bytes()).expect("put back");
+        }
+        Err(refused) => assert!(
+            refused.to_string().contains("could not be set to left"),
+            "{refused}"
+        ),
+    }
+    let other = lab(
+        "host-name-other",
+        Switch::On,
+        uid + 1,
+        Duration::from_secs(30),
+    );
+    let refused = other
+        .client
+        .host_name("left")
+        .expect_err("not the comm core");
+    assert!(
+        refused.to_string().contains("only the comm core's user"),
+        "{refused}"
+    );
+}

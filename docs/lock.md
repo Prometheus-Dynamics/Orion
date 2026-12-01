@@ -227,6 +227,8 @@ what to change.
     `orion_run_detail` (session, deadline, detached), and `orion_cancel_reason` with
     `ORION_CANCEL_*`, where `ORION_CANCEL_DEADLINE` is a run its caller was told timed out
     with code 110.
+
+  A device is not a caller, so run handles are not its to use. The C library has no actions.
 - **C57.** A hello on a link always begins a session: one inside an open session on a link
   ends it and begins the next, and an ended session's late frames never reach the next.
   `RejectReason::NoSession` (6) answers a frame where a hello was due (**Add**; an open enum).
@@ -649,8 +651,241 @@ what to change.
   nothing is recorded or stamped as passed after one. `scripts/gate-self-test.sh` proves it
   on planted failures, called as the gate calls them and where `-e` is ignored.
   No interface changes; no wire changes; level 7.
-
-  A device is not a caller, so run handles are not its to use. The C library has no actions.
+- **I117.** The whole gate leaves the size gate's builds to CI when a size key is new
+  (`not-run(ci-only:N-of-M-size-keys-new)`), and runs it here when every key is measured.
+  `scripts/release-check.sh` takes that not-run only where CI's size gate passed at that
+  commit. Heavy work refuses a cgroup whose CPU weight is not 100, or that is idle. No interface
+  changes; no wire changes; level 7.
+- **I118.** `scripts/size-key.py` lists the files once, and the size gate's self-test takes its
+  keys all at once: 6 to 10 s, from 40 to 180. The feature matrix keeps 6 shards, measured
+  against 3 (`scripts/matrix-ab.sh`). No interface changes; no wire changes; level 7.
+- **I119.** The lane keys' self-test runs beside the tests (`beside` in `scripts/gate.sh`), on
+  CI's main runner too, where it ran alone for 58 s on every push. No interface changes; no wire
+  changes; level 7.
+- **I120.** I119 taken back: beside the tests on CI's 4-core runner, the lane keys' self-test
+  only shared its cores (main step 185 s against 187 to 198). The self-test runs before the
+  tests again. No interface changes; no wire changes; level 7.
+- **I121.** The tests and fuzz steps are keyed after their build, by their binaries' allocated
+  sections (`scripts/elf-alloc-key.py`) and the files they read. A comment appended to a core
+  crate runs no test binary. Crates that reach outside, or mention `CARGO_MANIFEST_DIR`, keep
+  the source key. No interface changes; no wire changes; level 7.
+- **I122.** `scripts/measure-change.sh` takes `MEASURE_CHANGE=comment|unused-fn|used=TEXT`,
+  so that a gate's cost is measured for code that is built and never runs, and for code that
+  runs. No interface changes; no wire changes; level 7.
+- **I123.** The lane keys' self-test runs its cases in four forked workers, each case in a
+  hard-linked copy, not a process each. It takes 11 CPU-s, from 16 to 17, and stays within CI's
+  60 CPU-s bound (I121 went past it there). No interface changes; no wire changes; level 7.
+- **I124.** The lane keys read each program once per process, keyed by the file as it stands,
+  so CI's two names for one 533 MB Chromium no longer cost 64 CPU-s in the keys' self-test
+  (now 11.7 of 60). The video test records what its throttled link carried, and the page
+  reports more, for the open intermittent stall. No interface changes; no wire changes;
+  level 7.
+- **I125.** The test filters' listing is kept under a package's source key and its binary key,
+  so a package reused by its binaries after the source key moved still has its tests listed;
+  one with neither kept is listed then. No interface changes; no wire changes; level 7.
+- **I126.** A package whose build makes no test executable is keyed by its binaries over none,
+  so a comment in a crate it builds no longer runs its zero tests. One the build made nothing
+  of still runs. No interface changes; no wire changes; level 7.
+- **I127.** `scripts/measure-change.sh` takes several files as one change, with a comment each
+  file's language reads as one. No interface changes; no wire changes; level 7.
+- **I128.** A `#[path]` module that names a file in the crates no longer marks its package as
+  reading outside the crates; the dep-info check holds what it compiles in. No interface
+  changes; no wire changes; level 7.
+- **I129.** A test that only starts its own binary again with `current_exe` no longer marks its
+  package as reading outside the crates. No interface changes; no wire changes; level 7.
+- **I130.** `GATE_LANE_SCHEDULE` (`parallel`, the default; `matrix-after-tests`; `shared-jobs`)
+  and `GATE_TRACE_LANES`, for measuring lane schedules; unset, the gate is as before. No
+  interface changes; no wire changes; level 7.
+- **I131.** `CARGO_MAKEFLAGS` (cargo's jobserver) is left out of the lane keys, as
+  `CARGO_TARGET_DIR` is: it changes how many jobs run, not what is built. No interface changes;
+  no wire changes; level 7.
+- **I132.** The test stubs hold each port a board chooses for the life of its test process, so
+  a board stopped to start again on its port finds it free. Test code only. No interface
+  changes; no wire changes; level 7.
+- **I133.** The feature matrix leaves out a crate's single-feature item when it has one feature
+  and no `default` key, since that is its `--all-features` build: 110 items to 108, the same 108
+  unit graphs. Scripts only. No interface changes; no wire changes; level 7.
+- **I134.** The tests lane's run and doctests name the same packages as its build, choosing
+  those to run with a nextest filter: the run builds nothing, and the tests pass on the binaries
+  their keys were taken from. Scripts only. No interface changes; no wire changes; level 7.
+- **I135.** The lane keys read a source's strings as the compiler does, so a raw string with a
+  quote in it no longer hides a path outside the crates after it. Scripts only. No interface
+  changes; no wire changes; level 7.
+- **I136.** A package's paths inside a directory it declares its tests read no longer make it
+  whole-tree, and orion-web-tests declares `web`: it is keyed by `web/`'s contents and by its
+  binaries. Scripts and one manifest's metadata only. No interface changes; no wire changes;
+  level 7.
+- **I138.** The Unix carrier's receive takes a partial frame after the peer hung up as the
+  peer closing, where it spun on the comm core's thread waiting for the rest: a program that dies
+  inside a frame is seen gone, and the comm core goes on serving the others. Nothing on the wire
+  changes, and nothing a program calls.
+- **I137.** For a browser whose name on PATH is a launcher script, the lane keys also hold
+  the version the browser says it is, so a browser updated behind the same launcher reruns the
+  browser tests. Scripts only. No interface changes; no wire changes; level 7.
+- **I139.** With `GATE_CARGO_HOME`, the gate reads its crates from a Cargo home of the repo's own
+  (scripts/cargo-home.sh), fetched from every lock file before any lane, offline, a copy for each
+  lane; the lane keys hold the home's config by content, not its path. Scripts only. No interface
+  changes; no wire changes; level 7.
+- **I140.** The shm crates (one git repository) are pinned at 98fbe0c2. The Unix carrier takes shm-fdpass's
+  `ShortRead` (a peer hung up inside a frame) as the peer closing, and logs that a connection
+  closed inside a frame. Nothing on the wire changes, and nothing a program calls.
+- **I141.** CI installs only the toolchain rust-toolchain.toml pins, and a job stops if any
+  other is installed or active. The size gate's self-test plants another toolchain without the
+  network. No code, wire or interface changes.
+- **I142.** Each gate lane logs when it started and ended and what its Cargo home copy took.
+  Each fuzz target runs the number of runs testing/fuzz/short-runs.tsv gives it, from a fixed
+  seed, with a 45 s cap. Too few runs, too many, or a crash fail the step, and a crash's red
+  gives its input and the command that replays it. The lane keys' self-test runs in the
+  other-systems lane. A killed Cargo home copy is removed. No code, wire or interface changes.
+- **I143.** Shipped binaries are built with the Cargo home's path remapped to /cargo-home
+  (scripts/shipped-remap.sh), so the same crates in any home build the same bytes. The size key
+  no longer holds the home's path. No code, wire or interface changes.
+- **I144.** The shm crates (one git repository) are pinned at 1a89c101. Under shm/ nothing
+  changed from 98fbe0c2. No code, wire or interface changes.
+- **I145.** The shm crates (one git repository) are pinned at f84a02fc. Under shm/ nothing
+  changed from 1a89c101. No code, wire or interface changes.
+- **I146.** The shm crates (one git repository) are pinned at 4142842c. Under shm/ one method
+  was added (`BufferWriter::publish_other`), which Orion does not call. No code, wire or
+  interface changes.
+- **I147.** The shm crates (one git repository) are pinned at cef3018e. Under shm/ nothing
+  changed from 4142842c. No code, wire or interface changes.
+- **I103.** `orion_tcp::Watched` and `TcpCarrier::watch` (**Add**); a listener logs at info when it
+  opens (**Add**), and `orion/state` gains a `network:` line for each (**Add**).
+  `orion_file_roots::from_source` returns the roots and those refused, and never fails (**Change**);
+  `Refused` and `NodeSettings::roots_refused` (**Add**). A `files.root.<name>` line that is not a
+  root no longer stops node logic: it is refused alone, and the hello fact `files` has a line for it
+  (**Change**: the fact may have several lines, up to 1,024 bytes). `orion file fetch` from a
+  refused root says why (**Add**). No wire changes; level 7.
+- **I148.** `scripts/gate.sh` exits 2 before it starts when git's index lists a file the
+  worktree does not have, naming it. No interface changes; no wire changes; level 7.
+- **I105a.** `orion_mdns::At` and `GROUP_V6` (**Add**). `Found::addresses` is `Vec<At>`, and
+  `Browser::interfaces` takes `(index, name)` pairs (**Change**). The responder speaks IPv6 in
+  `ff02::fb` as well, on every interface with an IPv6 address, and announces link-local
+  addresses again, on their own interface (**Change**). `orion/boards` lists a link-local
+  address with its zone, `fe80::2%eth0` (**Change**). No wire changes; level 7.
+- **I149.** `OwnFiles::by_reader` and `OwnFiles::read_by` (**Add**, with defaults). `orion/boards`
+  gives a link-local address's zone to a reader on the board alone; elsewhere, the address alone
+  (**Change**). No wire changes; level 7.
+- **I105b.** `orion_server::beside_on_ipv6` and `no_ipv6`, `orion_connect::socket_addrs` and
+  `zone_index` (re-exported by `orion`), and `orion::heard::HeardAt` (**Add**).
+  `HeardBoard::addresses` is `Vec<HeardAt>` (**Change**). `Address::Network` keeps a zone as
+  written (`[fe80::2%eth0]`, `[fe80::2%12]`) and connects to it (**Change**). The network way
+  in, SSH and the clock listen at `[::]` beside `0.0.0.0`, with `IPV6_V6ONLY` on every IPv6
+  listener (**Change**). No wire changes; level 7.
+- **I150.** `orion_server::left_out` (**Add**). The whole gate's size lane builds and measures
+  a new key (**Change**: it was left to CI). No wire changes; level 7.
+- **I95.** `clippy::indexing_slicing` is denied in `orion-wire` and the `orion-msg-*` crates,
+  outside their tests. The comm core's own files hold a reader's `FileTaken::received` to what
+  was sent (**Change**: it was taken as it came). No interface changes; no wire changes;
+  level 7.
+- **I106.** History for a subscriber (**Add**, level 8, `INTERFACE_LEVEL` 8): `Subscribe`
+  appends `back_ms`, `count`, `after`, `after_n` and `boot`; `Opened` appends `boot`;
+  `SampleFlags::HISTORY` (2) and `TRUNCATED` (4). `Feature::History`: a subscribe that asks
+  for history is never sent to a node below it. `orion-topics`: `Back`, `Cursor`, `HISTORY`,
+  `TRUNCATED`, `Topics::subscribe_back`, `Subscriber::cursor`; `orion`:
+  `Orion::subscribe_back`; `orion_broker::{History, boot_id}`, `Subscription.history`
+  (**Add**). A subscriber that asked for history and reconnects is sent what it had not read
+  (**Change**: it started from now). `orion topic watch --back MS` (**Add**). C and the
+  browser client are unchanged (there is no Python client; this line named one in error).
+- **I151.** `Orion::subscribe` and `subscribe_back` are not inlined into their callers. No
+  interface changes; no wire changes; level 8.
+- **I107.** `orion.host` appends `load_1`, `load_5`, `load_15`, then `cpu<N>_percent` per
+  core (up to 16) and `temp_<sensor>_c` per thermal zone (up to 8), fixed at start; the first
+  five fields keep their indices (**Add**). `temperature_c` looks at `thermal_zone0` to
+  `thermal_zone63` (**Change**: any zone listed). `orion-self-status`: `HostShape`,
+  `HostSource::shape` (default: none), `HostSample.load`, `.cores`, `.zones`, `MAX_CORES`,
+  `MAX_ZONES` (**Add**). No wire changes; level 8.
+- **I108.** `orion-usable` (`crates/testing/usable`, not published): `Bound`, `Over`, `Kind`
+  (**Add**). The browser tests in `ws` and `web-tests` are held to their 90 and 120 s of
+  usable time, at most ten times that on the clock (**Change**: of the clock). No interface
+  changes; no wire changes; level 8.
+- **I152.** `orion.h`: `ORION_HISTORY` (2), `ORION_TRUNCATED` (4), `OrionCursor { u64 time_ns;
+  u64 boot; u32 n; u32 reserved; }` (24 bytes, no padding), `orion_subscribe_back`,
+  `orion_flags`, `orion_cursor` (**Add**). `OrionSample` and every 1.0 call are unchanged; a
+  program built against the 1.0 header runs with this library. `ORION_ABI_MINOR` stays 0 until
+  a release. No wire changes; level 8.
+- **I153.** `orion-backfill` (`crates/core/backfill`): `Ask`, `Backfill`, `Mark`, `plan`
+  (**Add**); `orion_broker::History` is `orion_backfill::Ask` (the same fields). A subscriber
+  on the board's socket that asks for history gets what one across the network gets: `count`
+  applied, `HISTORY` and `TRUNCATED` marked (**Change**: on the board `count` was not applied
+  and nothing was marked). No interface changes; no wire changes; level 8.
+- **I154.** The web client: `subscribe(topic, onsample, back?)` with `Back { withinMs, count,
+  after }`, `Cursor`, `Subscription.cursor()`, `Sample.history` and `.truncated`,
+  `Orion.level`, `HISTORY_LEVEL`, `TooOld` (**Add**). A subscribe that asks for nothing sends
+  the same bytes as before; one that asks is never sent to a board below level 8. No wire
+  changes; level 8.
+- **I155.** The shm crates (one git repository) are pinned at 75c8d529, which only adds to
+  shm-ring-doorbell (`Watcher`, `Doorbell::watcher`, `Doorbell::awake`). The gate checks that
+  every manifest and lock file names that repository at the one revision. No interface
+  changes; no wire changes; level 8.
+- **I156.** Node logic publishes `orion.records` (`revision`, `started_ms`), and
+  `orion_node_app::RECORDS_TOPIC`, `Records::revision` (**Add**). No wire changes; level 8.
+- **I158.** A dropped `Subscriber`, and C's `orion_subscriber_free`, send `Unsubscribe` when
+  no other subscriber of the session holds the topic (**Change**: before, a dropped
+  subscriber stayed subscribed, and `restore` subscribed it again). No interface changes; no
+  wire changes; level 8.
+- **I157.** A watch on a prefix (**Add**, level 9, `INTERFACE_LEVEL` 9): `TopicWatch`
+  (`0x4D`) and `TopicAnnounce` (`0x4E`), `Feature::TopicWatch`; `Topics::watch`,
+  `Orion::watch`, `TopicsUnder`, `Under`, `MAX_UNDER` (**Add**).
+- **I159.** The browser client's `close()` sends `Unsubscribe` only when no other subscription
+  of the page holds the topic (**Change**: before, closing one of two ended both). No
+  interface changes; no wire changes; level 9. The gate: a listing of a package's tests
+  found under one of its keys is kept under the other too, and a package that passed on its
+  inputs with no listing kept is run by the tests lane, not built alone to be listed.
+- **I160.** The test board's workloads are node logic's (`orion_executors::Workloads`), not a
+  copy. No interface changes; no wire changes; level 9.
+- **I161.** A workload kept stopped (**Add**, level 10, `INTERFACE_LEVEL` 10):
+  `WorkloadPut.stopped`, `WorkloadState::Stopped`, `Feature::StoppedWorkload`;
+  `Workloads::put_stopped`, `stop`, `start` (**Add**); the facade's `workloads` feature takes
+  `records` (**Change**). `orion workload put --stopped`, `stop`, `start` (**Add**).
+- **I164.** The shm crates are pinned at 07d6f06b. Their sources are the same as at 75c8d529.
+  `orion` for a board's limit is 5,596,000 (the link came out 5,504 bytes larger). No
+  interface changes; no wire changes; level 10.
+- **I163.** Names and services the image declares for the responder (`mdns.declared`, **Add**):
+  aliases claimed apart and never renamed, and services under the board's own name.
+  `orion_mdns::Announce::aliases`, `Service::kind` as `Cow<'static, str>` (**Change**);
+  `Named::aliases`, `Claim`, `ASK_AGAIN` (**Add**). No wire changes; level 10.
+- **I165.** The stub board's shell: `orion_stubs::Options::shell`, a session helper's path
+  (**Add**), and the `orion-stub-shell-helper` binary in `orion-stubs`. Test crates only; no
+  wire changes; level 10.
+- **I166.** What a file receiver keeps is its own to bound (node.md, "What the receiver keeps"):
+  no room is `FileStatus { state: Rejected, detail }` at the begin. Documents and tests what
+  is there; no interface changes; no wire changes; level 10.
+- **I162.** The board's host name, set over a session (**Add**, level 11, `INTERFACE_LEVEL`
+  11): the wire concept `Board` (`0xC0`–`0xCF`), `HOST_NAME_SET` (`0xC0`) and `HOST_NAME`
+  (`0xC1`), `orion_msg_peers::HostNameSet`, `HostName`; `Feature::HostName`;
+  `Orion::set_host_name`, `node::HostNameNow`; `orion name set|clear|show`; the setting
+  `name.uids` and the grant `name.set`. The login helper's `Ask::HostName`, `Answer::Done`,
+  `LoginClient::host_name` and `host_name_valid`; `orion_mdns::Responder::rename` and
+  `Named::rename` (**Add**). `orion/state` is made again for each reader (**Change**).
+- **I167.** The source revision a build says (release.md, "The revision a build
+  says"): `orion_comm_app::REV` from `ORION_REV` at compile time (**Add**); `rev` in
+  `orion/version` and `(rev …)` in `orion --version` and `orion-recovery --version`
+  (**Change**). No wire change. The gate's step bounds count fair-share seconds, with a hard
+  stop at ten times in wall seconds (`scripts/bounded.py`; tooling, not an interface).
+- **I168.** A red gate keeps what its lanes said: `GATE_KEEP_LOGS`, set by
+  `scripts/run-gate.sh` beside its log, and `scripts/prune-kept-logs.sh` (tooling, not an
+  interface).
+- **I169.** The comm core's `lib.rs` split into `access.rs`, `program.rs` and `links.rs`:
+  nothing a program calls changes (`run`, `run_until` re-exported where they were).
+- **I170.** The host name asked, and set from C and a page (**Add**, level 11, no new level):
+  `HOST_NAME_ASK` (`0xC2`, empty body, answered `HOST_NAME`), `orion_msg_peers::HostNameAsk`;
+  `Orion::host_name`; in C (ABI minor unchanged until a release), `OrionHostName`,
+  `orion_host_name`, `orion_set_host_name`; in the browser client, `HOST_NAME_LEVEL`,
+  `HostNameNow`, `Orion.hostName`, `Orion.setHostName`. `orion name show` asks with the call
+  instead of reading `orion/state` (**Change**); `orion/state` still says the line.
+- **I171.** The shm crates are pinned at 87e4f04b. Their sources are the same as at 07d6f06b.
+  No interface changes; no wire changes; level 11. The browser tests' pages wait with
+  `orion_web_tests::page::UNTIL` and `Waiting` (tests, not an interface). A gate step's
+  seconds waiting on the disk count toward neither its stall nor its fair share
+  (`scripts/bounded.py`, `ORION_BOUND_PRESSURE`, `ORION_BOUND_STATES`; tooling, not an
+  interface).
+- **I174.** The browser tests wait on usable time or a state, never the clock: a sensor's
+  start, the site's answers, a browser's end, and the end of what a subscriber is sent (a mark
+  on the history test's topic). Tests, not an interface; no wire changes; level 11.
+- **I173.** In C, a board below a call's level is `ORION_E_VERSION` for every call, nothing
+  sent: `orion_subscribe_back` asking for history gave `ORION_E_REFUSED` (**Change**, before
+  the C library's first release; ABI minor 0). No wire changes; level 11.
 
 ## Builds
 

@@ -1,6 +1,7 @@
 //! The responder on real sockets: answering on the interface it is given and not on another,
 //! defending its name against a second responder that then takes the tagged one, following
-//! an interface taken away and made again, and saying goodbye.
+//! an interface taken away and made again, and saying goodbye. And on a link with IPv6 alone,
+//! its link-local addresses: announced over `ff02::fb`, and found there with their zone.
 //!
 //! It makes interfaces, so it runs itself again in a network namespace of its own, as that
 //! namespace's root: a veth pair, `mda` and `mdb`, each end an address of its own and both
@@ -14,7 +15,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use orion_mdns::packet::{A, Data, IN, Message, Name, PTR, Question, SRV, TXT};
-use orion_mdns::{Announce, GROUP, Named, ORION, PORT, Reach, Retell, SSH, Service, Settings};
+use orion_mdns::{
+    Announce, At, Boards, GROUP, Named, ORION, PORT, Reach, Retell, SSH, Service, Settings,
+};
 use rustix::net::sockopt;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -22,6 +25,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 const INSIDE: &str = "ORION_MDNS_INSIDE";
 const DONE: &str = "mdns: answered, defended, followed and said goodbye";
+const DONE_V6: &str = "mdns: on a link with IPv6 alone, announced and found with its zone";
 
 fn own_test(name: &str) -> String {
     match module_path!().split_once("::") {
@@ -54,18 +58,19 @@ fn announce(tag: &str) -> Announce {
         tag: tag.to_owned(),
         services: vec![
             Service {
-                kind: ORION,
+                kind: ORION.into(),
                 port: 9200,
                 txt: vec![b"v=2".to_vec(), b"state=running".to_vec()],
                 reach: Reach::everywhere(),
             },
             Service {
-                kind: SSH,
+                kind: SSH.into(),
                 port: 22,
                 txt: Vec::new(),
                 reach: Reach::everywhere(),
             },
         ],
+        aliases: Vec::new(),
     }
 }
 
@@ -274,12 +279,85 @@ async fn scenario() {
     println!("{DONE}");
 }
 
+/// A veth pair with IPv6 alone, `mde` and `mdf`: each end only a link-local address, as on a
+/// direct cable with no DHCP and IPv4 link-local off. A board on `mde` is found from `mdf` at
+/// its link-local address, with `mdf` as its zone, and at no IPv4 address.
+async fn v6_alone() {
+    sh("ip link set lo up");
+    sh("ip link add mde type veth peer name mdf");
+    for end in ["mde", "mdf"] {
+        // No address made from the link's own: only those given here, and at once (no DAD).
+        sh(&format!("ip link set {end} addrgenmode none"));
+    }
+    sh("ip addr add fe80::e/64 dev mde nodad && ip addr add fe80::f/64 dev mdf nodad");
+    sh("ip link set mde up && ip link set mdf up");
+    let only = |name: &str| Settings {
+        interfaces: vec![name.to_owned()],
+    };
+    // The board, on mde.
+    let a = Named::default();
+    let (stop_a, stopped_a) = oneshot::channel::<()>();
+    let a_ran = tokio::task::spawn_local(orion_mdns::run(
+        announce("aaaa"),
+        only("mde"),
+        a.clone(),
+        None,
+        None,
+        async move {
+            let _ = stopped_a.await;
+        },
+    ));
+    named(&a, "cam", Duration::from_secs(5)).await;
+    // Another, on mdf, that browses.
+    let mut other = announce("bbbb");
+    other.name = "other".to_owned();
+    let boards = Boards::default();
+    let (stop_b, stopped_b) = oneshot::channel::<()>();
+    let b_ran = tokio::task::spawn_local(orion_mdns::run(
+        other,
+        only("mdf"),
+        Named::default(),
+        None,
+        Some(boards.clone()),
+        async move {
+            let _ = stopped_b.await;
+        },
+    ));
+    let at = At {
+        ip: "fe80::e".parse().expect("an address"),
+        zone: Some("mdf".to_owned()),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cam = loop {
+        let found = boards.found();
+        if let Some(cam) = found.into_iter().find(|f| f.instance == "cam")
+            && cam.addresses.contains(&at)
+        {
+            break cam;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cam not found at {at}: {:?}",
+            boards.found()
+        );
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        cam.addresses,
+        std::slice::from_ref(&at),
+        "IPv6 alone: {cam:?}"
+    );
+    assert_eq!(cam.addresses[0].to_string(), "fe80::e%mdf");
+    assert_eq!(cam.port, 9200);
+    stop_b.send(()).expect("stop b");
+    b_ran.await.expect("b stopped");
+    stop_a.send(()).expect("stop a");
+    a_ran.await.expect("a stopped");
+    println!("{DONE_V6}");
+}
+
 fn inside() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    tokio::task::LocalSet::new().block_on(&runtime, scenario());
+    on_a_runtime(scenario());
 }
 
 /// Why a network namespace with interfaces of its own cannot be made here, if it cannot.
@@ -301,8 +379,9 @@ fn cannot() -> Option<String> {
     }
 }
 
-#[test]
-fn it_answers_defends_follows_its_interface_and_says_goodbye() {
+/// Runs `test` again in a network namespace of its own, as its root, and asks that it said
+/// `done`; or says why it cannot, and passes, unless `NAMESPACE_TESTS=required`.
+fn in_namespace(test: &str, done: &str, inside: fn()) {
     if std::env::var_os(INSIDE).is_some() {
         inside();
         return;
@@ -318,11 +397,7 @@ fn it_answers_defends_follows_its_interface_and_says_goodbye() {
     let ran = Command::new("unshare")
         .args(["--map-root-user", "--net", "--"])
         .arg(std::env::current_exe().expect("this test"))
-        .args([
-            "--exact",
-            own_test("it_answers_defends_follows_its_interface_and_says_goodbye").as_str(),
-            "--nocapture",
-        ])
+        .args(["--exact", own_test(test).as_str(), "--nocapture"])
         .env(INSIDE, "1")
         .output()
         .expect("the test again, inside");
@@ -332,5 +407,31 @@ fn it_answers_defends_follows_its_interface_and_says_goodbye() {
         String::from_utf8_lossy(&ran.stderr)
     );
     assert!(ran.status.success(), "{said}");
-    assert!(said.contains(DONE), "{said}");
+    assert!(said.contains(done), "{said}");
+}
+
+fn on_a_runtime(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    tokio::task::LocalSet::new().block_on(&runtime, test);
+}
+
+#[test]
+fn it_answers_defends_follows_its_interface_and_says_goodbye() {
+    in_namespace(
+        "it_answers_defends_follows_its_interface_and_says_goodbye",
+        DONE,
+        inside,
+    );
+}
+
+#[test]
+fn on_a_link_with_ipv6_alone_a_board_is_announced_and_found_at_its_link_local_address() {
+    in_namespace(
+        "on_a_link_with_ipv6_alone_a_board_is_announced_and_found_at_its_link_local_address",
+        DONE_V6,
+        || on_a_runtime(v6_alone()),
+    );
 }

@@ -8,7 +8,8 @@
 //!   The second question at the start is for the board that announced itself in the second
 //!   before the first: it does not say again so soon what it has just said (RFC 6762 §6).
 //! - **What is kept.** An instance with its SRV and TXT records, and the addresses of its
-//!   host. It is dropped at its goodbye, and [`KEEP`] after it was last heard: two questions
+//!   host, each with the interface it was heard on: a link-local IPv6 address is found with
+//!   that interface's name as its zone ([`At`]), since only through it is it reached. It is dropped at its goodbye, and [`KEEP`] after it was last heard: two questions
 //!   may go unanswered.
 //! - **Bounded.** [`MOST`] instances; one more is not kept, and counted. An instance keeps
 //!   [`MOST_ADDRESSES`] addresses, and a TXT record of [`MOST_TXT`] bytes at most.
@@ -41,6 +42,24 @@ pub const MOST_ADDRESSES: usize = 8;
 /// The longest TXT record kept, all its strings together.
 pub const MOST_TXT: usize = 1024;
 
+/// An address a board was heard at. A link-local IPv6 address means something only on its
+/// link, so it has the name of the interface it was heard on, its zone: `fe80::1%eth0`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct At {
+    pub ip: IpAddr,
+    /// The interface it was heard on, for a link-local IPv6 address; none for any other.
+    pub zone: Option<String>,
+}
+
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.zone {
+            Some(zone) => write!(f, "{}%{zone}", self.ip),
+            None => write!(f, "{}", self.ip),
+        }
+    }
+}
+
 /// One board heard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
@@ -49,7 +68,7 @@ pub struct Found {
     /// The port of its SRV record.
     pub port: u16,
     /// Its host's addresses, as heard.
-    pub addresses: Vec<IpAddr>,
+    pub addresses: Vec<At>,
     /// Its TXT strings, each `key=value`.
     pub txt: Vec<Vec<u8>>,
     /// When it was last heard.
@@ -65,7 +84,8 @@ struct Kept {
     /// The SRV record: the host and the port.
     at: Option<(Name, u16)>,
     txt: Option<Vec<Vec<u8>>>,
-    addresses: Vec<(IpAddr, Instant)>,
+    /// Each address, the index of the interface it was heard on, and when.
+    addresses: Vec<(IpAddr, u32, Instant)>,
     heard: Instant,
     /// Its TXT strings are a known board's.
     known: bool,
@@ -78,6 +98,8 @@ pub struct Browser {
     /// When the question is next asked on each interface, and how many of the two of its
     /// start are still to ask.
     asks: Vec<(u32, Instant, u8)>,
+    /// The interfaces' names, by index: a link-local address's zone.
+    names: Vec<(u32, String)>,
     refused: u64,
     /// One was refused in the message being heard: counted once for it.
     refusing: bool,
@@ -100,6 +122,7 @@ impl Browser {
             service: Name::dotted(&format!("{kind}.local")).unwrap_or_default(),
             kept: Vec::new(),
             asks: Vec::new(),
+            names: Vec::new(),
             refused: 0,
             refusing: false,
             changes: 0,
@@ -120,10 +143,12 @@ impl Browser {
         Duration::from_millis(low + self.random % (high - low + 1))
     }
 
-    /// The interfaces there are now: a new one is asked on shortly.
-    pub fn interfaces(&mut self, interfaces: &[u32], now: Instant) {
-        self.asks.retain(|(index, ..)| interfaces.contains(index));
-        for &index in interfaces {
+    /// The interfaces there are now, by index and name: a new one is asked on shortly.
+    pub fn interfaces(&mut self, interfaces: &[(u32, String)], now: Instant) {
+        self.asks
+            .retain(|(index, ..)| interfaces.iter().any(|(there, _)| there == index));
+        self.names = interfaces.to_vec();
+        for &(index, _) in interfaces {
             if !self.asks.iter().any(|(asked, ..)| *asked == index) {
                 let wait = self.jitter(20, 120);
                 self.asks.push((index, now + wait, 2));
@@ -191,7 +216,7 @@ impl Browser {
         Some(kept)
     }
 
-    fn record(&mut self, record: &Record, now: Instant) {
+    fn record(&mut self, interface: u32, record: &Record, now: Instant) {
         match &record.data {
             Data::Ptr(instance) if record.name == self.service && record.ttl == 0 => {
                 self.drop_instance(instance);
@@ -242,7 +267,11 @@ impl Browser {
                     {
                         continue;
                     }
-                    let known = kept.addresses.iter().position(|(a, _)| *a == address);
+                    // The same link-local address on two links is two addresses; any other
+                    // is one, wherever it is heard.
+                    let known = kept.addresses.iter().position(|(a, on, _)| {
+                        *a == address && (!link_local(address) || *on == interface)
+                    });
                     match (known, record.ttl) {
                         (Some(at), 0) => {
                             kept.addresses.remove(at);
@@ -250,12 +279,12 @@ impl Browser {
                         }
                         (Some(at), _) => {
                             if let Some(entry) = kept.addresses.get_mut(at) {
-                                entry.1 = now;
+                                entry.2 = now;
                             }
                         }
                         (None, 0) => {}
                         (None, _) if kept.addresses.len() < MOST_ADDRESSES => {
-                            kept.addresses.push((address, now));
+                            kept.addresses.push((address, interface, now));
                             changed = true;
                         }
                         (None, _) => {}
@@ -300,7 +329,7 @@ impl Browser {
         for wanted in 0..3 {
             let records = message.answers.iter().chain(&message.additional);
             for record in records.filter(|record| rank(record) == wanted) {
-                self.record(record, now);
+                self.record(interface, record, now);
             }
         }
     }
@@ -322,7 +351,7 @@ impl Browser {
             self.changes += 1;
         }
         for kept in &mut self.kept {
-            kept.addresses.retain(|(_, heard)| *heard + KEEP > now);
+            kept.addresses.retain(|(_, _, heard)| *heard + KEEP > now);
         }
         let due: Vec<u32> = self
             .asks
@@ -365,12 +394,27 @@ impl Browser {
                 Some(Found {
                     instance: String::from_utf8_lossy(kept.instance.0.first()?).into_owned(),
                     port: *port,
-                    addresses: kept.addresses.iter().map(|(address, _)| *address).collect(),
+                    addresses: kept
+                        .addresses
+                        .iter()
+                        .map(|&(ip, on, _)| At {
+                            ip,
+                            zone: link_local(ip).then(|| self.name_of(on)).flatten(),
+                        })
+                        .collect(),
                     txt: kept.txt.clone()?,
                     heard: kept.heard,
                 })
             })
             .collect()
+    }
+
+    /// The name of the interface whose index is `index`, if it is there.
+    fn name_of(&self, index: u32) -> Option<String> {
+        self.names
+            .iter()
+            .find(|(there, _)| *there == index)
+            .map(|(_, name)| name.clone())
     }
 
     /// How many announcements were of an instance not kept because [`MOST`] were.
@@ -385,4 +429,9 @@ impl Browser {
     pub const fn changes(&self) -> u64 {
         self.changes
     }
+}
+
+/// Whether `ip` is reached only on its link: a link-local IPv6 address.
+fn link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
 }

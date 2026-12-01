@@ -9,15 +9,20 @@
 //! arguments, runs the Rust inside `catch_unwind` so a panic never crosses into C, and turns
 //! the result into a status and a message the caller can ask for.
 
+mod host_name;
+
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 use orion::topics::{
-    Field, FieldId, FieldType, Next, Publisher, SampleTime, Subscriber, TopicDecl, TopicError,
+    Back, Cursor, Field, FieldId, FieldType, Next, Publisher, SampleTime, Subscriber, TopicDecl,
+    TopicError,
 };
 use orion::{Address, ClientError, Error, Options, Orion, Patience, Reply};
+
+pub use host_name::{OrionHostName, orion_host_name, orion_set_host_name};
 
 /// The major version of the surface. A change that breaks a caller raises it.
 pub const ABI_MAJOR: u32 = 1;
@@ -60,6 +65,29 @@ pub struct OrionField {
     pub unit: *const c_char,
 }
 
+/// Where a subscriber is, as C keeps it: [`orion_cursor`], and `after` of
+/// [`orion_subscribe_back`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrionCursor {
+    /// The newest time read.
+    pub time_ns: u64,
+    /// The board's boot the time counts from.
+    pub boot: u64,
+    /// How many samples at exactly that time were read.
+    pub n: u32,
+    /// 0 when written, not read: the layout has no hidden padding.
+    pub reserved: u32,
+}
+
+// The header's layout, checked where it is defined: 24 bytes, nothing hidden.
+const _: () = {
+    assert!(size_of::<OrionCursor>() == 24);
+    assert!(std::mem::offset_of!(OrionCursor, boot) == 8);
+    assert!(std::mem::offset_of!(OrionCursor, n) == 16);
+    assert!(std::mem::offset_of!(OrionCursor, reserved) == 20);
+};
+
 /// One sample, as C receives it.
 #[repr(C)]
 #[derive(Debug, Default)]
@@ -92,6 +120,8 @@ pub struct OrionSubscriber {
     subscriber: Subscriber,
     /// Samples lost since the last one handed to the caller.
     skipped: u64,
+    /// The flags of the last sample handed to the caller.
+    flags: u8,
 }
 
 thread_local! {
@@ -119,9 +149,10 @@ impl From<Error> for Failed {
                 | ClientError::Denied(_)
                 | ClientError::OtherKey { .. }
                 | ClientError::Revision { .. }
-                | ClientError::Layout { .. }
-                | ClientError::Level { .. },
+                | ClientError::Layout { .. },
             ) => ORION_E_REFUSED,
+            // A board below the call's level: nothing was sent, so not a refusal.
+            Error::Client(ClientError::Level { .. }) => ORION_E_VERSION,
             Error::Topic(TopicError::Invalid(_) | TopicError::Publish(_))
             | Error::Client(ClientError::PathTooLong { .. }) => ORION_E_ARGUMENT,
             _ => ORION_E_INTERNAL,
@@ -491,7 +522,7 @@ pub unsafe extern "C" fn orion_publisher_free(publisher: *mut OrionPublisher) {
     }
 }
 
-/// Subscribes to a topic.
+/// Subscribes to a topic. One nobody has declared yet is waited for.
 ///
 /// # Safety
 ///
@@ -503,6 +534,26 @@ pub unsafe extern "C" fn orion_subscribe(
     topic: *const c_char,
     out: *mut *mut OrionSubscriber,
 ) -> i32 {
+    // SAFETY: as the caller promises, passed on.
+    unsafe { orion_subscribe_back(orion, topic, 0, 0, std::ptr::null(), out) }
+}
+
+/// As [`orion_subscribe`], first sent what the topic keeps of the last `within_ms`, at most
+/// `count` of each field's, or what came after `after`: [`orion::topics::Back`]. Zero and null
+/// ask for nothing.
+///
+/// # Safety
+///
+/// As [`orion_subscribe`]; `after` is null or points to an `OrionCursor`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn orion_subscribe_back(
+    orion: *mut OrionHandle,
+    topic: *const c_char,
+    within_ms: u32,
+    count: u32,
+    after: *const OrionCursor,
+    out: *mut *mut OrionSubscriber,
+) -> i32 {
     guarded(|| {
         // SAFETY: null, or a live handle as the caller promises.
         let handle = unsafe { orion.as_ref() }.ok_or_else(|| argument("orion is null"))?;
@@ -511,14 +562,71 @@ pub unsafe extern "C" fn orion_subscribe(
         }
         // SAFETY: the caller promises a NUL-terminated string.
         let topic = unsafe { text(topic, "topic") }?;
-        let subscriber = handle.orion.subscribe(topic)?;
+        // SAFETY: null, or an `OrionCursor` as the caller promises.
+        let after = unsafe { after.as_ref() }.map(|after| Cursor {
+            time: SampleTime::from_nanos(after.time_ns),
+            n: after.n,
+            boot: after.boot,
+        });
+        let back = Back {
+            within: Duration::from_millis(u64::from(within_ms)),
+            count,
+            after,
+        };
         let subscriber = OrionSubscriber {
-            subscriber,
+            subscriber: handle.orion.subscribe_back(topic, &back)?,
             skipped: 0,
+            flags: 0,
         };
         // SAFETY: `out` is not null and the caller promises space for one pointer.
         unsafe { out.write(Box::into_raw(Box::new(subscriber))) };
         Ok(ORION_OK)
+    })
+}
+
+/// The flags of the sample [`orion_next`] or [`orion_latest`] last gave: `ORION_HISTORY`
+/// (2) and `ORION_TRUNCATED` (4). 0 for a null handle.
+///
+/// # Safety
+///
+/// `subscriber` is null or a live subscriber.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn orion_flags(subscriber: *const OrionSubscriber) -> i32 {
+    // SAFETY: null, or a live subscriber as the caller promises.
+    unsafe { subscriber.as_ref() }.map_or(0, |handle| i32::from(handle.flags))
+}
+
+/// Where the subscriber is, for `after` of [`orion_subscribe_back`]. 1 with a cursor in
+/// `out`, 0 before it has read anything.
+///
+/// # Safety
+///
+/// `subscriber` is null or a live subscriber; `out` is null or points to an `OrionCursor`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn orion_cursor(
+    subscriber: *const OrionSubscriber,
+    out: *mut OrionCursor,
+) -> i32 {
+    guarded(|| {
+        // SAFETY: null, or a live subscriber as the caller promises.
+        let handle =
+            unsafe { subscriber.as_ref() }.ok_or_else(|| argument("subscriber is null"))?;
+        if out.is_null() {
+            return Err(argument("out is null"));
+        }
+        let Some(cursor) = handle.subscriber.cursor() else {
+            return Ok(0);
+        };
+        // SAFETY: not null, and the caller promises an `OrionCursor` there.
+        unsafe {
+            out.write(OrionCursor {
+                time_ns: cursor.time.as_nanos(),
+                boot: cursor.boot,
+                n: cursor.n,
+                reserved: 0,
+            });
+        }
+        Ok(1)
     })
 }
 
@@ -604,6 +712,7 @@ pub unsafe extern "C" fn orion_next(
                 Next::Skipped(lost) => handle.skipped += lost,
                 Next::Sample(found) => {
                     let skipped = std::mem::take(&mut handle.skipped);
+                    handle.flags = found.flags.0;
                     // SAFETY: `sample` and `buffer` were checked above and are the caller's.
                     return unsafe { hand_over(found, skipped, sample, buffer, capacity) };
                 }
@@ -634,8 +743,11 @@ pub unsafe extern "C" fn orion_latest(
         }
         match handle.subscriber.latest(FieldId(field)) {
             None => Ok(0),
-            // SAFETY: `sample` and `buffer` were checked above and are the caller's.
-            Some(found) => unsafe { hand_over(found, 0, sample, buffer, capacity) },
+            Some(found) => {
+                handle.flags = found.flags.0;
+                // SAFETY: `sample` and `buffer` were checked above and are the caller's.
+                unsafe { hand_over(found, 0, sample, buffer, capacity) }
+            }
         }
     })
 }
@@ -648,7 +760,7 @@ pub unsafe extern "C" fn orion_latest(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn orion_subscriber_free(subscriber: *mut OrionSubscriber) {
     if !subscriber.is_null() {
-        // SAFETY: not null, made by `Box::into_raw` in `orion_subscribe`, and not yet freed.
+        // SAFETY: not null, made by `Box::into_raw` in `orion_subscribe_back`, and not yet freed.
         let handle = unsafe { Box::from_raw(subscriber) };
         let _ = catch_unwind(AssertUnwindSafe(move || drop(handle)));
     }

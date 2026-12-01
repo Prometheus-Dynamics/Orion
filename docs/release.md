@@ -17,3 +17,19 @@ released and pastes what it printed into the release notes.
 
    A file over its budget either wins the bytes back or has its budget raised in
    `scripts/size-gate.sh`, with the reason, in a change of its own that passes the gate.
+
+## The revision a build says
+
+`orion/version`, `orion --version` and `orion-recovery --version` say the source revision the
+build was made from: `rev <value>`. Orion never reads it from git. A board's image builds Orion
+from a dependency's checkout, which has no history of its own to trust, and a source tarball has
+none at all. Whoever builds stamps it, at compile time:
+
+- **`ORION_REV`**: the full 40-hex commit Orion is built from. An image build takes it from the
+  `source` of `orion` in its `Cargo.lock` (the part after `#`). A build from a worktree may add
+  `-dirty` itself. The value is said as given: one word of at most 64 printable bytes, or the
+  build stops.
+- Unset or empty, the build says `rev unknown`, and is never guessed further. Changing the
+  variable rebuilds `orion-comm-app` and what links it; nothing else is read for it, so a commit
+  or a `git add` rebuilds nothing.
+- `scripts/size-gate.sh` sets forty zeros, so a size stays a function of its key.

@@ -63,7 +63,11 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let path = match args.next() {
         Some(flag) if flag == "--version" || flag == "-V" => {
-            println!("orion-recovery {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "orion-recovery {} (rev {})",
+                env!("CARGO_PKG_VERSION"),
+                orion_comm_app::REV
+            );
             return ExitCode::SUCCESS;
         }
         Some(flag) if flag == "--help" || flag == "-h" => {

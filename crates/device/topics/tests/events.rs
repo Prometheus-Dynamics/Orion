@@ -39,6 +39,7 @@ fn open_rig(with_subscriber: bool) -> TopicRig {
         handle: 60,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     if with_subscriber {
         rig.send(&Demand {
@@ -123,6 +124,7 @@ fn event_emitter_buffers_across_disconnect_tracks_overflow_and_burst_flushes_on_
         handle: 61,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     rig.send(&Demand {
         handle: 61,

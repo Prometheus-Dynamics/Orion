@@ -7,7 +7,11 @@
 #   scripts/run-gate.sh TARGET_DIR LOG
 #
 # GATE_CPUS (a taskset list, every processor if unset) and GATE_JOBS (cargo's -j, cargo's default
-# if unset) keep it to a share of a machine others use too.
+# if unset) keep it to a share of a machine others use too. GATE_CARGO_HOME (a directory) gives the
+# gate the repo's own Cargo home there, offline, with a copy for each lane (scripts/cargo-home.sh).
+# A gate that ends red or stopped keeps what its lanes said beside LOG, in a directory named as
+# LOG is without `.log` (GATE_KEEP_LOGS, scripts/gate.sh); scripts/prune-kept-logs.sh LOG
+# removes it once the change has landed green.
 set -euo pipefail
 [ $# -eq 2 ] || { echo "usage: scripts/run-gate.sh TARGET_DIR LOG" >&2; exit 2; }
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,6 +19,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 at_gate_nice
 export CARGO_TARGET_DIR="$1"
 log="$2"
+export GATE_KEEP_LOGS="${GATE_KEEP_LOGS:-$(dirname "$log")/$(basename "$log" .log)}"
 [ -z "${GATE_JOBS:-}" ] || export CARGO_BUILD_JOBS="$GATE_JOBS"
 pin=()
 [ -z "${GATE_CPUS:-}" ] || pin=(taskset -c "$GATE_CPUS")

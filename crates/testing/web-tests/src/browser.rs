@@ -6,7 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Firefox's settings for a profile that leaves the GPU alone.
 const SOFTWARE_ONLY: &str = "\
@@ -42,7 +42,7 @@ impl Drop for Browser {
 
 /// Ends `child`'s process group, which `child` leads, and waits until it is empty: the
 /// group's other processes are not `child`'s to wait for, so their going is watched for, for
-/// up to ten seconds. Whether it emptied.
+/// up to ten seconds it could use. Whether it emptied.
 #[must_use]
 fn end_group(child: &mut Child) -> bool {
     let group = format!("-{}", child.id());
@@ -55,9 +55,11 @@ fn end_group(child: &mut Child) -> bool {
     };
     signal("-KILL");
     let _ = child.wait();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Ten seconds this process could use, not of the clock (orion-usable): a loaded machine
+    // is slow to end processes too.
+    let mut bound = orion_usable::Bound::new(Duration::from_secs(10));
     while signal("-0") {
-        if Instant::now() >= deadline {
+        if bound.over().is_some() {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));

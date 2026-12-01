@@ -41,6 +41,7 @@ fn opened(rig: &mut SubRig, req: &Sent, handle: u32) {
         handle,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
 }
 
@@ -304,6 +305,7 @@ fn topics_and_subscriptions_share_one_link_without_collision() {
         handle: 42,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     assert_eq!(rig.last_heard(), Some("pub:Open { topic: 0 }"));
 
@@ -312,6 +314,7 @@ fn topics_and_subscriptions_share_one_link_without_collision() {
         handle: 42,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     assert_eq!(rig.last_heard(), Some("sub:Open { topic: 0 }"));
 

@@ -38,6 +38,7 @@ fn open_rig() -> TopicRig {
         handle: 11,
         shared_memory: false,
         ring_bytes: 4096,
+        boot: 0,
     });
     rig
 }

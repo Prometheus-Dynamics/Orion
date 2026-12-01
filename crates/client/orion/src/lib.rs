@@ -56,7 +56,7 @@ use orion_connect::Client;
 
 pub use orion_connect::{
     Address, ClientError, Feature, Identity, LinkRead, LinkWrite, Options, Patience, Reply, Roles,
-    Session, Status, Welcomed,
+    Session, Status, Welcomed, socket_addrs, zone_index,
 };
 pub use orion_types as types;
 
@@ -65,7 +65,10 @@ pub use orion_types as types;
 pub mod topics {
     pub use orion_msg_topics::{Field, FieldType, OnSubscribe};
     pub use orion_topics::RingReader;
-    pub use orion_topics::{Holding, Publisher, Status, Subscriber, TopicDecl, TopicError, Topics};
+    pub use orion_topics::{
+        Back, Cursor, HISTORY, Holding, MAX_UNDER, Publisher, Status, Subscriber, TRUNCATED,
+        TopicDecl, TopicError, Topics, TopicsUnder, Under,
+    };
     #[cfg(target_os = "linux")]
     pub use shm_ring::Ring;
     pub use shm_ring::{FieldId, Flags, Next, Sample, SampleTime, Spec};
@@ -130,6 +133,9 @@ pub mod shell;
 /// Saying what should run, and hearing where it is.
 #[cfg(feature = "workloads")]
 pub mod workloads;
+
+#[cfg(feature = "topics")]
+mod topic_calls;
 
 /// What a call on the client failed with.
 #[derive(Debug)]
@@ -334,13 +340,17 @@ impl Orion {
         client.add(node.clone());
         #[cfg(feature = "topics")]
         let topics = orion_topics::Topics::new(&client);
+        #[cfg(feature = "records")]
+        let records = orion_records::Records::new(&client);
         Self {
             #[cfg(all(feature = "buffers", target_os = "linux"))]
             buffers: orion_buffers::Buffers::new(&client, &topics),
             #[cfg(feature = "topics")]
             topics,
+            #[cfg(feature = "workloads")]
+            workloads: workloads::Workloads::new(&client, &records),
             #[cfg(feature = "records")]
-            records: orion_records::Records::new(&client),
+            records,
             #[cfg(feature = "actions")]
             actions: orion_actions::Actions::new(&client),
             #[cfg(feature = "files")]
@@ -351,8 +361,6 @@ impl Orion {
                 client.add(shells.clone());
                 shells
             },
-            #[cfg(feature = "workloads")]
-            workloads: workloads::Workloads::new(&client),
             client,
             node,
         }
@@ -457,6 +465,35 @@ impl Orion {
         Ok(node::precheck(&self.client, &self.node, to)?)
     }
 
+    /// Gives the board the host name `name`, or the one it had from its image for `None`: the
+    /// kernel's host name and `<name>.local`, never its node name. The name it had from its
+    /// image is still answered beside it. One DNS label, taken as lowercase.
+    ///
+    /// # Errors
+    ///
+    /// [`orion_connect::ClientError::Level`] from a node below
+    /// [`orion_connect::Feature::HostName`]'s level, and nothing is sent. Refused `denied`
+    /// without the grant `name.set` (an operator) or a place in `name.uids` (a program on the
+    /// board), and `invalid name`, in words, for a name that is not one label.
+    pub fn set_host_name(&self, name: Option<&str>) -> Result<node::HostNameNow, Error> {
+        Ok(node::host_name(
+            &self.client,
+            &self.node,
+            Some(name.unwrap_or_default()),
+        )?)
+    }
+
+    /// The board's host name, the one it had from its image, and what was not done, changing
+    /// nothing. Programs on the board and operators may ask, with no grant.
+    ///
+    /// # Errors
+    ///
+    /// [`orion_connect::ClientError::Level`] from a node below
+    /// [`orion_connect::Feature::HostName`]'s level, and nothing is sent.
+    pub fn host_name(&self) -> Result<node::HostNameNow, Error> {
+        Ok(node::host_name(&self.client, &self.node, None)?)
+    }
+
     /// Asks the board to enrol `public_key` as an operator called `name`.
     ///
     /// Who may ask: an administrator on the board (root, on the board's own socket), for any
@@ -536,111 +573,6 @@ impl Orion {
         #[cfg(feature = "records")]
         self.records.restore()?;
         Ok(())
-    }
-
-    /// Declares a topic and returns its publisher.
-    ///
-    /// # Errors
-    ///
-    /// If the comm core refuses: another program publishes it, or there is no room. A topic
-    /// whose subscribers start from its newest values, on a node below that feature's level, is
-    /// not declared: `ClientError::Level`.
-    #[cfg(feature = "topics")]
-    pub fn declare(&self, topic: &topics::TopicDecl<'_>) -> Result<topics::Publisher, Error> {
-        Ok(self.topics.declare(topic)?)
-    }
-
-    /// Makes a ring the program made and writes itself a topic, so that Orion's subscribers
-    /// read the same ring: see [`Topics::adopt`](topics::Topics::adopt).
-    ///
-    /// # Errors
-    ///
-    /// If this session is not on the board, or the comm core refuses: a ring of another shape
-    /// than `topic` is `malformed`.
-    #[cfg(all(feature = "topics", target_os = "linux"))]
-    pub fn adopt(
-        &self,
-        topic: &topics::TopicDecl<'_>,
-        ring: &topics::Ring,
-    ) -> Result<topics::Publisher, Error> {
-        Ok(self.topics.adopt(topic, ring)?)
-    }
-
-    /// Subscribes to a topic. One nobody has declared yet is waited for.
-    ///
-    /// # Errors
-    ///
-    /// If the comm core refuses.
-    #[cfg(feature = "topics")]
-    pub fn subscribe(&self, topic: &str) -> Result<topics::Subscriber, Error> {
-        Ok(self.topics.subscribe(topic, &[])?)
-    }
-
-    /// As [`Orion::subscribe`], with a request that goes to the publisher unread: what this
-    /// subscriber would like of it.
-    ///
-    /// # Errors
-    ///
-    /// If the comm core refuses.
-    #[cfg(feature = "topics")]
-    pub fn subscribe_asking(
-        &self,
-        topic: &str,
-        request: &[u8],
-    ) -> Result<topics::Subscriber, Error> {
-        Ok(self.topics.subscribe(topic, request)?)
-    }
-
-    /// Declares a topic of frames over `pool` and returns its publisher.
-    ///
-    /// # Errors
-    ///
-    /// If this session is not on the board, or the comm core refuses.
-    #[cfg(all(feature = "buffers", target_os = "linux"))]
-    pub fn declare_buffers(
-        &self,
-        name: &str,
-        history: u32,
-        max_meta: u32,
-        pool: buffers::Pool,
-    ) -> Result<buffers::BufferPublisher, Error> {
-        Ok(self.buffers.declare(name, history, max_meta, pool)?)
-    }
-
-    /// Makes a ring and pool the program made and writes itself a topic of frames: see
-    /// [`Buffers::adopt`](buffers::Buffers::adopt).
-    ///
-    /// # Errors
-    ///
-    /// If this session is not on the board, or the comm core refuses.
-    #[cfg(all(feature = "buffers", target_os = "linux"))]
-    pub fn adopt_buffers(
-        &self,
-        name: &str,
-        history: u32,
-        max_meta: u32,
-        ring: &topics::Ring,
-        pool: &buffers::Pool,
-        reader_slots: u64,
-    ) -> Result<buffers::AdoptedBuffers, Error> {
-        Ok(self
-            .buffers
-            .adopt(name, history, max_meta, ring, pool, reader_slots)?)
-    }
-
-    /// Subscribes to a topic of frames.
-    ///
-    /// # Errors
-    ///
-    /// If this session is not on the board, or the comm core refuses.
-    #[cfg(all(feature = "buffers", target_os = "linux"))]
-    pub fn subscribe_buffers(
-        &self,
-        topic: &str,
-        request: &[u8],
-        limits: buffers::HoldLimits,
-    ) -> Result<buffers::BufferSubscriber, Error> {
-        Ok(self.buffers.subscribe(topic, request, limits)?)
     }
 
     /// The records: put, get and watch.

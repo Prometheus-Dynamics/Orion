@@ -86,7 +86,13 @@ pub struct Subscription {
     pub max_hold_ms: u32,
     /// Whether it was given the ring. If not, samples must be sent to it as messages.
     pub shared: bool,
+    /// What it asked of the topic's history, if it is sent samples as messages.
+    pub history: History,
 }
+
+/// What a subscriber asked of what was published before it subscribed: the history fields of
+/// its `Subscribe`. The same type the client plans with on the board (`orion-backfill`).
+pub use orion_backfill::Ask as History;
 
 /// One topic.
 #[derive(Debug)]
@@ -162,6 +168,8 @@ pub struct Topics {
     /// Whether something here carries other nodes' topics across. Without it, a subscription
     /// to one is refused.
     carries_remote: bool,
+    /// Each session's watches on the names under a prefix (`names`).
+    pub(crate) prefixes: Vec<(SessionId, String)>,
 }
 
 impl std::fmt::Debug for Topics {
@@ -183,6 +191,7 @@ impl Topics {
             watchers: Vec::new(),
             offboard_bell: None,
             carries_remote: false,
+            prefixes: Vec::new(),
         }
     }
 

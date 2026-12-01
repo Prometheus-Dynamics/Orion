@@ -9,10 +9,14 @@ use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::CommSettings;
-use crate::heard::Heard;
+use crate::later::Later;
 
 #[path = "boards.rs"]
 mod boards;
+#[path = "declared.rs"]
+mod declared;
+#[path = "host_name.rs"]
+mod host_name;
 
 /// The topic that says how many boards are heard, and moves when `orion/boards` would say
 /// something else: a program subscribes, and reads the file again when it does.
@@ -117,14 +121,45 @@ pub(crate) fn withheld(settings: &CommSettings) -> Option<String> {
 /// Starts the responder for `core`, unless `mdns = false` or there is nothing to announce.
 /// Each way in is announced only on the interfaces it can be reached on: one listening on the
 /// loopback address alone is not announced at all.
-pub(crate) fn start(settings: &CommSettings, core: &mut crate::CommCore, heard: &Heard) {
-    core.announcing = started(settings, core, heard);
+pub(crate) fn start(settings: &CommSettings, core: &mut crate::CommCore, later: &Later) {
+    core.announcing = started(settings, core, later);
     if core.announcing.is_some() {
         core.parts.push("mdns");
     }
+    // The host name, set over a session: with the responder when there is one, and the
+    // kernel's through the login helper either way.
+    let names = host_name::Names::start(
+        &settings.config.state_dir,
+        settings.config.node_name.to_string(),
+        host_name::uids(&settings.name_uids, std::path::Path::new("/etc/passwd")),
+        settings.config.security,
+        kernel(settings),
+        core.announcing.as_ref().map(|on| on.named.clone()),
+    );
+    let names = std::rc::Rc::new(std::cell::RefCell::new(names));
+    let shown = names.clone();
+    later.line(move || shown.borrow().line());
+    core.comm.add_service(host_name::HostNames(names));
 }
 
-fn started(settings: &CommSettings, core: &crate::CommCore, heard: &Heard) -> Option<Announcing> {
+/// How the kernel's host name is set: by the login helper, the one process that may.
+#[cfg(feature = "login-helper")]
+fn kernel(settings: &CommSettings) -> host_name::SetKernel {
+    match &settings.login.helper {
+        Some(path) => {
+            let helper = orion_ssh::login::LoginClient::new(path);
+            Box::new(move |name| helper.host_name(name).map_err(|error| error.to_string()))
+        }
+        None => Box::new(|_| Err("no login helper".to_owned())),
+    }
+}
+
+#[cfg(not(feature = "login-helper"))]
+fn kernel(_: &CommSettings) -> host_name::SetKernel {
+    Box::new(|_| Err("no login helper".to_owned()))
+}
+
+fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Option<Announcing> {
     if !settings.mdns {
         return None;
     }
@@ -167,7 +202,7 @@ fn started(settings: &CommSettings, core: &crate::CommCore, heard: &Heard) -> Op
         }
         match told {
             Ok(txt) => services.push(Service {
-                kind: orion_mdns::ORION,
+                kind: orion_mdns::ORION.into(),
                 port: peer.port(),
                 txt,
                 reach: Reach {
@@ -182,16 +217,29 @@ fn started(settings: &CommSettings, core: &crate::CommCore, heard: &Heard) -> Op
             }
         }
     }
+    let declared = declared::read(&settings.mdns_declared, 0);
+    for (kind, port, txt) in declared.services {
+        services.push(Service {
+            kind: kind.into(),
+            port,
+            txt,
+            reach: Reach::everywhere(),
+        });
+    }
+    for why in declared.skipped {
+        warn!("mDNS: {why}");
+        later.line(move || format!("mdns: {why}"));
+    }
     if let Some((port, reach)) = ssh {
         #[cfg(feature = "ssh-sftp")]
         services.push(Service {
-            kind: orion_mdns::SFTP,
+            kind: orion_mdns::SFTP.into(),
             port,
             txt: Vec::new(),
             reach: reach.clone(),
         });
         services.push(Service {
-            kind: orion_mdns::SSH,
+            kind: orion_mdns::SSH.into(),
             port,
             txt: Vec::new(),
             reach,
@@ -207,15 +255,31 @@ fn started(settings: &CommSettings, core: &crate::CommCore, heard: &Heard) -> Op
         name: node,
         tag: orion_mdns::tag(&key),
         services,
+        aliases: declared.aliases,
     };
     let named = Named::default();
+    // `orion/state` says where each alias is, as it is when read.
+    for (at, alias) in announce.aliases.iter().cloned().enumerate() {
+        let named = named.clone();
+        later.line(move || {
+            let claim = named.aliases().get(at).map(|(_, claim)| *claim);
+            let said = match claim {
+                Some(orion_mdns::Claim::Held) => "held",
+                Some(orion_mdns::Claim::Taken) => "not held: another board answers for it",
+                Some(orion_mdns::Claim::Probing) | None => "probing",
+            };
+            format!("mdns: alias {alias}.local {said}")
+        });
+    }
     // The other boards, heard on the responder's sockets: `orion/boards`, and a topic that
     // moves when the list does.
     let boards = Boards::default();
     let secured = settings.config.security_view.security != orion_config::Security::Off;
     boards.known(boards::known(keys.clone(), secured));
     let (list, pinned) = (boards.clone(), keys.clone());
-    heard.from(move || boards::text(&list, &pinned, secured, std::time::Instant::now()));
+    later.boards(move |local| {
+        boards::text(&list, &pinned, secured, local, std::time::Instant::now())
+    });
     #[cfg(feature = "self-status")]
     if let Ok(mut counts) = core.status().counts(BOARDS_TOPIC, &BOARDS_FIELDS) {
         counts.publish(&[0, 0]);

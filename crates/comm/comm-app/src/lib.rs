@@ -13,17 +13,20 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg(target_os = "linux")]
 
+mod access;
 #[cfg(feature = "announce")]
 mod announce;
 mod carriers;
 #[cfg(feature = "offers")]
 mod configured;
 mod error;
-#[cfg(any(feature = "offers", feature = "announce"))]
-mod heard;
 #[cfg(feature = "ssh")]
 mod helper;
 pub mod last_good;
+#[cfg(any(feature = "tcp", feature = "announce", feature = "offers"))]
+mod later;
+#[cfg(any(feature = "link-serial", feature = "link-can"))]
+mod links;
 #[cfg(feature = "login-helper")]
 pub mod login_helper;
 #[cfg(feature = "tcp")]
@@ -35,10 +38,12 @@ mod nt4_ws;
 #[cfg(feature = "offers")]
 mod own_files;
 mod precheck;
+mod program;
 #[cfg(feature = "recovery")]
 mod recover;
 #[cfg(feature = "recovery")]
 mod recovery_comm;
+mod rev;
 mod settings;
 mod state_dirs;
 #[cfg(feature = "systemd")]
@@ -47,11 +52,10 @@ pub mod systemd;
 mod ways;
 
 use std::cell::RefCell;
-use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-#[cfg(any(feature = "tcp", feature = "systemd", feature = "ws"))]
+#[cfg(any(feature = "tcp", feature = "ws"))]
 use std::time::Duration;
 
 use orion_broker::{Broker, Topics};
@@ -65,9 +69,14 @@ use tracing::info;
 #[cfg(feature = "ssh")]
 pub use helper::helper;
 #[cfg(feature = "recovery")]
+pub(crate) use program::say_security;
+#[cfg(feature = "systemd")]
+pub use program::{run, run_until};
+#[cfg(feature = "recovery")]
 pub use recover::{InRecovery, RecoverWith, Started, recover, run_or_recover, start_or_recover};
 #[cfg(feature = "recovery")]
 pub use recovery_comm::RecoveryComm;
+pub use rev::REV;
 pub use settings::CommSettings;
 #[cfg(feature = "link-sealed")]
 pub use settings::SealedLink;
@@ -120,12 +129,6 @@ enum SshServer {
     /// With a child for each connection.
     #[cfg(feature = "ssh-sandbox")]
     Sandboxed(orion_ssh_sandbox::SandboxedSsh),
-}
-
-impl fmt::Debug for CommCore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CommCore({})", self.summary())
-    }
 }
 
 impl CommCore {
@@ -218,10 +221,10 @@ impl CommCore {
         let line = clock.clone().map(own_files::Line::clock);
         #[cfg(all(feature = "offers", not(feature = "time")))]
         let line = None;
-        #[cfg(any(feature = "offers", feature = "announce"))]
-        let heard = heard::Heard::default();
+        #[cfg(any(feature = "tcp", feature = "announce", feature = "offers"))]
+        let later = later::Later::default();
         #[cfg(feature = "offers")]
-        comm.add_service(own_files::running(&comm, &settings, line, &heard)?);
+        comm.add_service(own_files::running(&comm, &settings, line, &later)?);
         // Devices on links, each a resource with what it declared and registered.
         #[cfg(feature = "devices")]
         let devices = {
@@ -265,69 +268,18 @@ impl CommCore {
         #[cfg(not(feature = "devices"))]
         comm.add_service(broker);
 
-        // Where a link says how it is doing: a topic when there are status topics.
+        // The links: serial, sealed, USB and CAN (`links.rs`).
         #[cfg(any(feature = "link-serial", feature = "link-can"))]
-        let link_state = |name: &str| -> Result<LinkState, StartError> {
+        links::open(
+            &settings,
+            &comm,
+            &keys,
             #[cfg(feature = "self-status")]
-            return status
-                .part(&format!("link.{name}"))
-                .map(LinkState::Topic)
-                .map_err(|error| failed(format!("link {name}"), error));
-            #[cfg(not(feature = "self-status"))]
-            {
-                let _ = name;
-                Ok(LinkState::Log)
-            }
-        };
-        #[cfg(feature = "link-serial")]
-        for link in &settings.serial_links {
-            parts.push("serial link");
-            let carrier =
-                orion_link_serial::StreamCarrier::new(link.name.clone(), link.serial.clone())
-                    .signed(keys.clone())
-                    .reporting(link_state(link.name.as_str())?);
-            serve(&mut tasks, Carriers::Serial(carrier));
-        }
-        #[cfg(feature = "link-sealed")]
-        for link in &settings.sealed_links {
-            parts.push("sealed link");
-            let listener = orion_link_serial::sealed::SealedListener::bind(
-                link.listen,
-                node.as_str(),
-                keys.clone(),
-            )
-            .map_err(|error| failed(format!("links.sealed {}", link.listen), error))?;
-            let carrier = orion_link_serial::StreamCarrier::new(link.name.clone(), listener)
-                .reporting(link_state(link.name.as_str())?);
-            serve(&mut tasks, Carriers::Sealed(carrier));
-        }
-        #[cfg(feature = "link-usb")]
-        if !settings.usb_links.is_empty() {
-            let links = orion_link_usb::UsbLinks::new();
-            comm.add_service(links.service());
-            for name in &settings.usb_links {
-                parts.push("usb link");
-                let device = name
-                    .parse()
-                    .map_err(|error| failed(format!("links.usb {name}"), error))?;
-                let carrier = orion_link_serial::StreamCarrier::new(device, links.link(name))
-                    .signed(keys.clone())
-                    .reporting(link_state(name)?);
-                serve(&mut tasks, Carriers::Usb(carrier));
-            }
-        }
-        #[cfg(feature = "link-can")]
-        for bus in &settings.can_links {
-            parts.push("can bus");
-            let open = orion_link_can::SocketCanBus {
-                interface: bus.interface.clone(),
-                fd: bus.fd,
-            };
-            let carrier = orion_link_can::CanCarrier::new(bus, open)
-                .map_err(|error| failed("links.can", error))?
-                .reporting(link_state(&bus.name)?);
-            serve(&mut tasks, Carriers::Can(carrier));
-        }
+            &status,
+            &mut tasks,
+            &mut parts,
+            &serve,
+        )?;
 
         // The board's own socket: where every program on it connects.
         let socket = settings.config.socket.clone();
@@ -362,7 +314,7 @@ impl CommCore {
             if settings.config.peer_listen.is_some() {
                 parts.push("network");
             }
-            network::open(&settings, &tcp_options, &comm, &mut tasks)?
+            network::open(&settings, &tcp_options, &comm, &mut tasks, &later)?
         };
         #[cfg(not(feature = "tcp"))]
         let peer_addr = match settings.config.peer_listen {
@@ -555,143 +507,10 @@ impl CommCore {
             announcing: None,
         };
         #[cfg(feature = "announce")]
-        announce::start(&settings, &mut core, &heard);
+        announce::start(&settings, &mut core, &later);
         last_good::write(&settings);
         info!(node = %node, security = ?security, "comm core started: {}", core.summary());
         Ok(core)
-    }
-
-    /// The server, for adding what this assembly does not know about.
-    #[must_use]
-    pub const fn comm(&self) -> &Comm {
-        &self.comm
-    }
-
-    /// The node's identity and whom it trusts.
-    #[must_use]
-    pub const fn keys(&self) -> &SharedKeys {
-        &self.keys
-    }
-
-    /// The topic table.
-    #[must_use]
-    pub const fn topics(&self) -> &Rc<RefCell<Topics>> {
-        &self.topics
-    }
-
-    /// The board's socket.
-    #[must_use]
-    pub fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    /// Where other nodes and people's tools connect, if anywhere.
-    #[must_use]
-    pub const fn peer_addr(&self) -> Option<SocketAddr> {
-        self.peer_addr
-    }
-
-    /// Where browsers connect, if anywhere.
-    #[cfg(feature = "ws")]
-    #[must_use]
-    pub const fn ws_addr(&self) -> Option<SocketAddr> {
-        self.ws_addr
-    }
-
-    /// The SSH way in, if it is open.
-    #[cfg(feature = "ssh")]
-    #[must_use]
-    pub fn ssh_addr(&self) -> Option<SocketAddr> {
-        self.ssh.as_ref().map(|server| match server {
-            SshServer::Plain(server) => server.local_addr(),
-            #[cfg(feature = "ssh-sandbox")]
-            SshServer::Sandboxed(server) => server.local_addr(),
-        })
-    }
-
-    /// The name the board is announced by on the local network, once it is its own.
-    #[cfg(feature = "announce")]
-    #[must_use]
-    pub fn mdns_name(&self) -> Option<String> {
-        self.announcing.as_ref().and_then(|a| a.named.get())
-    }
-
-    /// The NT4 gateway, if it runs.
-    #[cfg(feature = "nt4")]
-    #[must_use]
-    pub const fn nt4(&self) -> Option<&orion_nt4_gateway::Gateway> {
-        self.nt4.as_ref()
-    }
-
-    /// The NT4 gateway in its client form, if it runs.
-    #[cfg(feature = "nt4-client")]
-    #[must_use]
-    pub const fn nt4_client(&self) -> Option<&orion_nt4_client_gateway::ClientGateway> {
-        self.nt4_client.as_ref()
-    }
-
-    /// The board's status topics.
-    #[cfg(feature = "self-status")]
-    #[must_use]
-    pub const fn status(&self) -> &orion_self_status::SelfStatus {
-        &self.status
-    }
-
-    /// The time sync, if it runs.
-    #[cfg(feature = "time")]
-    #[must_use]
-    pub const fn time(&self) -> Option<&orion_time::TimeSync> {
-        self.time.as_ref()
-    }
-
-    /// Discovery, if it runs.
-    #[cfg(feature = "discovery")]
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&orion_discovery::Discovery> {
-        self.discovery.as_ref()
-    }
-
-    /// What is running, in a line: for the log and for `systemctl status`.
-    #[must_use]
-    pub fn summary(&self) -> String {
-        let mut line = format!("serving {}", self.socket.display());
-        if let Some(addr) = self.peer_addr {
-            line.push_str(&format!(" and {addr}"));
-        }
-        line.push_str(&format!(" ({})", self.parts.join(", ")));
-        line
-    }
-}
-
-/// What the board's security record makes of the switch: loudly when it is damaged, since the
-/// switch is then on whatever the record meant.
-#[cfg(any(feature = "systemd", feature = "recovery"))]
-pub(crate) fn say_security(view: &orion_config::SecurityView) {
-    if view.fault.is_some() {
-        tracing::warn!("{view}");
-    } else {
-        tracing::info!("{view}");
-    }
-}
-
-/// Where a link's state goes.
-#[cfg(any(feature = "link-serial", feature = "link-can"))]
-enum LinkState {
-    #[cfg(feature = "self-status")]
-    Topic(orion_self_status::Part),
-    #[cfg(not(feature = "self-status"))]
-    Log,
-}
-
-#[cfg(any(feature = "link-serial", feature = "link-can"))]
-impl orion_supervise::Report for LinkState {
-    fn report(&mut self, status: &orion_supervise::Status) {
-        match self {
-            #[cfg(feature = "self-status")]
-            Self::Topic(part) => part.report(status),
-            #[cfg(not(feature = "self-status"))]
-            Self::Log => tracing::debug!(?status, "link state"),
-        }
     }
 }
 
@@ -714,86 +533,4 @@ fn discovery_backend(
         let _ = settings;
         Err(failed("discovery", "this build has no mDNS"))
     }
-}
-
-/// Runs the comm core until `stop` finishes: starts it, tells `notifier` it is ready, says it
-/// is alive every `watchdog`, and says it is stopping at the end. Must be called inside a
-/// `LocalSet` on a current-thread runtime.
-///
-/// The "alive" message comes from the comm core's own thread. If that thread is stuck, the
-/// messages stop, and that is the point: the service manager restarts a comm core that no
-/// longer turns.
-///
-/// # Errors
-///
-/// If the comm core could not start.
-#[cfg(feature = "systemd")]
-pub async fn run_until(
-    settings: CommSettings,
-    notifier: Option<systemd::Notifier>,
-    watchdog: Option<Duration>,
-    stop: impl Future<Output = ()>,
-) -> Result<(), StartError> {
-    let core = CommCore::start(settings).await?;
-    let notifier = notifier.map(Rc::new);
-    if let Some(notifier) = &notifier {
-        notifier.ready(&core.summary());
-    }
-    let alive = match (&notifier, watchdog) {
-        (Some(notifier), Some(interval)) => {
-            let notifier = notifier.clone();
-            Some(tokio::task::spawn_local(async move {
-                loop {
-                    notifier.alive();
-                    tokio::time::sleep(interval).await;
-                }
-            }))
-        }
-        _ => None,
-    };
-    stop.await;
-    if let Some(notifier) = &notifier {
-        notifier.stopping("stopping");
-    }
-    if let Some(alive) = alive {
-        alive.abort();
-    }
-    drop(core);
-    Ok(())
-}
-
-/// The comm core as a program: reads the service manager's variables, runs until `SIGTERM` or
-/// `SIGINT`, and returns. Settings nobody read are logged, so a typo is seen.
-///
-/// # Errors
-///
-/// If the runtime or the comm core could not start.
-#[cfg(feature = "systemd")]
-pub fn run(settings: CommSettings, unknown: &[orion_config::Warning]) -> Result<(), StartError> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let settings = settings.told_unread(unknown);
-    say_security(&settings.config.security_view);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| failed("runtime", error))?;
-    tokio::task::LocalSet::new().block_on(&runtime, async {
-        let mut terminate =
-            signal(SignalKind::terminate()).map_err(|error| failed("signals", error))?;
-        let mut interrupt =
-            signal(SignalKind::interrupt()).map_err(|error| failed("signals", error))?;
-        let stop = async {
-            tokio::select! {
-                _ = terminate.recv() => info!("asked to stop"),
-                _ = interrupt.recv() => info!("interrupted"),
-            }
-        };
-        run_until(
-            settings,
-            systemd::Notifier::from_env(),
-            systemd::watchdog_interval_from_env(),
-            stop,
-        )
-        .await
-    })
 }

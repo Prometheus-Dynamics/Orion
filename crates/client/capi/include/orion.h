@@ -40,7 +40,9 @@ typedef enum OrionStatus {
   ORION_E_TIMEOUT = -4,
   /* The caller's buffer is too small. The sample's len says what it needs. */
   ORION_E_BUFFER = -5,
-  /* The library was built for another major version than the caller. */
+  /* The library was built for another major version than the caller; or the board is at a
+     protocol level below the call's, and nothing was sent (orion_subscribe_back asking for
+     history, orion_host_name, orion_set_host_name). */
   ORION_E_VERSION = -6,
   /* Something inside the library went wrong. The handle should be closed. */
   ORION_E_INTERNAL = -7
@@ -69,6 +71,25 @@ typedef struct OrionSample {
   size_t len;       /* bytes of the sample, also when the buffer was too small */
   uint64_t skipped; /* samples lost before this one, for reading too slowly */
 } OrionSample;
+
+/* Flags of a sample, from orion_flags. */
+/* Sent from the topic's history: published before the subscriber asked. */
+#define ORION_HISTORY 2
+/* On the first sample from history: some of what was asked for is no longer kept. */
+#define ORION_TRUNCATED 4
+
+/*
+ * Where a subscriber is: the newest time it read, the board's boot that time counts from, and
+ * how many samples at exactly that time were read. Kept by a program that restarts, to carry
+ * on from where it was with orion_subscribe_back. 24 bytes, with no padding: `reserved` is 0
+ * when the library writes a cursor and is not read.
+ */
+typedef struct OrionCursor {
+  uint64_t time_ns;
+  uint64_t boot;
+  uint32_t n;
+  uint32_t reserved;
+} OrionCursor;
 
 typedef struct Orion Orion;
 typedef struct OrionPublisher OrionPublisher;
@@ -131,6 +152,38 @@ int32_t orion_pump(Orion *orion, uint32_t wait_ms);
 /* Closes the session. Its publishers and subscribers must be freed first. */
 void orion_close(Orion *orion);
 
+/*
+ * The board's host name: the kernel's, and <name>.local, never its node name. Each string is
+ * NUL-terminated, in the caller's buffer.
+ */
+typedef struct OrionHostName {
+  /* The host name now. */
+  const char *name;
+  /* The name the board had from its image, still answered as <default_name>.local. */
+  const char *default_name;
+  /* What was not done, in words ("hostname not set: no login helper"); "" when all was. */
+  const char *said;
+} OrionHostName;
+
+/*
+ * Asks the board its host name, changing nothing. Any program on the board and any operator
+ * may ask. The three strings are written into `buffer`, `capacity` bytes, and `out` points at
+ * them: 512 bytes is room for any answer seen so far. ORION_E_BUFFER when it is too small,
+ * orion_last_error() saying how many bytes it needs. A board below protocol level 11 gives
+ * ORION_E_VERSION, and nothing is sent.
+ */
+int32_t orion_host_name(Orion *orion, OrionHostName *out, char *buffer, size_t capacity);
+
+/*
+ * Gives the board the host name `name`: one DNS label, taken as lowercase. Null or "" sets it
+ * back to the one it had from its image. Answered as orion_host_name is. A name that is not
+ * one label is refused (ORION_E_REFUSED, orion_last_error() says why), as is a caller without
+ * the grant name.set (an operator) or a place in name.uids (a program on the board). The name
+ * is set even when the buffer is too small for the answer: orion_host_name reads it again.
+ */
+int32_t orion_set_host_name(Orion *orion, const char *name, OrionHostName *out, char *buffer,
+                            size_t capacity);
+
 /* Declares a topic of `field_count` fields and returns its publisher. */
 int32_t orion_declare(Orion *orion, const char *topic, const OrionField *fields, size_t field_count,
                       uint32_t history, uint32_t max_payload, OrionPublisher **out);
@@ -146,6 +199,24 @@ void orion_publisher_free(OrionPublisher *publisher);
 
 /* Subscribes to a topic. One nobody has declared yet is waited for. */
 int32_t orion_subscribe(Orion *orion, const char *topic, OrionSubscriber **out);
+
+/*
+ * As orion_subscribe, first sent what the topic still keeps of what was published before:
+ * of the last `within_ms`, at most `count` of each field's newest, or what came after `after`
+ * (from orion_cursor). 0, 0 and null ask for nothing. Those samples carry ORION_HISTORY, the
+ * first of them ORION_TRUNCATED if some of what was asked for is no longer kept, or if `after`
+ * is from another boot of the board. Then what is published, once each. A subscriber that
+ * asked for history and reconnects is sent what it missed meanwhile. A board too old to keep
+ * history for a subscriber is not asked: ORION_E_VERSION. Asking for nothing, it is.
+ */
+int32_t orion_subscribe_back(Orion *orion, const char *topic, uint32_t within_ms, uint32_t count,
+                             const OrionCursor *after, OrionSubscriber **out);
+
+/* The flags of the sample orion_next or orion_latest last gave: ORION_HISTORY, ORION_TRUNCATED. */
+int32_t orion_flags(const OrionSubscriber *subscriber);
+
+/* Where the subscriber is, into `out`: 1 with a cursor, 0 before it has read anything. */
+int32_t orion_cursor(const OrionSubscriber *subscriber, OrionCursor *out);
 
 /* Sleeps until there is something to read, for up to `wait_ms`. 1 if there is, 0 if not. */
 int32_t orion_wait(OrionSubscriber *subscriber, uint32_t wait_ms);

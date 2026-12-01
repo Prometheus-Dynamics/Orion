@@ -9,10 +9,13 @@ use std::time::Duration;
 
 use common::{Client, Event, FIELDS, Wire};
 use orion_broker::{Broker, BrokerConfig};
-use orion_self_status::{COMM_TOPIC, HOST_TOPIC, HostSample, HostSource, SelfStatus};
+use orion_self_status::{
+    COMM_TOPIC, HOST_TOPIC, HostSample, HostShape, HostSource, MAX_CORES, MAX_ZONES, SelfStatus,
+};
 use orion_server::mem::{self, MemConnector};
 use orion_server::{Comm, Error, Limits, Principal, Roles, Security};
 use orion_supervise::{State, Status};
+use orion_wire::Decode;
 use shm_ring::{FieldId, Reader};
 
 const USER: Principal = Principal::Local {
@@ -42,20 +45,101 @@ impl HostSource for Fake {
             mem_available_kb: 3_000_000,
             cpu_percent: (self.0.get() > 1).then_some(12.5),
             temperature_c: None,
+            ..HostSample::default()
         }
     }
 }
 
 fn board() -> (SelfStatus, Rc<Cell<u64>>, MemConnector) {
+    let reads = Rc::new(Cell::new(0));
+    let (status, connector) = board_of(Fake(reads.clone()));
+    (status, reads, connector)
+}
+
+fn board_of(host: impl HostSource + 'static) -> (SelfStatus, MemConnector) {
     let node: orion_types::NodeName = "board".parse().expect("name");
     let comm = Comm::new(node.clone(), Security::Off, None, Limits::default());
     let broker = Broker::new(node, BrokerConfig::default());
-    let reads = Rc::new(Cell::new(0));
-    let status = SelfStatus::start(&comm, &broker, Fake(reads.clone()), INTERVAL).expect("start");
+    let status = SelfStatus::start(&comm, &broker, host, INTERVAL).expect("start");
     comm.add_service(broker);
     let (carrier, connector) = mem::carrier(Roles::CLIENT.and(Roles::PROVIDER), 64 * 1024);
     tokio::task::spawn_local(async move { comm.serve(carrier).await });
-    (status, reads, connector)
+    (status, connector)
+}
+
+/// A host with two cores and two sensors, which reads a third core it does not have.
+struct Shaped;
+
+impl HostSource for Shaped {
+    fn shape(&mut self) -> HostShape {
+        HostShape {
+            cores: 2,
+            zones: vec!["temp_cpu_c".into(), "temp_gpu_c".into()],
+        }
+    }
+
+    fn sample(&mut self) -> HostSample {
+        let mut cores = [None; MAX_CORES];
+        cores[..3].copy_from_slice(&[Some(10.0), Some(20.0), Some(99.0)]);
+        let mut zones = [None; MAX_ZONES];
+        zones[..3].copy_from_slice(&[Some(40.0), None, Some(99.0)]);
+        HostSample {
+            uptime_s: 5,
+            load: [Some(0.5), Some(1.0), Some(1.5)],
+            cores,
+            zones,
+            ..HostSample::default()
+        }
+    }
+}
+
+#[test]
+fn each_core_and_sensor_is_a_field_of_the_host() {
+    run(async {
+        let (_status, connector) = board_of(Shaped);
+        let mut client = Client::open(Wire::Mem(connector.connect(USER)), "dashboard").await;
+        let seq = client.subscribe(HOST_TOPIC, None, &[]).await;
+        let (_handle, mut host, catalog) = client.opened(seq).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let declared = orion_msg_topics::Declare::decode(&catalog).expect("declaration");
+        let names: Vec<&str> = (declared.fields.iter())
+            .map(|field| field.expect("field").name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "uptime_s",
+                "mem_total_kb",
+                "mem_available_kb",
+                "cpu_percent",
+                "temperature_c",
+                "load_1",
+                "load_5",
+                "load_15",
+                "cpu0_percent",
+                "cpu1_percent",
+                "temp_cpu_c",
+                "temp_gpu_c",
+            ],
+            "the fields it has, and no more"
+        );
+        assert_eq!(int(&mut host, 0), Some(5));
+        let floats: Vec<_> = (5..12).map(|field| float(&mut host, field)).collect();
+        assert_eq!(
+            floats,
+            [
+                Some(0.5),
+                Some(1.0),
+                Some(1.5),
+                Some(10.0),
+                Some(20.0),
+                Some(40.0),
+                None
+            ],
+            "a sensor with no reading is left without a value"
+        );
+    });
 }
 
 /// Subscribes to `topic` and returns its handle and a reader of its ring.

@@ -70,6 +70,7 @@ impl Service for OldRings {
             handle: 1,
             shared_memory: shared,
             ring_bytes: 0,
+            boot: 0,
         };
         let io = |_| Error::Internal;
         if request.get().kind() == kind::TOPIC_DECLARE {

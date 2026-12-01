@@ -4,6 +4,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket};
@@ -34,6 +35,49 @@ impl std::fmt::Display for Listen {
     }
 }
 
+/// What a listener is doing now, in words: `open on <address>`, or `waiting (<why>)`. Shared
+/// with whoever says it, as the comm core's `orion/state` does.
+#[derive(Clone, Debug, Default)]
+pub struct Watched(Arc<Mutex<String>>);
+
+impl Watched {
+    /// What it is doing now; empty before it is first told.
+    #[must_use]
+    pub fn said(&self) -> String {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// It is waiting, because of `why`.
+    pub fn waiting(&self, why: &dyn std::fmt::Display) {
+        self.set(format!("waiting ({why})"));
+    }
+
+    fn open(&self, listener: &TcpListener) {
+        if let Ok(addr) = listener.local_addr() {
+            self.set(format!("open on {addr}"));
+        }
+    }
+
+    fn set(&self, words: String) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = words;
+    }
+}
+
+/// Says that the network way in opened, on its interface if it is kept to one: at start, and
+/// each time it opens again after its interface went.
+fn say_open(listen: &Listen, listener: &TcpListener) {
+    let addr = listener
+        .local_addr()
+        .map_or_else(|_| listen.addr.to_string(), |addr| addr.to_string());
+    match &listen.interface {
+        Some(interface) => tracing::info!("network: {interface}: open on {addr}"),
+        None => tracing::info!("network: open on {addr}"),
+    }
+}
+
 /// A socket kept to an interface, and the interface it was kept to.
 ///
 /// The kernel keeps a socket to an interface by its index, not its name. An interface that
@@ -49,6 +93,8 @@ pub(crate) struct Follow {
     retry: Retry,
     /// When it looks next.
     next: Instant,
+    /// Told what it is doing, if anyone asked.
+    watched: Option<Watched>,
 }
 
 impl Follow {
@@ -69,8 +115,15 @@ impl Follow {
             "the network way in on {}: the interface went, or was made again; listening again once it is there",
             self.name
         );
+        if let Some(watched) = &self.watched {
+            watched.waiting(&"the interface went, or was made again");
+        }
         let (listener, index) = retrying(&self.listen, self.retry).await;
         self.index = index;
+        say_open(&self.listen, &listener);
+        if let Some(watched) = &self.watched {
+            watched.open(&listener);
+        }
         listener
     }
 }
@@ -95,7 +148,10 @@ pub fn kept(addr: SocketAddr, interface: Option<&str>) -> io::Result<(TcpListene
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
-        TcpSocket::new_v6()?
+        let socket = TcpSocket::new_v6()?;
+        // IPv6 alone: `[::]` beside `0.0.0.0` at the same port, not over it.
+        rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
+        socket
     };
     socket.set_reuseaddr(true)?;
     let mut index = 0;
@@ -141,13 +197,26 @@ impl TcpCarrier {
     }
 
     fn following(mut self, listen: &Listen, index: u32, retry: Retry) -> Self {
+        say_open(listen, &self.listener);
         self.follow = listen.interface.as_ref().map(|name| Follow {
             listen: listen.clone(),
             name: name.clone(),
             index,
             retry,
             next: Instant::now() + retry.first.max(Duration::from_millis(10)),
+            watched: None,
         });
+        self
+    }
+
+    /// From now, `watched` says what this listener is doing: open where it is now, and waiting
+    /// while its interface is gone.
+    #[must_use]
+    pub fn watch(mut self, watched: &Watched) -> Self {
+        watched.open(&self.listener);
+        if let Some(follow) = &mut self.follow {
+            follow.watched = Some(watched.clone());
+        }
         self
     }
 }

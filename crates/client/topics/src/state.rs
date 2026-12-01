@@ -5,12 +5,13 @@ use orion_msg_topics::{
     Bell as BellMessage, Declare, Demand, Opened, Sample, SampleBatch, TopicState, TopicStatus,
 };
 use orion_wire::{Decode, kind};
-use shm_ring::{FieldId, Flags, Spec, Writer};
+use shm_ring::{FieldId, Flags, SampleTime, Spec, Writer};
 #[cfg(target_os = "linux")]
 use shm_ring_doorbell::{Bell, Doorbell};
 
 use crate::copy;
 use crate::shared::from_ring;
+use crate::{Back, Cursor};
 
 use crate::mirror::{Mirror, RingReader};
 
@@ -59,6 +60,7 @@ pub(crate) struct Asked {
     pub(crate) max_held: u32,
     pub(crate) max_hold_ms: u32,
     pub(crate) marks: Option<OwnedFd>,
+    pub(crate) back: Back,
 }
 
 pub(crate) struct SubscriberState {
@@ -74,11 +76,52 @@ pub(crate) struct SubscriberState {
     pub(crate) arrived: Option<RingReader>,
     /// Off the board: this program's own ring, and the writer that arriving samples go to.
     mirror: Option<Mirror>,
+    /// On the board, with a ring that was just moved back: what of its history to hand over.
+    pub(crate) backfill: Option<orion_backfill::Backfill>,
+    /// Where the subscriber is in the topic, and the boot of the board it is reading: kept by
+    /// the subscriber as it reads.
+    pub(crate) place: Place,
 }
 
 impl SubscriberState {
     pub(crate) const fn handle(&self) -> Option<u32> {
         self.handle
+    }
+
+    /// What to ask of history now: what was asked, carrying on from what was read since.
+    pub(crate) fn back_now(&self) -> Back {
+        let mut back = self.asked.back;
+        let cursor = self.place.cursor;
+        if back.asked() && cursor.is_some() {
+            back.after = cursor;
+        }
+        back
+    }
+}
+
+/// Where a subscriber is in a topic, and the boot of the board it reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Place {
+    pub(crate) boot: u64,
+    pub(crate) cursor: Option<Cursor>,
+}
+
+impl Place {
+    /// The subscriber read a sample of `time`.
+    pub(crate) fn saw(&mut self, time: SampleTime) {
+        match &mut self.cursor {
+            Some(cursor) if cursor.boot == self.boot && cursor.time == time => {
+                cursor.n = cursor.n.saturating_add(1);
+            }
+            Some(cursor) if cursor.boot == self.boot && cursor.time > time => {}
+            cursor => {
+                *cursor = Some(Cursor {
+                    time,
+                    n: 1,
+                    boot: self.boot,
+                });
+            }
+        }
     }
 }
 
@@ -94,6 +137,11 @@ fn identity(fd: &OwnedFd) -> Option<(u64, u64)> {
 pub(crate) struct State {
     publishers: Vec<Option<PublisherState>>,
     subscribers: Vec<Option<SubscriberState>>,
+    /// The `seq` of the last request answered with a `TopicState`: a watch's answer.
+    pub(crate) answered: u16,
+    /// The session's watches, once it has one: kept as `Any`, so that a program that never
+    /// watches links none of their code.
+    pub(crate) watches: Option<std::rc::Rc<dyn std::any::Any>>,
     /// The declaration that came just before the ring it describes.
     declaration: Vec<u8>,
     /// What this program sleeps on: one doorbell for every topic it subscribes to.
@@ -154,6 +202,8 @@ impl State {
             ring: None,
             arrived: None,
             mirror: None,
+            backfill: None,
+            place: Place::default(),
         }));
         self.subscribers.len() - 1
     }
@@ -210,8 +260,16 @@ impl State {
         }
     }
 
-    pub(crate) fn drop_subscriber(&mut self, index: usize) {
-        self.subscribers[index] = None;
+    /// Forgets a subscriber, and says which topic to unsubscribe from: its handle, if no other
+    /// subscriber of this session has it. The comm core keeps one subscription a session.
+    pub(crate) fn drop_subscriber(&mut self, index: usize) -> Option<u32> {
+        let handle = self.subscribers[index].take()?.handle?;
+        let held = self
+            .subscribers
+            .iter()
+            .flatten()
+            .any(|other| other.handle == Some(handle));
+        (!held).then_some(handle)
     }
 
     pub(crate) fn subscriber_answered(&self, index: usize) -> bool {
@@ -282,6 +340,7 @@ impl State {
         subscriber.handle = Some(opened.handle);
         subscriber.status = TopicStatus::Live;
         subscriber.declaration.clone_from(declaration);
+        subscriber.place.boot = opened.boot;
         #[cfg(target_os = "linux")]
         if let Some(fd) = fd {
             subscriber.mirror = None;
@@ -291,10 +350,23 @@ impl State {
             let which = identity(&fd);
             if which.is_none() || which != subscriber.ring {
                 subscriber.ring = which;
-                subscriber.arrived = Some(
-                    shm_ring::Reader::attach(fd)
-                        .map_err(|error| from_ring("a subscriber's ring", level, error))?,
-                );
+                let mut reader = shm_ring::Reader::attach(fd)
+                    .map_err(|error| from_ring("a subscriber's ring", level, error))?;
+                // History is the ring's own, picked and marked by the same rule the comm core
+                // uses for a subscriber across the network (`orion-backfill`). Nothing waits
+                // to be sent here, so no byte budget applies.
+                let back = subscriber.back_now();
+                subscriber.backfill = None;
+                if back.asked() {
+                    subscriber.backfill = orion_backfill::plan(
+                        &mut reader,
+                        &back.ask(),
+                        opened.boot,
+                        SampleTime::now(),
+                        usize::MAX,
+                    );
+                }
+                subscriber.arrived = Some(reader);
             }
             return Ok(());
         }
@@ -359,6 +431,7 @@ impl Handler for State {
             kind::TOPIC_OPENED => self.opened(&frame.body()?, cx)?,
             kind::TOPIC_STATE => {
                 let state: TopicState = frame.body()?;
+                self.answered = state.request_seq;
                 // The answer to a withdrawal.
                 if state.request_seq != 0
                     && let Some(publisher) = self

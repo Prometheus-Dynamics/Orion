@@ -73,6 +73,10 @@ pub enum Event {
         error: Option<Error>,
         detail: String,
     },
+    Announce {
+        name: String,
+        present: bool,
+    },
     Other(u8),
     Closed,
 }
@@ -191,6 +195,13 @@ impl Client {
                     detail: refusal.detail.to_owned(),
                 }
             }
+            kind::TOPIC_ANNOUNCE => {
+                let announce = orion_msg_topics::TopicAnnounce::decode(payload).expect("announce");
+                Event::Announce {
+                    name: announce.name.to_owned(),
+                    present: announce.present,
+                }
+            }
             other => Event::Other(other),
         }
     }
@@ -238,6 +249,11 @@ impl Client {
             request: Bytes(request),
             max_held: 0,
             max_hold_ms: 0,
+            back_ms: 0,
+            count: 0,
+            after: orion_types::SampleTime::ZERO,
+            after_n: 0,
+            boot: 0,
         };
         let fds = match doorbell {
             Some(doorbell) => {

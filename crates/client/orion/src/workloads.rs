@@ -2,7 +2,8 @@
 //!
 //! Orion holds what should be running and tracks every run. A program says a workload should
 //! exist, or should stop existing, and is told where it is as that changes: pending,
-//! starting, running, stopping, gone, or failed or lost.
+//! starting, running, stopping, gone, or failed or lost. A workload can also be kept and not
+//! run: [`Workloads::stop`] and [`Workloads::start`].
 
 use std::cell::RefCell;
 use std::fmt;
@@ -11,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use orion_connect::{Client, ClientError, Cx, Feature, Handler, Incoming};
 use orion_msg_workloads::{NeededFile, WorkloadPut, WorkloadRemove, WorkloadStatus};
+use orion_records::{RecordClass, Records};
 use orion_types::HlcTimestamp;
-use orion_wire::{Bytes, List, kind};
+use orion_wire::{Bytes, Decode, List, kind};
 
 pub use orion_msg_workloads::{RestartPolicy, WorkloadState};
 
@@ -85,6 +87,7 @@ impl Handler for State {
 #[derive(Clone)]
 pub struct Workloads {
     client: Client,
+    records: Records,
     state: Rc<RefCell<State>>,
 }
 
@@ -95,16 +98,18 @@ impl fmt::Debug for Workloads {
 }
 
 impl Workloads {
-    pub(crate) fn new(client: &Client) -> Self {
+    pub(crate) fn new(client: &Client, records: &Records) -> Self {
         let state = Rc::new(RefCell::new(State::default()));
         client.add(state.clone());
         Self {
             client: client.clone(),
+            records: records.clone(),
             state,
         }
     }
 
     /// Says `workload` should exist. Where it is follows, and keeps following as it changes.
+    /// A workload kept stopped stays stopped ([`Workloads::start`] runs it).
     ///
     /// # Errors
     ///
@@ -126,7 +131,24 @@ impl Workloads {
         workload: &Workload<'_>,
         files: &[(&str, [u8; 32])],
     ) -> Result<(), ClientError> {
-        self.send_put(workload, files, None)
+        self.send_put(workload, files, None, None)
+    }
+
+    /// As [`Workloads::put_needing`], for a workload to keep and not run yet: it is
+    /// [`WorkloadState::Stopped`] from the first, never started until [`Workloads::start`].
+    /// One that is here already is stopped, as [`Workloads::stop`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Workloads::put`]. [`ClientError::Level`], with nothing sent, from a node below
+    /// level 10.
+    pub fn put_stopped(
+        &self,
+        workload: &Workload<'_>,
+        files: &[(&str, [u8; 32])],
+    ) -> Result<(), ClientError> {
+        self.client.needs(Feature::StoppedWorkload)?;
+        self.send_put(workload, files, None, Some(true))
     }
 
     /// As [`Workloads::put_needing`], but only if the workload's record is still the one
@@ -149,7 +171,7 @@ impl Workloads {
         based_on: HlcTimestamp,
     ) -> Result<(), ClientError> {
         self.client.needs(Feature::BasedOn)?;
-        self.send_put(workload, files, Some(based_on))
+        self.send_put(workload, files, Some(based_on), None)
     }
 
     fn send_put(
@@ -157,6 +179,7 @@ impl Workloads {
         workload: &Workload<'_>,
         files: &[(&str, [u8; 32])],
         based_on: Option<HlcTimestamp>,
+        stopped: Option<bool>,
     ) -> Result<(), ClientError> {
         let name = |_| ClientError::Protocol("a name that is not one");
         let mut needed = Vec::with_capacity(files.len());
@@ -177,8 +200,58 @@ impl Workloads {
             cpus: Bytes(&[]),
             restart: workload.restart,
             based_on,
+            // `None`: what the record says. A new workload runs, a stopped one stays stopped.
+            stopped,
         })?;
         self.said(workload.name, seq);
+        Ok(())
+    }
+
+    /// Keeps the workload `name` and stops it: its run is asked to stop, and it is
+    /// [`WorkloadState::Stopped`] once the run is gone. It is not started again, not by its
+    /// restart policy and not when its executor comes back, until [`Workloads::start`].
+    ///
+    /// Its record is read and written again with that changed, based on the stamp it was read
+    /// with: a write to it between is not lost, and this is refused as stale
+    /// ([`ClientError::is_stale`] from [`Workloads::wait`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Level`], with nothing sent, from a node below level 10. A refusal
+    /// `not found` if there is no such workload. If the connection broke.
+    pub fn stop(&self, name: &str) -> Result<(), ClientError> {
+        self.set_stopped(name, true)
+    }
+
+    /// Runs again a workload kept stopped ([`Workloads::stop`]): it starts as a new one does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Workloads::stop`].
+    pub fn start(&self, name: &str) -> Result<(), ClientError> {
+        self.set_stopped(name, false)
+    }
+
+    fn set_stopped(&self, name: &str, stopped: bool) -> Result<(), ClientError> {
+        self.client.needs(Feature::StoppedWorkload)?;
+        let record = self
+            .records
+            .get(RecordClass::Workload, name)?
+            .into_iter()
+            .find(|record| record.key == name && !record.deleted)
+            .ok_or_else(|| ClientError::Refused {
+                error: orion_types::Error::NotFound,
+                detail: format!("there is no workload {name}"),
+            })?;
+        let put = WorkloadPut::decode(&record.value)
+            .map_err(|_| ClientError::Protocol("a workload's record that does not decode"))?;
+        self.forget(name);
+        let seq = self.client.send(&WorkloadPut {
+            stopped: Some(stopped),
+            based_on: Some(record.stamp),
+            ..put
+        })?;
+        self.said(name, seq);
         Ok(())
     }
 

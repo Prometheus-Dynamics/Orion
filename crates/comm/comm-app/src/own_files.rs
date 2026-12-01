@@ -8,12 +8,14 @@
 //! - `orion/last-good.carriers`: the record of the last good start, as recovery reads it;
 //! - `orion/state`: `running`, `flasher`, or `recovery` and why, and the clock's state when the
 //!   time sync measures it (`clock: not set (sources tried: ...)`), and the settings that
-//!   were given and are not read (`settings not read: a, b`), and how many requests have
+//!   were given and are not read (`settings not read: a, b`), what each network listener is
+//!   doing (`network: eth0 open on 0.0.0.0:9200`, `later.rs`), and how many requests have
 //!   made a service panic and been contained (`panics contained: 0`);
 //! - `orion/sessions`: who is connected, as what;
 //! - `orion/boards`: the other boards heard on the local network (`boards.rs`), where the
 //!   board is announced;
-//! - `orion/version`: this build, its interface revision and level, and a digest of its wire.
+//! - `orion/version`: this build, the source revision its builder stamped (`REV`), its
+//!   interface revision and level, and a digest of its wire.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -23,7 +25,7 @@ use orion_server::{Comm, Sessions};
 use sha2::{Digest, Sha256};
 
 use crate::CommSettings;
-use crate::heard::Heard;
+use crate::later::Later;
 
 const PREFIX: &str = "orion/";
 
@@ -45,7 +47,7 @@ pub(crate) fn running(
     comm: &Comm,
     settings: &CommSettings,
     clock: Option<Line>,
-    heard: &Heard,
+    later: &Later,
 ) -> Result<FileOffersService, crate::StartError> {
     #[allow(unused_mut)]
     let mut state = format!("{}\n{}", settings.board_state.word(), unread(settings));
@@ -55,11 +57,11 @@ pub(crate) fn running(
     }
     let mut files = OrionFiles::new(Some(settings), state);
     files.clock = clock;
+    files.later = Some(later.clone());
     #[cfg(feature = "announce")]
-    if settings.mdns {
-        files.heard = Some(heard.clone());
+    {
+        files.boards = settings.mdns;
     }
-    let _ = heard;
     match files.service(comm, Some(settings)) {
         (service, None) => Ok(service),
         (_, Some(why)) => Err(crate::error::failed("offers.file", why)),
@@ -120,8 +122,10 @@ pub(crate) struct OrionFiles {
     state: String,
     /// The clock's line, after the rest.
     clock: Option<Line>,
-    /// The boards heard, where the board is announced.
-    heard: Option<Heard>,
+    /// What is said later: the boards heard, and lines of `orion/state`. None in recovery.
+    later: Option<Later>,
+    /// Whether `orion/boards` is offered: only where the board is announced.
+    boards: bool,
 }
 
 impl OrionFiles {
@@ -143,7 +147,8 @@ impl OrionFiles {
             ),
             state,
             clock: None,
-            heard: None,
+            later: None,
+            boards: false,
         }
     }
 
@@ -190,15 +195,29 @@ impl OwnFiles for OrionFiles {
             name("sessions", SESSIONS_BYTES, true),
             name("version", VERSION_BYTES, false),
         ];
-        if self.heard.is_some() {
+        if self.boards {
             names.push(name("boards", BOARDS_BYTES, false));
         }
         names
     }
 
-    /// The boards heard are read again when `orion.boards` moves: never a minute old.
+    /// The boards heard are read again when `orion.boards` moves: never a minute old. The
+    /// state is made again for each reader: it says what was just changed (the host name).
     fn live(&self, name: &str) -> bool {
-        name.strip_prefix(PREFIX) == Some("boards")
+        matches!(name.strip_prefix(PREFIX), Some("boards" | "state"))
+    }
+
+    /// `orion/boards` says the interface a link-local address was heard on, its zone, only to
+    /// a reader on this board: elsewhere it means nothing, and is never sent.
+    fn by_reader(&self, name: &str) -> bool {
+        self.boards && name.strip_prefix(PREFIX) == Some("boards")
+    }
+
+    fn read_by(&mut self, name: &str, sessions: &Sessions, local: bool, ready: Ready) -> Reading {
+        if self.by_reader(name) {
+            return Reading::Now(boards_text(self.later.as_ref(), local).into_bytes());
+        }
+        self.read(name, sessions, ready)
     }
 
     fn read(&mut self, name: &str, sessions: &Sessions, _: Ready) -> Reading {
@@ -213,25 +232,30 @@ impl OwnFiles for OrionFiles {
             }
             "state" => {
                 let clock = self.clock.as_ref().map(|line| (line.0)());
+                let lines = self.later.as_ref().map(Later::lines);
                 // Always said, none too: a board can be asked whether one ever was.
                 format!(
-                    "{}{}panics contained: {}\n",
+                    "{}{}{}panics contained: {}\n",
                     self.state,
                     clock.unwrap_or_default(),
+                    lines.unwrap_or_default(),
                     sessions.panics()
                 )
             }
             "sessions" => sessions_text(sessions),
-            "boards" if self.heard.is_some() => {
-                let heard = self.heard.as_ref().and_then(Heard::said);
-                // Not announced after all (nothing to announce): nothing is heard either.
-                heard.unwrap_or_else(|| "# nothing is announced here, so nothing is heard\n".into())
-            }
+            "boards" if self.boards => boards_text(self.later.as_ref(), true),
             "version" => version_text(),
             _ => return Reading::Not(format!("{name}: no such file")),
         };
         Reading::Now(text.into_bytes())
     }
+}
+
+/// What `orion/boards` says, to a reader on this board (`local`) or elsewhere.
+fn boards_text(later: Option<&Later>, local: bool) -> String {
+    let heard = later.and_then(|later| later.boards_said(local));
+    // Not announced after all (nothing to announce): nothing is heard either.
+    heard.unwrap_or_else(|| "# nothing is announced here, so nothing is heard\n".into())
 }
 
 /// One line a session: its number, name, who it is, its roles and level, whether it is a
@@ -276,8 +300,9 @@ fn version_text() -> String {
         let _ = write!(digest, "{byte:02x}");
     }
     format!(
-        "version {}\nprotocol {}\ninterface_revision {}\ninterface_level {}\nkinds_sha256 {digest}\n",
+        "version {}\nrev {}\nprotocol {}\ninterface_revision {}\ninterface_level {}\nkinds_sha256 {digest}\n",
         env!("CARGO_PKG_VERSION"),
+        crate::REV,
         orion_wire::PROTOCOL_VERSION,
         orion_wire::INTERFACE_REVISION,
         orion_wire::INTERFACE_LEVEL,

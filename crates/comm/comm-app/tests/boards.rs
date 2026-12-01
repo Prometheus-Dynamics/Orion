@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use orion::heard::{HeardBoard, HeardBoards, Trust};
+use orion::heard::{HeardAt, HeardBoard, HeardBoards, Trust};
 use orion::topics::FieldId;
 use orion::{Address, Orion};
 use orion_comm_app::{CommCore, CommSettings};
@@ -187,9 +187,13 @@ async fn scenario() {
     sh("ip link set lo up");
     sh("ip link add bda type veth peer name bdb");
     sh("ip addr add 10.80.1.1/24 dev bda && ip addr add 10.80.1.2/24 dev bdb");
-    // IPv6 crosses too: one fixed address each, usable at once. The kernel makes each a
-    // link-local address as well, which is never announced, whatever the build's features.
+    // IPv6 crosses too: one fixed address each and one link-local each, usable at once. The
+    // link-local one is announced too, and listed with the interface it was heard on.
+    for end in ["bda", "bdb"] {
+        sh(&format!("ip link set {end} addrgenmode none"));
+    }
     sh("ip -6 addr add fd80:1::1/64 dev bda nodad && ip -6 addr add fd80:1::2/64 dev bdb nodad");
+    sh("ip -6 addr add fe80::1/64 dev bda nodad && ip -6 addr add fe80::2/64 dev bdb nodad");
     sh("ip link set bda up && ip link set bdb up");
     for interface in ["all", "bda", "bdb"] {
         sh(&format!(
@@ -229,7 +233,15 @@ async fn scenario() {
         *listed,
         HeardBoard {
             name: "arm".into(),
-            addresses: vec![IpAddr::from([10, 80, 1, 2]), V6_ARM.into()],
+            // On the board's own socket, the link-local one with the interface it came in on.
+            addresses: vec![
+                HeardAt::from(IpAddr::from([10, 80, 1, 2])),
+                IpAddr::from(V6_ARM).into(),
+                HeardAt {
+                    ip: "fe80::2".parse().expect("ip"),
+                    zone: Some("bda".into())
+                },
+            ],
             port: 9201,
             key: Some(arm_key.clone()),
             cluster: Some("bench".into()),
@@ -247,24 +259,38 @@ async fn scenario() {
     assert!(changes > 0);
 
     // As a person asks: one line a board.
-    let address = cam.socket().display().to_string();
-    let said = tokio::task::spawn_blocking(move || {
-        let args = ["--address", &address, "node", "boards"].map(str::to_owned);
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = orion_ctl::run(&args, &mut out, &mut err);
-        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
-        String::from_utf8(out).expect("text")
-    })
-    .await
-    .expect("asked");
+    let asked = |address: String| {
+        tokio::task::spawn_blocking(move || {
+            let args = ["--address", &address, "node", "boards"].map(str::to_owned);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = orion_ctl::run(&args, &mut out, &mut err);
+            assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+            String::from_utf8(out).expect("text")
+        })
+    };
+    let said = asked(cam.socket().display().to_string())
+        .await
+        .expect("asked");
     let lines: Vec<&str> = said.lines().collect();
     assert_eq!(lines.len(), 2, "{said}");
     assert_eq!(
         lines[0],
         "# name addresses port key cluster state security clock trust heard_ms_ago"
     );
-    let line = format!("arm 10.80.1.2,fd80:1::2 9201 {arm_key} bench running on - open ");
+    // On the board's own socket: the link-local address with the interface it came in on.
+    let line =
+        format!("arm 10.80.1.2,fd80:1::2,fe80::2%bda 9201 {arm_key} bench running on - open ");
     assert!(lines[1].starts_with(&line), "{said}");
+    // Over the network, from elsewhere: that interface is the board's, and is never sent.
+    let said = asked("orion+tcp://127.0.0.1:9200".to_owned())
+        .await
+        .expect("asked");
+    assert!(!said.contains('%'), "{said}");
+    let line = format!("arm 10.80.1.2,fd80:1::2,fe80::2 9201 {arm_key} bench running on - open ");
+    assert!(
+        said.lines().nth(1).is_some_and(|l| l.starts_with(&line)),
+        "{said}"
+    );
 
     // On the board with security on: as its keys know the other.
     let trusted = |trust: Trust| {
@@ -286,7 +312,14 @@ async fn scenario() {
     );
     assert_eq!(
         listed.addresses,
-        [IpAddr::from([10, 80, 1, 1]), V6_CAM.into()]
+        [
+            HeardAt::from(IpAddr::from([10, 80, 1, 1])),
+            IpAddr::from(V6_CAM).into(),
+            HeardAt {
+                ip: "fe80::1".parse().expect("ip"),
+                zone: Some("bdb".into())
+            },
+        ]
     );
     let cam_name = "cam".parse().expect("a name");
     let real = cam.keys().lock().identity().public();
@@ -329,7 +362,10 @@ async fn scenario() {
     assert_eq!(with.boards.len(), MOST, "{with:?}");
     let listed = with.boards.iter().find(|b| b.name == "ghost").expect("it");
     assert_eq!(listed.trust, Trust::Enrolled);
-    assert_eq!(listed.addresses, [IpAddr::from([10, 80, 1, 99])]);
+    assert_eq!(
+        listed.addresses,
+        [HeardAt::from(IpAddr::from([10, 80, 1, 99]))]
+    );
     // The board on the other end heard none of that.
     only(&heard(cam.socket(), "still one", |_| true).await);
 

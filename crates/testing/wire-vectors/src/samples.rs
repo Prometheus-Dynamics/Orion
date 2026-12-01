@@ -8,10 +8,10 @@ use orion_msg_files::{
 };
 use orion_msg_peers::{
     CLOCK_MONOTONIC, EnrollChallenge, EnrollConfirm, EnrollHello, EnrollRole, GrantedAction,
-    OperatorEnroll, OperatorEntry, OperatorList, OperatorState, OperatorWelcome, Operators,
-    PeerForgive, PeerObserved, PeerRevoke, PeerState, PeerStates, PeerStatus, PeerSync,
-    PrecheckLine, SecurityPrecheck, SecurityPrechecked, SecurityTo, SyncState, TimeOffer,
-    TimeReply, TimeRequest, TimeTurn,
+    HostName, HostNameAsk, HostNameSet, OperatorEnroll, OperatorEntry, OperatorList, OperatorState,
+    OperatorWelcome, Operators, PeerForgive, PeerObserved, PeerRevoke, PeerState, PeerStates,
+    PeerStatus, PeerSync, PrecheckLine, SecurityPrecheck, SecurityPrechecked, SecurityTo,
+    SyncState, TimeOffer, TimeReply, TimeRequest, TimeTurn,
 };
 use orion_msg_records::{Changed, Get, Label, NodeRecord, Put, RecordClass, RecordEntry, Watch};
 use orion_msg_session::{
@@ -21,13 +21,8 @@ use orion_msg_session::{
 };
 use orion_msg_topics::{
     BatchSample, Bell, BufferInfo, BufferOffer, Declare, Demand, Field, FieldType, Holds, Open,
-    Opened, Sample as TopicSample, SampleBatch, SampleFlags, Subscribe, TopicState, TopicStatus,
-    TopicWithdraw, Unsubscribe,
-};
-use orion_msg_workloads::{
-    ExecutorAsk, ExecutorInventory, ExecutorKill, ExecutorOffer, ExecutorReport, ExecutorStart,
-    ExecutorStop, InventoryItem, NeededFile, OfferedKind, RequiredLabel, RestartPolicy,
-    WorkloadPut, WorkloadRemove, WorkloadState, WorkloadStatus,
+    Opened, Sample as TopicSample, SampleBatch, SampleFlags, Subscribe, TopicAnnounce, TopicState,
+    TopicStatus, TopicWatch, TopicWithdraw, Unsubscribe,
 };
 use orion_types::{
     ActionName, Error, FileName, HlcTimestamp, KeyId, NodeName, ResourceName, SampleTime,
@@ -75,6 +70,7 @@ macro_rules! sample {
 
 mod actions;
 mod shell_and_link;
+mod workloads;
 
 fn node(name: &str) -> NodeName {
     NodeName::new(name).expect("valid")
@@ -120,7 +116,7 @@ pub fn all() -> Vec<Sample> {
     files(&mut out);
     actions::samples(&mut out);
     topics(&mut out);
-    workloads(&mut out);
+    workloads::samples(&mut out);
     peers(&mut out);
     out
 }
@@ -437,7 +433,8 @@ fn topics(out: &mut Vec<Sample>) {
             request_seq: 4,
             handle: 2,
             shared_memory: true,
-            ring_bytes: 1 << 20
+            ring_bytes: 1 << 20,
+            boot: 0x0123_4567_89ab_cdef
         }
     );
     sample!(
@@ -446,7 +443,12 @@ fn topics(out: &mut Vec<Sample>) {
             topic: topic(),
             request: Bytes(b"want"),
             max_held: 3,
-            max_hold_ms: 50
+            max_hold_ms: 50,
+            back_ms: 2000,
+            count: 10,
+            after: SampleTime::from_nanos(5_000_000),
+            after_n: 2,
+            boot: 0x0123_4567_89ab_cdef
         }
     );
     sample!(out, Unsubscribe { handle: 2 });
@@ -539,97 +541,20 @@ fn topics(out: &mut Vec<Sample>) {
         }
     );
     sample!(out, TopicWithdraw { handle: 2 });
-}
-
-fn workloads(out: &mut Vec<Sample>) {
-    let needed = [NeededFile {
-        name: file(),
-        digest: DIGEST,
-    }];
-    let labels = [RequiredLabel {
-        key: "zone",
-        value: "a",
-    }];
     sample!(
         out,
-        WorkloadPut {
-            name: workload("vision"),
-            kind: work_kind(),
-            spec: Bytes(b"spec"),
-            files: List::new(&needed),
-            node: Some(node("left")),
-            labels: List::new(&labels),
-            cpus: Bytes(&[0b0100]),
-            restart: RestartPolicy::OnFailure,
-            based_on: None,
+        TopicWatch {
+            prefix: "arm.",
+            end: false
         }
     );
     sample!(
         out,
-        WorkloadRemove {
-            name: workload("vision"),
-            force: true,
-            based_on: None,
+        TopicAnnounce {
+            name: "arm.left",
+            present: true
         }
     );
-    sample!(
-        out,
-        WorkloadStatus {
-            name: workload("vision"),
-            state: WorkloadState::Running,
-            node: None,
-            detail: "ok",
-            stamp: orion_types::HlcTimestamp::ZERO,
-        }
-    );
-    let kinds = [OfferedKind { kind: work_kind() }];
-    sample!(
-        out,
-        ExecutorOffer {
-            kinds: List::new(&kinds)
-        }
-    );
-    sample!(
-        out,
-        ExecutorStart {
-            name: workload("vision"),
-            kind: work_kind(),
-            spec: Bytes(b"spec"),
-            cpus: Bytes(&[])
-        }
-    );
-    sample!(
-        out,
-        ExecutorStop {
-            name: workload("vision")
-        }
-    );
-    sample!(
-        out,
-        ExecutorKill {
-            name: workload("vision")
-        }
-    );
-    sample!(
-        out,
-        ExecutorReport {
-            name: workload("vision"),
-            state: WorkloadState::Failed,
-            detail: "exit 1"
-        }
-    );
-    let items = [InventoryItem {
-        name: workload("vision"),
-        state: WorkloadState::Lost,
-        detail: "",
-    }];
-    sample!(
-        out,
-        ExecutorInventory {
-            workloads: List::new(&items)
-        }
-    );
-    sample!(out, ExecutorAsk { kinds: 1 });
 }
 
 fn peers(out: &mut Vec<Sample>) {
@@ -777,4 +702,15 @@ fn peers(out: &mut Vec<Sample>) {
             lines
         }
     );
+    sample!(out, HostNameSet { name: "left" });
+    sample!(
+        out,
+        HostName {
+            request_seq: 9,
+            name: "left",
+            default: "board-5a1e",
+            said: ""
+        }
+    );
+    sample!(out, HostNameAsk {});
 }

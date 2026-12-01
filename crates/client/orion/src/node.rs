@@ -8,8 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use orion_connect::{Client, ClientError, Cx, Handler, Incoming};
 use orion_identity::{fingerprint, hello, proof, random};
 use orion_msg_peers::{
-    CLOCK_REALTIME, OperatorEnroll, OperatorWelcome, PeerForgive, PeerStates, PeerStatus,
-    SecurityPrecheck, SecurityPrechecked, TimeOffer, TimeReply, TimeRequest, TimeTurn,
+    CLOCK_REALTIME, HostName, HostNameAsk, HostNameSet, OperatorEnroll, OperatorWelcome,
+    PeerForgive, PeerStates, PeerStatus, SecurityPrecheck, SecurityPrechecked, TimeOffer,
+    TimeReply, TimeRequest, TimeTurn,
 };
 pub use orion_msg_peers::{OperatorState, SecurityTo, SyncState};
 use orion_msg_session::Identify;
@@ -169,6 +170,7 @@ pub(crate) struct State {
     peers: Option<(u16, Vec<SyncPeer>)>,
     welcome: Option<Enrollment>,
     prechecked: Option<(u16, Vec<String>)>,
+    named: Option<(u16, HostNameNow)>,
     /// Whether this program offers its clock: it answers the board's `TimeRequest`.
     offering: bool,
     /// The board's answer to the offer: its `seq`, and how often it will ask.
@@ -185,6 +187,7 @@ impl Handler for State {
             kind::PEER_STATES,
             kind::OPERATOR_WELCOME,
             kind::SECURITY_PRECHECKED,
+            kind::HOST_NAME,
             kind::TIME_REQUEST,
             kind::TIME_TURN,
         ]
@@ -213,6 +216,14 @@ impl Handler for State {
             let lines = answer.lines.iter().flatten();
             let lines = lines.map(|line| line.line.to_owned()).collect();
             self.prechecked = Some((answer.request_seq, lines));
+        } else if frame.kind() == kind::HOST_NAME {
+            let answer: HostName<'_> = frame.body()?;
+            let now = HostNameNow {
+                name: answer.name.to_owned(),
+                default: answer.default.to_owned(),
+                said: answer.said.to_owned(),
+            };
+            self.named = Some((answer.request_seq, now));
         } else if frame.kind() == kind::PEER_STATES {
             let states: PeerStates<'_> = frame.body()?;
             let peers = states
@@ -382,6 +393,39 @@ pub(crate) fn peers(
     })?;
     let (_, peers) = state.borrow_mut().peers.take().ok_or(ClientError::Lost)?;
     Ok(peers)
+}
+
+/// The board's host name, as [`crate::Orion::host_name`] found it or
+/// [`crate::Orion::set_host_name`] left it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostNameNow {
+    /// The host name now: the kernel's, and `<name>.local`.
+    pub name: String,
+    /// The name the board had from its image, still answered as `<default>.local`.
+    pub default: String,
+    /// What was not done, in words: `hostname not set: no login helper`. Empty when all was.
+    pub said: String,
+}
+
+/// Sets the board's host name to `name`, or back to its image's for an empty one; asks it,
+/// changing nothing, for `None`.
+pub(crate) fn host_name(
+    client: &Client,
+    state: &Rc<RefCell<State>>,
+    name: Option<&str>,
+) -> Result<HostNameNow, ClientError> {
+    client.needs(orion_connect::Feature::HostName)?;
+    state.borrow_mut().named = None;
+    let seq = match name {
+        Some(name) => client.send(&HostNameSet { name })?,
+        None => client.send(&HostNameAsk {})?,
+    };
+    client.answered(seq, || {
+        let answered = state.borrow().named.as_ref().map(|(seq, _)| *seq);
+        answered == Some(seq)
+    })?;
+    let (_, now) = state.borrow_mut().named.take().ok_or(ClientError::Lost)?;
+    Ok(now)
 }
 
 /// What the comm core has against turning the security switch `to`: no line when nothing.

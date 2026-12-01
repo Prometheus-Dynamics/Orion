@@ -1,5 +1,7 @@
 //! Workloads on the wire, without a wire: what each message does, to whom.
 
+mod stopped;
+
 use orion_executors::{Board, Everything, RestartConfig, Workloads};
 use orion_msg_records::RecordClass;
 use orion_msg_workloads::{
@@ -86,6 +88,17 @@ impl Bench {
     }
 
     fn put(&mut self, from: u32, workload: &str, node: Option<&str>) -> Result<(), Error> {
+        self.put_as(from, workload, node, None)
+    }
+
+    /// A put that says whether it is stopped, or (`None`) does not.
+    fn put_as(
+        &mut self,
+        from: u32,
+        workload: &str,
+        node: Option<&str>,
+        stopped: Option<bool>,
+    ) -> Result<(), Error> {
         self.ask(
             from,
             &WorkloadPut {
@@ -98,6 +111,7 @@ impl Bench {
                 cpus: Bytes(&[0b11]),
                 restart: RestartPolicy::Always,
                 based_on: None,
+                stopped,
             },
         )
     }
@@ -501,6 +515,7 @@ fn a_workload_waits_for_its_files_and_says_which() {
         cpus: Bytes(&[]),
         restart: RestartPolicy::Always,
         based_on: None,
+        stopped: None,
     };
     let mut payload = vec![0_u8; 1024];
     let len = encode_fields(&put, &mut payload).expect("encode");
@@ -587,6 +602,7 @@ fn based(spec: &'static [u8], based_on: Option<orion_types::HlcTimestamp>) -> Wo
         cpus: Bytes(&[]),
         restart: RestartPolicy::Always,
         based_on,
+        stopped: None,
     }
 }
 

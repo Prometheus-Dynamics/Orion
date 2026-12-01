@@ -69,6 +69,15 @@ pub(crate) fn pull(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done 
 /// already is taken to be the start of it, so a fetch that broke off goes on.
 pub(crate) fn fetch(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
     let name = args.word("a name")?;
+    let fetched = fetch_named(orion, &name, args, out);
+    // Not fetched, for whatever reason, from a root the board refused: why, too.
+    if matches!(fetched, Err(Failed::Unsuccessful | Failed::Client(_))) {
+        say_refused(orion, &name, out)?;
+    }
+    fetched
+}
+
+fn fetch_named(orion: &Orion, name: &str, args: &mut Args, out: &mut dyn Write) -> Done {
     let path = args.word("a file")?;
     let bound = args.number("--bound")?;
     let give_up = args.number("--give-up")?;
@@ -85,7 +94,7 @@ pub(crate) fn fetch(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done
         .map_err(|error| Failed::Usage(format!("{path}: {error}")))?
         .len();
     let into: &mut dyn orion::files::Target = &mut file;
-    let mut fetching = orion.files().start_fetch(&name, into, have)?;
+    let mut fetching = orion.files().start_fetch(name, into, have)?;
     if let Some(bound) = bound {
         fetching = fetching.within(bound);
     }
@@ -117,6 +126,34 @@ pub(crate) fn fetch(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done
     } else {
         writeln!(out, "{name} was not fetched: {}", ended.detail)?;
         Err(Failed::Unsuccessful)
+    }
+}
+
+/// Says why the root `name` is under was refused, if the board refused it: the line of its
+/// hello fact `files` that names it. A root the board's settings got wrong is not offered, so
+/// a fetch from it is only "not found" without this.
+fn say_refused(orion: &Orion, name: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    let Some(root) = name
+        .strip_prefix("roots/")
+        .and_then(|rest| rest.split('/').next())
+    else {
+        return Ok(());
+    };
+    let Ok(node) = orion.node() else {
+        return Ok(());
+    };
+    let fact = node.facts.iter().find(|fact| fact.name == "files");
+    let text = fact.map(|fact| String::from_utf8_lossy(&fact.value).into_owned());
+    let refused = text.as_deref().and_then(|text| {
+        text.lines().find(|line| {
+            line.strip_prefix("root ")
+                .and_then(|rest| rest.strip_prefix(root))
+                .is_some_and(|rest| rest.starts_with(" refused: "))
+        })
+    });
+    match refused {
+        Some(line) => writeln!(out, "the board says: {line}"),
+        None => Ok(()),
     }
 }
 

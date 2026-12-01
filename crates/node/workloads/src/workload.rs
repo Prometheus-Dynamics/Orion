@@ -23,6 +23,8 @@ pub struct Workload {
     pub cpus: Vec<u8>,
     /// What to do when it ends.
     pub restart: RestartPolicy,
+    /// Kept, and not to run: never started, and stopped if it runs.
+    pub stopped: bool,
 }
 
 impl Workload {
@@ -38,6 +40,7 @@ impl Workload {
             labels: Vec::new(),
             cpus: Vec::new(),
             restart: RestartPolicy::Always,
+            stopped: false,
         }
     }
 
@@ -66,6 +69,7 @@ impl Workload {
             labels,
             cpus: put.cpus.0.to_vec(),
             restart: put.restart,
+            stopped: put.stopped.unwrap_or(false),
         })
     }
 }

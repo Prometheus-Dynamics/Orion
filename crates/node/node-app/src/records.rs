@@ -38,6 +38,9 @@ pub struct Records {
     placement_due: bool,
     /// What the last refusal says besides its code.
     detail: Option<String>,
+    /// How many changes to the records were taken in: one for each record changed, and one
+    /// when more changed at once than was kept track of.
+    revision: u64,
 }
 
 /// Sends `records` to `session` as answers to `seq`, in as many messages as it takes. With
@@ -99,7 +102,14 @@ impl Records {
             for_sync: Some(Vec::new()),
             placement_due: false,
             detail: None,
+            revision: 0,
         }
+    }
+
+    /// How many changes to the records were taken in since node logic started.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Whether a record placement reads changed since the last call.
@@ -346,6 +356,7 @@ impl Records {
             // More changed than was kept track of: every watcher is sent what it watches,
             // whole. A version it already has is the same record again.
             self.dirty = true;
+            self.revision += 1;
             for watcher in &self.watchers {
                 let all = self
                     .store
@@ -358,6 +369,7 @@ impl Records {
             return;
         }
         self.dirty = true;
+        self.revision += changes.len() as u64;
         let desired: Vec<Record> = changes
             .into_iter()
             .filter(|change| change.scope == Scope::Desired)

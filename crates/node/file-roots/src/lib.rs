@@ -92,17 +92,37 @@ impl Root {
     }
 }
 
-/// The roots the settings name, one `files.root.<name>` line each.
-///
-/// # Errors
-///
-/// A line that is not a root.
-pub fn from_source(source: &mut Source) -> Result<Vec<Root>, ConfigError> {
-    source
-        .prefixed("files.root.")
-        .iter()
-        .map(|(name, text)| Root::parse(name, text))
-        .collect()
+/// A `files.root.<name>` line that is not a root, and why: that root is not offered, and the
+/// rest are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// The name, as the key gave it.
+    pub name: String,
+    /// Why it is not a root.
+    pub why: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "root {} refused: {}", self.name, self.why)
+    }
+}
+
+/// The roots the settings name, one `files.root.<name>` line each, and those refused. Each
+/// line is read on its own: one that is not a root takes nothing from the rest.
+#[must_use]
+pub fn from_source(source: &mut Source) -> (Vec<Root>, Vec<Refused>) {
+    let (mut roots, mut refused) = (Vec::new(), Vec::new());
+    for (name, text) in source.prefixed("files.root.") {
+        match Root::parse(&name, &text) {
+            Ok(root) => roots.push(root),
+            Err(error) => refused.push(Refused {
+                name,
+                why: error.message,
+            }),
+        }
+    }
+    (roots, refused)
 }
 
 /// The way to the comm core, as node logic sends to it as a client.

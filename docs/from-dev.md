@@ -109,7 +109,7 @@ move is the program's choice; an address in a label still works on the same boar
 | `resources` merged from both sides | `orion.resources(prefix)`: lists what is there, each with its topics and actions, with no code for the kind | exists |
 | A workload's `observed_state` | `workloads().status(name)` and `.wait(..)`: pending, starting, running, stopping, gone, failed or lost | renamed |
 | Leases told to a provider (`LocalProviderEvent::LeasesChanged`) | `records().watch(RecordClass::Lease, prefix, after)` | renamed |
-| A single revision for "the state" | none. Each record has its own stamp | **gap** if the program needs one number that moves when anything does |
+| A single revision for "the state" | the topic `orion.records`: `revision`, which moves on every change to any record, and `started_ms`, which says when it started counting again. The board's own, not the cluster's | changed |
 
 ## Writing what should be
 
@@ -117,7 +117,7 @@ move is the program's choice; an address in a label still works on the same boar
 | --- | --- | --- |
 | `apply_mutations(MutationBatch { base_revision, mutations })` | no batch and no base revision. Each thing is written by its own call | changed |
 | `PutWorkload`, `RemoveWorkload` | `workloads().put(..)`, `.remove(name)`; `remove` with force for a run that will not die | renamed |
-| `DesiredState::Running / Stopped` on a workload | a workload that should run exists; one that should not is removed. There is no stopped-but-kept workload | **gap** if the program keeps disabled workloads in Orion; otherwise it keeps them itself |
+| `DesiredState::Running / Stopped` on a workload | `workloads().put_stopped(..)`, `.stop(name)`, `.start(name)`: a workload kept `Stopped` is not run, and is started again by `start` | renamed |
 | `PutArtifact`, `RemoveArtifact`, `ArtifactRecord` with a content type, a size and labels | no artifact record. A file a workload needs is a file: pushed with `files().push(..)`, and named, with its SHA-256, in `workloads().put_needing(workload, files)`. Orion starts the workload only when each is in place | changed |
 | An artifact's labels (a name, a revision) read back by other programs | the workload's spec, which only its executor reads, or a resource the program publishes | yours |
 | `RemoveResource`, `RemoveProvider`, `RemoveExecutor` (cleanup after a node was renamed) | a resource is taken away by its provider, or is `Lost` when the provider is gone. There are no provider or executor records to remove | removed |
@@ -161,7 +161,7 @@ Both are topics on `next`. There is no status lane and no stream catalog.
 | A status key that expires | a topic's `expiry_ms`: a value older than that is not handed out | exists |
 | `StreamRef`, `StreamCatalog`, `SeriesDecl`, `SeriesKind` | a topic's declaration: its fields, each with a type and a unit | renamed |
 | `SampleChunkBuilder`, chunks of samples | `publisher.publish(field, time, bytes)`, a sample at a time, each with its own time | changed |
-| `StreamCursor { epoch, seq }`, resubscribing from a cursor, `Backfill::Since / LastMs` | a topic keeps `history` samples in its ring. A reader on the same board reads back through it. A subscriber sent messages starts from now, or from the newest sample with `OnSubscribe::Latest` | **gap** for a remote subscriber that must have the last N seconds, or carry on from where it was after a reconnect |
+| `StreamCursor { epoch, seq }`, resubscribing from a cursor, `Backfill::Since / LastMs` | `subscribe_back` with `Back { within, count, after }`: what the topic's ring keeps of the last N milliseconds, or the last N of each field, then live; `subscriber.cursor()` to carry on from, which a reconnect uses by itself. The boot in the cursor is the epoch | changed |
 | `StreamReset` | a topic's publisher gone and back: `subscriber.status()` says waiting, live, or gone | renamed |
 
 ## A device library's devices
@@ -188,7 +188,7 @@ can stop: the bridge's resources take their actions directly.
 
 | On `dev` | On `next` | |
 | --- | --- | --- |
-| `query_observability()`, `HostMetricsSnapshot` | the topic `orion.host`: `uptime_s`, `mem_total_kb`, `mem_available_kb`, `cpu_percent`, `temperature_c`. Read only while someone subscribes | **gap** for what it lacks: busy per core, load averages, a reading for each temperature sensor |
+| `query_observability()`, `HostMetricsSnapshot` | the topic `orion.host`: uptime, memory, `cpu_percent` and per core, the load averages, the hottest temperature and each sensor (bounded: 16 cores, 8 sensors). Read only while someone subscribes | changed |
 | `host.*` status keys | the same topic | changed |
 | `NodeObservabilitySnapshot`: revisions, ready and configured peers | `orion.comm` (sessions, requests, panics), `orion.state.<part>`, and `sync_peers()` for where sync with each other board is | changed |
 | `NodeRecord.clock` | the hello fact `clock` (`Node::clock`: `synced` or `unset`) and the topic `orion.time` | changed |
@@ -255,18 +255,23 @@ the account it will run as.
 Things a `dev` program had that `next` has nothing for. Each is small to say and not yet
 decided.
 
-1. **A workload that exists but should not run.** `dev` had `DesiredState::Stopped`; `next`
-   has a workload or no workload.
+1. **A workload that exists but should not run: closed.** `put_stopped`, `stop` and `start`
+   keep a workload `Stopped`, not run, and run it again (level 10).
 2. **Compare before write: closed.** A write may say which version it is based on, and is
    refused as stale if the record was written since. It is strict on one board, and last
    write wins across boards.
-3. **One number for "something changed".** `dev` had a revision for the whole state.
-4. **History for a remote subscriber.** `dev` streams could backfill the last N milliseconds
-   and carry on from a cursor; a `next` subscriber sent messages starts from now or from the
-   newest sample.
-5. **More of the board's vital signs.** `orion.host` has one CPU figure and one temperature;
-   `dev` had per-core, load averages and each sensor.
+3. **One number for "something changed": closed.** The topic `orion.records` has `revision`,
+   which moves on every change to any record, and `started_ms`. It is the board's own count.
+4. **History for a remote subscriber: closed.** `subscribe_back` asks for the last N
+   milliseconds, the last N of each field, or what came after a cursor, sent first and flagged
+   `HISTORY`; a reconnect carries on from the subscriber's cursor. C asks for it with
+   `orion_subscribe_back` and `orion_cursor`, and the browser client with `subscribe`'s
+   `{ withinMs, count, after }` and `Subscription.cursor()`.
+5. **More of the board's vital signs: closed.** `orion.host` has busy per core (up to 16),
+   the load averages and each temperature sensor (up to 8), each a field.
 6. **The discovery list for a client: closed.** `boards()` and `orion node boards`, watched
    by `orion.boards`. It lists what is heard; enrolling a board from it is not built.
-7. **A subscription to every topic under a prefix.** A program lists the resources and
-   subscribes to each topic, and must do so again when one appears.
+7. **A subscription to every topic under a prefix: closed.** `topics.watch(prefix)` and
+   `orion.watch(prefix)` name each topic of this board under the prefix as it comes and goes,
+   subscribe to it, and give its samples with its name, through one wait. Not yet from C or
+   the browser, and not for another node's topics.

@@ -50,6 +50,8 @@ without a word.) A client ignores kinds it doesn't know.
 | `0x80` to `0x8F` | Shell |
 | `0x90` to `0x9F` | Link: a signed session on a link, and its sealed frames |
 | `0xA0` to `0xAF` | Node: what the comm core tells node logic of a session, beyond the full session range (`NODE_QUIET`) |
+| `0xB0` to `0xBF` | Security: the board's security switch (`SECURITY_PRECHECK`) |
+| `0xC0` to `0xCF` | Board: the board's own identity as it is changed live, its host name (`HOST_NAME_SET`, `HOST_NAME_ASK`); later, what else names the board itself, as a serial or a model |
 
 ## Bodies
 
@@ -103,6 +105,10 @@ safely ignore have no level.
 | 6 | `KeptRuns`: `Register.keep_ms`, `Claim.kept` | End the program's detached runs as failed when its session is lost |
 | 7 | `BasedOn`: `WorkloadPut.based_on`, `WorkloadRemove.based_on`, a stamp on an entry of a client's `Put` | Write whatever is there, though the writer said to write only if it had not changed |
 | 7 | The error `stale` (24) | (told to a session: see below) |
+| 8 | `History`: `Subscribe.back_ms`, `count`, `after`, `after_n`, `boot` | Start the subscriber from now, as if it had asked for nothing |
+| 9 | `TopicWatch`: `TOPIC_WATCH` (`0x4D`), answered `TOPIC_ANNOUNCE` (`0x4E`) and `TopicState` | Not answer |
+| 10 | `StoppedWorkload`: `WorkloadPut.stopped`, `WorkloadState::Stopped` (8) | Run the workload, though the writer said to keep it stopped |
+| 11 | `HostName`: `HOST_NAME_SET` (`0xC0`) and `HOST_NAME_ASK` (`0xC2`), each answered `HOST_NAME` (`0xC1`) | Not answer |
 
 **Errors have levels too.** An error code added after level 1 is told only to a session that said
 it is at that code's level or above. A session below it is told what it was told before the code
@@ -122,6 +128,23 @@ read. A level-7 client and a level-6 node: a write based on nothing carries one 
 which the node does not read; a write based on a version is not sent at all
 (`ClientError::Level`), because that node would write whatever is there. `WorkloadStatus` from
 it has no stamp, read as zero.
+**Levels mixed, both ways, at level 8.** A level-7 client and a level-8 node: the client's
+`Subscribe` has no history fields, read as asking for none, and the node's `Opened` has `boot`
+appended, which the client does not read. A level-8 client and a level-7 node: a subscribe
+asking for nothing from history carries its zeros, which the node does not read; one asking for
+history is not sent at all (`ClientError::Level`), because that node would start it from now.
+`Opened` from it has no boot, read as zeros.
+**Level 9** only adds a request: a level-9 client never sends `TopicWatch` to a node below it
+(`ClientError::Level`), and a level-8 client never sends one at all.
+**Levels mixed, both ways, at level 10.** A level-9 client and a level-10 node: the client's
+`WorkloadPut` has no `stopped`, which the node reads as "keep what the record says" (a new
+workload runs, a stopped one stays stopped), and a stopped workload's `WorkloadStatus` has a
+state the client does not know, read as `Unknown(8)`, not an error. A level-10 client and a
+level-9 node: a put that says nothing of stopping carries `None`'s one byte, which the node
+does not read; one that stops or starts a workload is not sent at all (`ClientError::Level`),
+because that node would run it.
+**Level 11** only adds requests: a level-11 client never sends `HostNameSet` or `HostNameAsk` to
+a node below it (`ClientError::Level`), and a level-10 client never sends either at all.
 `orion_server::spoken` is the one place this is decided, for the comm core's own refusals and
 for node logic's. Words sent with a refusal go only with the code they were written for: a
 session told the older code is told that code's own words.

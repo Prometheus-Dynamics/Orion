@@ -52,6 +52,7 @@ fn open_rig() -> TopicRig {
             handle,
             shared_memory: false,
             ring_bytes: 4096,
+            boot: 0,
         });
         rig.send(&Demand {
             handle,

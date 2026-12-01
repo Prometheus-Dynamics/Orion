@@ -31,6 +31,8 @@ pub enum Concept {
     Node = 0xA,
     /// `0xB0` to `0xBF`: the board's security switch.
     Security = 0xB,
+    /// `0xC0` to `0xCF`: the board itself, as it is changed live: its host name.
+    Board = 0xC,
 }
 
 /// One row of the table.
@@ -125,6 +127,8 @@ kinds! {
         TOPIC_STATE = 0x4A,
         TOPIC_HOLDS = 0x4B,
         TOPIC_WITHDRAW = 0x4C,
+        TOPIC_WATCH = 0x4D,
+        TOPIC_ANNOUNCE = 0x4E,
     }
     Workloads {
         WORKLOAD_PUT = 0x50,
@@ -183,9 +187,16 @@ kinds! {
         SECURITY_PRECHECK = 0xB0,
         SECURITY_PRECHECKED = 0xB1,
     }
+    Board {
+        HOST_NAME_SET = 0xC0,
+        HOST_NAME = 0xC1,
+        HOST_NAME_ASK = 0xC2,
+    }
 }
 
 // Fails the build if a number is repeated, out of order, or outside its concept's range.
+// Evaluated when it is compiled: an index out of range here is a build that fails, not a panic.
+#[allow(clippy::indexing_slicing)]
 const _: () = {
     let mut index = 0;
     while index < TABLE.len() {

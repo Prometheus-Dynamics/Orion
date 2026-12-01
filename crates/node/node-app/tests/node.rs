@@ -5,10 +5,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use orion::records::{Bytes, Record, RecordClass, RecordEntry, Records};
-use orion::topics::{FieldId, Next, SampleTime, TopicDecl};
+use orion::topics::{Back, FieldId, Next, SampleTime, TopicDecl};
 use orion::types::{Error, HlcTimestamp};
 use orion::{Address, ClientError, Orion, fields};
-use orion_node_app::{Node, NodeSettings};
+use orion_node_app::{Node, NodeSettings, RECORDS_TOPIC};
 use orion_scratch::Scratch;
 use orion_stubs::Board;
 
@@ -353,4 +353,84 @@ fn a_socket_path_too_long_stops_node_logic_before_it_tries() {
         words.starts_with("socket: ") && words.contains("107"),
         "{words}"
     );
+}
+
+/// The newest `revision` and `started_ms` on the records' topic, as a subscriber that comes now
+/// is given them.
+fn revision(orion: &Orion) -> (i64, i64) {
+    let back = Back {
+        count: 1,
+        ..Back::default()
+    };
+    let mut topic = orion
+        .subscribe_back(RECORDS_TOPIC, &back)
+        .expect("the records' topic");
+    let (mut revision, mut started) = (None, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while revision.is_none() || started.is_none() {
+        assert!(Instant::now() < deadline, "no revision on {RECORDS_TOPIC}");
+        topic.wait(Duration::from_millis(50)).expect("wait");
+        while let Next::Sample(sample) = topic.next() {
+            let value = i64::from_le_bytes(sample.payload.try_into().expect("eight bytes"));
+            match sample.field.0 {
+                0 => revision = Some(value),
+                1 => started = Some(value),
+                other => panic!("field {other}"),
+            }
+        }
+    }
+    (revision.expect("revision"), started.expect("started"))
+}
+
+/// Reads the revision until it is `want`, or says what it was.
+fn revision_becomes(orion: &Orion, want: i64) -> (i64, i64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = revision(orion);
+        if now.0 == want || Instant::now() >= deadline {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn one_number_moves_when_any_record_changes_and_starts_again_with_node_logic() {
+    let dir = dir("revision");
+    let board = Board::start_for_node(&dir);
+    let logic = Logic::start(settings(&dir, Duration::from_millis(10)));
+    let address = Address::Local(board.socket().to_owned());
+    let orion = Orion::connect(&address, "dashboard").expect("connect");
+    let records = orion.records();
+    answered(records, RecordClass::Node, "");
+
+    // Whatever node logic wrote as it started is counted; then one write, one more.
+    let (first, started) = revision(&orion);
+    records.put(&[entry("fan.left", b"one")]).expect("put");
+    assert_eq!(revision_becomes(&orion, first + 1), (first + 1, started));
+    // Two records in one write: two more. A read: none.
+    records
+        .put(&[entry("fan.right", b"two"), entry("pump", b"p")])
+        .expect("put");
+    assert_eq!(revision_becomes(&orion, first + 3), (first + 3, started));
+    answered(records, RecordClass::Node, "");
+    records.put(&[entry("valve", b"v")]).expect("put");
+    assert_eq!(revision_becomes(&orion, first + 4), (first + 4, started));
+
+    // Node logic started again counts from its start, and says when that was.
+    std::thread::sleep(Duration::from_millis(300));
+    logic.stop();
+    std::thread::sleep(Duration::from_millis(5));
+    let _logic = Logic::start(settings(&dir, Duration::from_millis(10)));
+    answered(records, RecordClass::Node, "");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (again, restarted) = loop {
+        let now = revision(&orion);
+        if now.1 != started || Instant::now() >= deadline {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(restarted > started, "started {started}, then {restarted}");
+    assert!(again < first + 4, "counted from its start: {again}");
 }

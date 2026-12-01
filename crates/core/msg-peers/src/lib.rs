@@ -1,6 +1,9 @@
 //! Peer, trust and time bodies.
 
 #![no_std]
+// What a peer sends is read with `get`, never `[i]` or `[a..b]`: a panic there would be the
+// peer's to cause (I95).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use orion_msg_records::RecordEntry;
 use orion_types::{HlcTimestamp, KeyId, NodeName};
@@ -310,5 +313,37 @@ body! {
         pub request_seq: u16,
         /// What is against it, if anything.
         pub lines: List<'a, PrecheckLine<'a>>,
+    }
+}
+
+body! {
+    /// Gives the board the host name `name`: the kernel's host name and `<name>.local`, never
+    /// its node name. Empty: back to the name it had from its image. Answered with
+    /// [`HostName`]. One DNS label, 1 to 63 of `a-z`, `0-9` and `-`, not at either end.
+    pub struct HostNameSet<'a> = kind::HOST_NAME_SET {
+        /// The name, or empty.
+        pub name: &'a str,
+    }
+}
+
+body! {
+    /// Answers a [`HostNameSet`] or a [`HostNameAsk`]: the host name in force, the one the
+    /// board had from its image, and what was not done, in words (empty when all was).
+    pub struct HostName<'a> = kind::HOST_NAME {
+        /// The `seq` of the [`HostNameSet`] or [`HostNameAsk`].
+        pub request_seq: u16,
+        /// The host name now.
+        pub name: &'a str,
+        /// The name it had from its image, still answered as `<default>.local`.
+        pub default: &'a str,
+        /// What was not done: `hostname not set: no login helper`, or empty.
+        pub said: &'a str,
+    }
+}
+
+body! {
+    /// Asks for the board's host name, changing nothing. Answered with [`HostName`]. Any
+    /// session may ask, as any may read `orion/state`.
+    pub struct HostNameAsk = kind::HOST_NAME_ASK {
     }
 }

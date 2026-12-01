@@ -137,6 +137,7 @@ programs, and the broker handles no request until someone connects, subscribes o
 | `Subscribe` before the topic exists | Answers `TopicState: Waiting`. The declaration and `Opened` follow when someone declares it |
 | `Unsubscribe`, or the subscriber's connection closing | Tells the publisher to drop that doorbell, and the new count |
 | `Open` | A read end without subscribing, for a look. The write end again, for the publisher only |
+| `TopicWatch { prefix, end }` | Starts or ends the session's watch on a prefix, let through as opening the prefix. Starting it sends `TopicAnnounce { name, present: true }` for each topic of this board under the prefix that has a ring and a publisher (or is the comm core's own); then `TopicState: Live` naming the request. After that, a topic under it that is declared is announced `present`, and one whose publisher goes is announced not. A session watching two prefixes of one name is told once. Ending a watch it does not have is `not found` |
 | `TopicWithdraw` | From the topic's publisher only (anyone else is `not found`): ends its topic while its session goes on. Subscribers are told `PublisherGone`, as when the session ends, and the publisher is answered with the same `TopicState` |
 
 - **Start order does not matter.** A subscriber that comes first waits and is given the ring when
@@ -153,6 +154,10 @@ programs, and the broker handles no request until someone connects, subscribes o
   to is removed, and its memory with it.
 - **Who may**: by default programs on the board, other nodes and devices declare; programs on the
   board, other nodes and operators subscribe.
+- **A watch is names only.** It subscribes to nothing: a program that wants a named topic's
+  samples subscribes to it, under the same check as any subscribe, so rings, history and slow
+  readers are as for any subscriber. One session has one subscription to a topic however many
+  of its subscribers ask: subscribing again replaces it, and `Unsubscribe` ends it.
 - **A program that cannot map shared memory** is answered `shared_memory: false` and still counts
   as a subscriber. `orion-broker-proxy` carries its samples.
 
@@ -209,17 +214,21 @@ offered by the comm core.
 | `orion/log` | `log.window_bytes` | yes | the newest lines of the comm core's log, whole |
 | `orion/settings` | 64 KiB | no | each setting that was set, `name = value    # file` or `# environment`; the value of one whose name may hold a secret (its last part ends in `key`, or it says secret, password or token) is `(left out)` |
 | `orion/last-good.carriers` | 16 KiB | no | the record of the last good start, as recovery reads it |
-| `orion/state` | 4 KiB | no | `running` or `flasher`; in recovery, `recovery` and a line `why: …` |
+| `orion/state` | 4 KiB | no | `running` or `flasher`; in recovery, `recovery` and a line `why: …`; running, a line for each network listener ("Where it listens", below), and the host name ("The host name, set over a session", below) |
 | `orion/sessions` | 64 KiB | yes | one line a session: its number, name, principal, roles, level, `local` or `remote`, and since when it has been quiet |
-| `orion/version` | 4 KiB | no | the version, protocol, interface revision and level, and `kinds_sha256`, the digest of every kind's number, concept and name |
+| `orion/version` | 4 KiB | no | the version, `rev` (the source revision the builder stamped, or `unknown`: `docs/release.md`), protocol, interface revision and level, and `kinds_sha256`, the digest of every kind's number, concept and name |
 | `orion/boards` | 64 KiB | no | the other boards heard on the local network, one line each ("The boards heard", below); only where the board is announced (`mdns`) |
 
 - **Made when asked for, held for a fetch.** A name's bytes are made at its first fetch, cut at
   its bound, and held for 60 seconds: a fetch that broke off and goes on within that time is
-  given the same bytes, so its digest holds. After it they are made again. So `orion/state`
-  and `orion/sessions` can be up to 60 seconds old when read: build no watch on them.
-  `orion/boards` is live: every fetch of it from the start makes it again, and only a fetch
-  that goes on from where one broke off is given the bytes that one began with.
+  given the same bytes, so its digest holds. After it they are made again. So
+  `orion/sessions` can be up to 60 seconds old when read: build no watch on it.
+  `orion/boards` and `orion/state` are live: every fetch of one from the start makes it
+  again, and only a fetch that goes on from where one broke off is given the bytes that one
+  began with. Making `orion/state` is cheap enough to poll: each line is read
+  from memory the comm core already holds (each listener's state, the clock's word, each
+  alias's claim, the host name, the count of panics contained), with no disk read, no walk
+  of a directory and no call that blocks. A line added to it must keep that.
 - **The comm core gives them itself,** paced by the client as a program's are; at most 64 at
   once, one more is `busy`. A name it does not have is rejected, "<name>: no such file"; one
   that cannot be read now (no record of a last good start), "<name>: cannot be read now".
@@ -288,6 +297,17 @@ and does nothing different.
   subscription it starts carrying the newest sample of each field, unless it has expired, before
   anything newer. A subscription carried again because the publisher came back is not sent them
   again. The byte limit applies to these samples too.
+- **History, if the subscriber asks.** A `Subscribe` may ask for samples no older than
+  `back_ms`, at most `count` of each field, and after a cursor (`after`, less the first
+  `after_n` at exactly that time, from boot `boot`). What the ring still keeps of that is sent
+  first, in the order it was published, each flagged `HISTORY`; one reader reads it and then
+  what comes after, so nothing is lost or sent twice at the seam. It is picked before anything
+  is sent: the newest `count` of each field, then the newest that fit the byte limit. The first
+  is flagged `TRUNCATED` when something asked for may be missing: the ring went round past it,
+  it was left out for room, or the cursor is from another boot of the board (`Opened.boot`,
+  the first 64 bits of `/proc/sys/kernel/random/boot_id`), when it is sent as if there were no cursor. A
+  subscription that asks for history is not also sent the newest first. The cursor is exact
+  when the publisher's times do not go backwards.
 
 ## The WebSocket carrier
 
@@ -856,9 +876,19 @@ comes late or changes, or a link-local fallback, with nothing to listen on again
   says nothing. So each listener looks every 5 seconds whether its interface's name still has
   the index it was kept to; when it has another, or none, it says so at warn, by the name, and
   listens again as above, with no restart.
-- **IPv4.** `0.0.0.0` listens for IPv4 alone. IPv6 on the same interfaces would take a second
-  listener on each, on `[::]` with `IPV6_V6ONLY` so the two do not clash, and a second address
-  to say where; there is none.
+- **Said.** Each listener logs at info when it opens, at start and each time again:
+  `network: eth0: open on 0.0.0.0:9200` (`network: open on …` with no `peer.interface`). And
+  `orion/state` has a line for each, saying what it is doing as the file is made:
+  `network: eth0 open on 0.0.0.0:9200`, `network: usb0 waiting (<why it cannot open>)`, or
+  `network: usb0 waiting (the interface went, or was made again)`. That file is held for 60
+  seconds, as above.
+- **IPv6 beside it.** At `0.0.0.0`, each listener has a second one beside it at `[::]`, the
+  same port and the same interface, with `IPV6_V6ONLY` so the two do not clash. A host that
+  hears the board only at its link-local address (a direct cable with no DHCP and IPv4
+  link-local off) reaches it there: `orion+tcp://[fe80::2%eth0]:9200`. Each has its own line in
+  `orion/state` (`network: eth0 open on [::]:9200`). A machine with no IPv6 at all
+  (`EAFNOSUPPORT`) has the IPv4 one alone, and logs so. Any other address is listened on as it
+  was given, alone. SSH and the clock (`time.serve`) do the same.
 - **Discovery** announces `peer.listen` as it was given, whatever the interfaces: with
   `0.0.0.0` that is no address a peer can use. Announcing each interface's own address is not
   done.
@@ -938,11 +968,19 @@ There is no metrics endpoint. What a dashboard or a tool wants to know about the
 
 | Topic | Fields |
 | --- | --- |
-| `orion.host` | `uptime_s`, `mem_total_kb`, `mem_available_kb`, `cpu_percent`, `temperature_c` |
+| `orion.host` | `uptime_s`, `mem_total_kb`, `mem_available_kb`, `cpu_percent`, `temperature_c`, `load_1`, `load_5`, `load_15`, then `cpu<N>_percent` for each core and `temp_<sensor>_c` for each temperature sensor |
 | `orion.comm` | `sessions`, `opened`, `rejected`, `requests`, `refused`, `unknown`, `dropped`, `panics`, `topics`, `ring_bytes` |
 | `orion.state.<part>` | `state` (0 starting, 1 running, 2 retrying, 3 off), `failures`, `restarts`, `retry_at_ms` |
 
 Every field is eight bytes, an integer or a float, little-endian.
+
+`orion.host`'s fields are fixed when the comm core starts, from what the board has.
+`cpu_percent` is the whole processor; `cpu0_percent` and on are each core, at most 16 of them.
+`load_1`, `load_5` and `load_15` are the kernel's load averages. Each thermal zone, at most 8,
+is a field of its own, named by its type in lowercase letters, digits and `_`: `cpu-thermal`
+is `temp_cpu_thermal_c`. A zone with no type, or with a type an earlier zone has, is named by
+its number: `temp2_c`. `temperature_c` is the hottest zone. Zones are looked for as
+`thermal_zone0` to `thermal_zone63`; the kernel numbers them from 0, lowest free first.
 
 Nothing is sampled while nobody watches. `orion.host` and `orion.comm` are read only while they
 have a subscriber: the first gets a reading at once, then one every interval, and only the fields
@@ -1231,8 +1269,13 @@ listens on, or every one, and the interfaces it is kept to, if any):
 
 A way in that listens on the loopback address alone is not announced, and a board with no way
 in announces nothing, not even its name. Each interface is answered with its own addresses
-(A, and AAAA where it has them). Link-local IPv6 (`fe80::/10`) is not announced: an address
-without its interface cannot be dialled from another machine as it is said.
+(A, and AAAA where it has them, its link-local `fe80::` one among them). It speaks IPv4 in
+`224.0.0.251` where the interface has an IPv4 address, and IPv6 in `ff02::fb` where it has an
+IPv6 one, link-local included: a link with IPv6 alone, as a direct cable with no DHCP and IPv4
+link-local off has, is answered and browsed all the same. A link-local address means something
+only on its link, so the boards a board hears are listed with the interface each such address
+came in on as its zone, `fe80::1%eth0`, to a reader on the board itself: the zone never leaves
+the host it is of.
 
 **The `_orion._tcp` TXT record** is the one peers and clients browse. Its instance is the
 board's name; what to connect to is in its SRV record and the host's addresses.
@@ -1270,6 +1313,92 @@ for a name it holds at once, and says goodbye (its records with no life left) as
 The record says where to connect and which key to expect; the session's handshake is what
 proves the key. Discovery treats a peer it browsed exactly as before: listed, not trusted.
 
+### Names and services the image declares
+
+A product on the board can be found by a name of its own, with no setup on the computer
+that looks for it: the image declares it, in files under `mdns.declared`
+(`/etc/orion/mdns.d` unless set). Orion holds no product's name. Each `*.conf` file there,
+in name order:
+
+```text
+# The camera's web page.
+alias camera
+service _http._tcp 5800 path=/
+```
+
+- **`alias NAME`** is a name the board also answers to, `camera.local`, with the same
+  addresses as its own. It is one DNS label: 1 to 63 of `a-z`, `0-9` and `-`, not at
+  either end.
+- **`service TYPE PORT [TXT...]`** is a service announced under the board's own name
+  (`<name>._http._tcp.local`), so two boards declaring it never conflict. Its type is
+  `_name._tcp` or `_name._udp`, the name 15 bytes at most. Its TXT strings are each
+  `key=value`. It is announced on every interface the responder answers on. A type the comm
+  core announces itself is refused.
+- **A file is root's and written by no one else**, as `offers.file` is. One that is not, or
+  that has a line that does not read, is skipped whole. The log says so, naming the file and
+  the line, and so does `orion/state` (`mdns: <file>: <why>; skipped`). The other files are
+  still taken: the announcement is a way into the board, and is not given up for a file.
+
+**An alias is claimed as a name is, and never renamed.** It is probed for three times a
+quarter second apart, apart from the board's own name, then announced, answered and
+defended. If another board answers for it (two boards with the same product), this board
+does not claim it and does not rename it. Its own name still answers, and the log says once
+`camera.local is answered by another board`. `orion/state` says where each alias is, as it is
+when read:
+
+```text
+mdns: alias camera.local held
+mdns: alias camera.local not held: another board answers for it
+```
+
+It is tried again when the other board lets it go:
+
+- at once, on that board's goodbye;
+- otherwise when a question for it, asked every 60 seconds while it is not held, goes a
+  second unanswered (a board unplugged).
+
+Of two boards probing for one alias at once, one holds it (RFC 6762 §8.2). Conflicts count
+toward the responder's limit of 15 in 10 seconds, after which it waits 5 seconds to probe
+(§8.1). A held alias says goodbye with the board's other records as the comm core stops.
+
+### The host name, set over a session
+
+A person names a board for what it does (`left`), and finds it as `left.local`, without
+reflashing it: `Orion::set_host_name`, `orion name set left` (`HostNameSet`, level 11).
+`HostNameAsk` asks the same answer and changes nothing (`Orion::host_name`, `orion name
+show`): any session on the board or any operator may, with no grant.
+
+- **It renames the host, never the node.** The kernel's host name and `<name>.local` change;
+  `node.name` stays the node's identity, which records, placement and other nodes know it by.
+- **The name** is one DNS label, as an alias is, taken as lowercase. Anything else is refused
+  `invalid name`, in words, and nothing is kept. An empty name sets the board back.
+- **Who may:** an operator granted `name.set`, and on the board root and the users
+  `name.uids` lists (`name.uids = app, 1001`). Any other is refused `denied`, in words. With
+  security off, anyone, as everywhere.
+- **Kept** in `<state.dir>/host-name`, with the name the board had from its image: written
+  whole and then put in place, so a power cut leaves the old file or the new. Set back, the
+  file is removed. The image's root file system is not touched.
+- **Applied at once, and at each start** with a name kept:
+  - the kernel's host name is set by the login helper, the one process that may, which checks
+    the name again itself and answers only the comm core's user. A comm core with no
+    `login.helper` keeps the name and announces it, and says `hostname not set: no login
+    helper`;
+  - the responder says goodbye for its names and claims the new one, as at start: a name
+    another board holds becomes `<name>-<4 hex>`.
+- **The name from the image stays answered**, `<default>.local`, whatever the board is called
+  and whatever became of the name it was given (another board's, or set back). It is the
+  kernel's host name the first time the comm core starts without a name kept, and kept with
+  the name from then on. It is claimed as an alias is, and never given up: it is the board's
+  alone, so another board answering for it is not believed. Two boards given the same name are
+  still found apart by theirs. The aliases the image declares stay as declared.
+- **Said** in the answer (the name, the one from the image, and what was not done) and in
+  `orion/state`, which is made again for each reader:
+
+```text
+host name: left (set; from the image board-5a1e; node name board-5a1e)
+host name: board-5a1e (from the image)
+```
+
 ### The boards heard
 
 The responder also listens for the other boards' `_orion._tcp`, on the same sockets
@@ -1295,7 +1424,10 @@ Nothing is connected to and nothing is trusted because of it.
   key, so this keeps pinned boards listed; it does not make the list true.
 - **`orion/boards`**, made when it is read, one line a board, by name, under a line naming the
   columns: `name addresses port key cluster state security clock trust heard_ms_ago`. A value
-  the board does not say is `-`; addresses are `,` between; a value with a space or a control
+  the board does not say is `-`; addresses are `,` between. A link-local one has its zone
+  (`fe80::2%eth0`, the interface it was heard on) for a reader on this board alone, over its
+  socket; to a reader elsewhere it is the address alone, since that interface is this board's
+  and means nothing there. A value with a space or a control
   character has `_` for it. `key` is the fingerprint of the announced key. Last, when boards
   were not kept: `not listed: N announcements of boards past the 64 kept`.
 - **`trust`**, how this board's keys know the board, asked each time the file is made: with

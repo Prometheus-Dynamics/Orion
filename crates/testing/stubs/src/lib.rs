@@ -12,9 +12,11 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod host_name;
 pub mod older;
 pub mod receiver;
 pub mod router;
+mod shell;
 pub mod store;
 pub mod tracker;
 
@@ -65,6 +67,12 @@ pub struct Options {
     /// The additive level its welcome names: this build's by default, lower to stand in for
     /// an older node.
     pub level: u16,
+    /// A shell on the board (`Orion::shell`), started in this session helper: the stubs'
+    /// `orion-stub-shell-helper` (`env!("CARGO_BIN_EXE_orion-stub-shell-helper")` in this
+    /// crate's tests), or an `orion` binary, which is its own helper. The shell runs as the
+    /// test's own account. None by default: no shell service, and an open is refused as a kind
+    /// the board does not know.
+    pub shell: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -80,6 +88,7 @@ impl Default for Options {
             idle_ms: 0,
             enrollment_key: None,
             level: Limits::default().level,
+            shell: None,
         }
     }
 }
@@ -118,6 +127,33 @@ enum Control {
 ///
 /// If no port there is free, or listening fails for another reason.
 pub async fn listen_outside_the_ephemeral_range(options: TcpOptions) -> TcpCarrier {
+    choose_below_the_ephemeral_range(None, |listen| TcpCarrier::bind(listen, options.clone())).await
+}
+
+/// For the stubs' own tests: another board, anywhere on the machine, choosing its port as
+/// [`listen_outside_the_ephemeral_range`] does, with `first` its first choice. The port is held
+/// until the listener returned is dropped.
+///
+/// # Panics
+///
+/// As [`listen_outside_the_ephemeral_range`].
+#[doc(hidden)]
+#[must_use]
+pub fn another_board_chooses_its_port_from(first: u16) -> std::net::TcpListener {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(choose_below_the_ephemeral_range(
+        Some(first),
+        |listen| async move { std::net::TcpListener::bind(listen) },
+    ))
+}
+
+async fn choose_below_the_ephemeral_range<T, F, Bound>(first: Option<u16>, mut bind: F) -> T
+where
+    F: FnMut(SocketAddr) -> Bound,
+    Bound: std::future::Future<Output = std::io::Result<T>>,
+{
     let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .ok()
         .and_then(|range| range.split_whitespace().next()?.parse::<u16>().ok())
@@ -128,18 +164,52 @@ pub async fn listen_outside_the_ephemeral_range(options: TcpOptions) -> TcpCarri
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.subsec_nanos())
         ^ std::process::id().rotate_left(16);
+    let first = first.map(|port| u32::from(port.clamp(low, high - 1) - low));
     for step in 0..span {
-        let port = low
-            + u16::try_from((seed.wrapping_add(step.wrapping_mul(7919))) % span)
-                .expect("under the span");
+        let offset = match first {
+            Some(first) => first.wrapping_add(step) % span,
+            None => seed.wrapping_add(step.wrapping_mul(7919)) % span,
+        };
+        let port = low + u16::try_from(offset).expect("under the span");
+        // Held first: a port another board holds, here or in any process, is not taken even
+        // while that board is away.
+        let Some(held) = hold(port) else {
+            continue;
+        };
         let listen = SocketAddr::from(([127, 0, 0, 1], port));
-        match TcpCarrier::bind(listen, options.clone()).await {
-            Ok(tcp) => return tcp,
+        match bind(listen).await {
+            Ok(bound) => {
+                HELD.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(held);
+                return bound;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
             Err(error) => panic!("listen: {error}"),
         }
     }
     panic!("listen: no free port in {low}..{high}");
+}
+
+/// The ports this process's boards chose, each held for as long as the process runs: a board
+/// stopped to start again on its port finds it free, for no other board takes it meanwhile.
+static HELD: std::sync::Mutex<Vec<std::os::unix::net::UnixListener>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// `port`, held against every other board on the machine: a socket in the abstract namespace
+/// named for it, which no other process can make while this one has it, and which goes with
+/// the process, leaving no file. `None` if another board holds it.
+fn hold(port: u16) -> Option<std::os::unix::net::UnixListener> {
+    use std::os::linux::net::SocketAddrExt;
+    let name = std::os::unix::net::SocketAddr::from_abstract_name(format!(
+        "orion-stubs-board-port-{port}"
+    ))
+    .expect("an abstract name");
+    match std::os::unix::net::UnixListener::bind_addr(&name) {
+        Ok(held) => Some(held),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+        Err(error) => panic!("holding port {port}: {error}"),
+    }
 }
 
 impl Board {
@@ -289,6 +359,7 @@ impl Board {
             idle_ms,
             enrollment_key,
             level,
+            shell,
         } = options;
         use std::os::unix::fs::MetadataExt;
         // Whoever owns the directory runs the test, and may be the node logic.
@@ -317,6 +388,7 @@ impl Board {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (control, mut controls) = tokio::sync::mpsc::unbounded_channel::<Control>();
         let (path, on_shelf, board_keys) = (socket.clone(), shelf.clone(), keys.clone());
+        let state_dir = dir.to_path_buf();
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -363,6 +435,16 @@ impl Board {
                     Some(broker.topics()),
                 ));
                 comm.add_service(KeysService::new(node.clone(), board_keys.clone()));
+                comm.add_service(host_name::HostNames::default());
+                if let Some(helper) = shell {
+                    comm.add_service(shell::service(
+                        &comm,
+                        security,
+                        board_keys.clone(),
+                        helper,
+                        &state_dir,
+                    ));
+                }
                 comm.add_service(devices.watch(broker));
                 // The clock is answered for, and nothing more: no sync, nothing served.
                 let _time = orion_time::TimeSync::start(
@@ -372,12 +454,14 @@ impl Board {
                     None,
                 )
                 .expect("time");
+                // Node logic's own workloads; their records are read as node logic's are.
+                let tracker = (!for_node).then(|| tracker::Tracker::new(node.clone(), level));
                 if for_node {
                     comm.add_service(
                         devices.watch(orion_relay::Relay::new(&orion_relay::routes())),
                     );
                 } else {
-                    comm.add_service(store::Store::default());
+                    comm.add_service(store::Store::with_workloads(tracker.clone()));
                     // Node logic's own action list, behind the door.
                     let router = router::Router::new(node.clone());
                     comm.add_service(devices.watch(router.clone()));
@@ -405,8 +489,16 @@ impl Board {
                 if !for_node {
                     comm.add_service(receiver::Receiver::new(on_shelf));
                 }
-                if !for_node {
-                    comm.add_service(tracker::Tracker::new(node));
+                if let Some(tracker) = tracker {
+                    comm.add_service(tracker.clone());
+                    // Workloads start again, and wait to be placed, with time.
+                    let ticking = comm.clone();
+                    tokio::task::spawn_local(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            ticking.with(|sessions, _| tracker.tick(sessions));
+                        }
+                    });
                 }
                 let unix = UnixCarrier::bind(&path, Some(0o600), &node_uids).expect("socket");
                 let options = TcpOptions {

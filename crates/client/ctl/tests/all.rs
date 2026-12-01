@@ -3,5 +3,7 @@
 
 #[path = "fetch.rs"]
 mod fetch;
+#[path = "stopped.rs"]
+mod stopped;
 #[path = "verbs.rs"]
 mod verbs;

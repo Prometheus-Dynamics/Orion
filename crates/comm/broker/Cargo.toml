@@ -8,11 +8,8 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
-[lib]
-# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
-test = false
-
 [dependencies]
+orion-backfill = { path = "../../core/backfill" }
 orion-config = { path = "../../core/config" }
 orion-msg-topics = { path = "../../core/msg-topics" }
 shm-ring = { workspace = true }

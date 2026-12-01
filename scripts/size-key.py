@@ -9,7 +9,8 @@ A build's key is a hash of everything that can change the bytes it makes:
 - `Cargo.lock` (every registry and git dependency, by version and checksum or revision), the
   root `Cargo.toml` (profiles, features, patches, workspace dependencies), `rust-toolchain.toml`,
   every cargo config file cargo reads (`.cargo/config.toml` here and in each directory above it,
-  and in CARGO_HOME), and where CARGO_HOME is (a dependency's paths are in its panic messages);
+  and in CARGO_HOME); not where CARGO_HOME is: a shipped build writes it out of what it makes
+  (scripts/shipped-remap.sh), so the same crates in another home build the same bytes;
 - this script and scripts/size-gate.sh (what it builds, and how), so a change to either
   measures everything again;
 - the toolchain (`rustc -vV`, `cargo -V`), the package, the target, and the C compiler and
@@ -41,7 +42,13 @@ KEY_VERSION = "1"
 ENV = re.compile(
     r"^(CARGO_|RUST|CC|CXX|AR(_|$)|CFLAGS|CXXFLAGS|LDFLAGS|TARGET_|HOST_|ZIG|PKG_CONFIG|SOURCE_DATE_EPOCH)"
 )
-NOT_IN_KEY = {"CARGO_TARGET_DIR"}
+# Where builds go, and how many jobs run at once (the jobserver a shared-jobs gate hands every
+# cargo): neither changes what is built. Nor where the crates are read from (the gate's own Cargo
+# home and each lane's copy of it, scripts/cargo-home.sh): the lockfile holds every crate's
+# checksum, and the home's config is keyed by content (shown_config). A measured size is the
+# exception: shipped binaries hold the paths of the crate sources they were built from, so the
+# size key holds the home's path as well (Workspace.shared).
+NOT_IN_KEY = {"CARGO_TARGET_DIR", "CARGO_MAKEFLAGS", "CARGO_HOME"}
 
 
 def run(args, cwd):
@@ -87,6 +94,15 @@ def cargo_configs(root):
     return found
 
 
+def shown_config(path, root):
+    """A cargo config's path as a key shows it: from the root, or from the Cargo home, whichever
+    holds it, so the same config read from another copy of the home is the same input."""
+    home = os.path.join(cargo_home(), "")
+    if path.startswith(home):
+        return "<CARGO_HOME>/" + path[len(home):]
+    return path.replace(root, "<root>", 1) if path.startswith(root) else path
+
+
 class Workspace:
     def __init__(self, root):
         self.root = os.path.abspath(root)
@@ -114,6 +130,7 @@ class Workspace:
             ]
         self.digests = {}
         self.shared_cache = None
+        self.listing = None
 
     def closure(self, package):
         start = self.by_name[package]
@@ -130,14 +147,23 @@ class Workspace:
             if i in self.members
         )
 
+    def listed(self):
+        """Every file git sees (tracked, or untracked and not ignored), listed once."""
+        if self.listing is None:
+            listed = subprocess.run(
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                cwd=self.root,
+                capture_output=True,
+                check=True,
+            ).stdout
+            self.listing = sorted({name.decode() for name in listed.split(b"\0") if name})
+        return self.listing
+
     def files(self, directory):
-        listed = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", directory],
-            cwd=self.root,
-            capture_output=True,
-            check=True,
-        ).stdout
-        names = sorted({name.decode() for name in listed.split(b"\0") if name})
+        # One listing for every directory: a git run for each of a closure's directories was
+        # most of a key's time (298 of them for five builds, 3.9 s of 6.1).
+        prefix = directory.rstrip("/") + "/"
+        names = [name for name in self.listed() if name.startswith(prefix)]
         out = []
         for name in names:
             if name not in self.digests:
@@ -154,9 +180,7 @@ class Workspace:
             for name in names:
                 inputs.append((name, file_digest(os.path.join(self.root, name))))
             for path in cargo_configs(self.root):
-                shown = path.replace(self.root, "<root>", 1) if path.startswith(self.root) else path
-                inputs.append((f"cargo config {shown}", file_digest(path)))
-            inputs.append(("CARGO_HOME", cargo_home()))
+                inputs.append((f"cargo config {shown_config(path, self.root)}", file_digest(path)))
             inputs.append(("rustc -vV", digest(run(["rustc", "-vV"], self.root).encode())))
             inputs.append(("cargo -V", digest(run(["cargo", "-V"], self.root).encode())))
             env = sorted(

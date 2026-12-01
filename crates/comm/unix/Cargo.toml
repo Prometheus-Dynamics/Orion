@@ -11,11 +11,13 @@ repository.workspace = true
 shm-fdpass = { workspace = true }
 orion-server = { path = "../server" }
 tokio = { workspace = true, features = ["net"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 orion-msg-session = { path = "../../core/msg-session" }
 orion-scratch = { path = "../../testing/scratch" }
 orion-wire = { path = "../../core/wire" }
+tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "macros"] }
 
 [lints]

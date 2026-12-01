@@ -40,7 +40,7 @@ pub use limits::{IDLE_FLOOR_MS, Limits};
 pub use orion_check::{Admits, Checked, Grants, Policy, Principal, Security, What};
 pub use orion_msg_session::Roles;
 pub use orion_types::Error;
-pub use retry::{Retry, may_clear, open_retrying};
+pub use retry::{Retry, beside_on_ipv6, left_out, may_clear, no_ipv6, open_retrying};
 pub use server::{DroppedSession, Stats};
 pub use service::{Cx, Incoming, Service};
 pub use sessions::{Delivery, Dropped, SessionId, SessionInfo, Sessions};

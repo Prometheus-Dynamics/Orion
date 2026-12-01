@@ -52,6 +52,13 @@ pub struct CommSettings {
     /// `mdns.interface`: the interfaces it is announced on. Empty for every one that is up.
     #[cfg(feature = "announce")]
     pub mdns_interfaces: Vec<String>,
+    /// `mdns.declared`: the directory of names and services the image declares (`declared.rs`).
+    #[cfg(feature = "announce")]
+    pub mdns_declared: std::path::PathBuf,
+    /// `name.uids`: the users, by name or number, whose programs on the board may set its
+    /// host name (`host_name.rs`). Root may; operators need the grant `name.set`.
+    #[cfg(feature = "announce")]
+    pub name_uids: Vec<String>,
     /// `discovery`: `off` or `mdns`.
     #[cfg(feature = "discovery")]
     pub discovery: bool,
@@ -260,6 +267,8 @@ impl CommSettings {
                 ));
             }
         };
+        // Changed after only where a shell is built in.
+        #[cfg_attr(not(feature = "shell"), allow(unused_mut))]
         let mut settings = Self {
             board_state,
             state_require_mount: source.get("state.require_mount", false)?,
@@ -279,6 +288,10 @@ impl CommSettings {
             mdns: source.get("mdns", true)?,
             #[cfg(feature = "announce")]
             mdns_interfaces: source.interfaces("mdns.interface")?,
+            #[cfg(feature = "announce")]
+            mdns_declared: source.get("mdns.declared", "/etc/orion/mdns.d".into())?,
+            #[cfg(feature = "announce")]
+            name_uids: source.list("name.uids")?,
             #[cfg(feature = "discovery")]
             discovery,
             #[cfg(feature = "discovery")]

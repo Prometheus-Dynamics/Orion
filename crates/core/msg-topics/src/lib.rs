@@ -3,6 +3,9 @@
 //! microcontroller publishers, and the comm core writes the ring for them.
 
 #![no_std]
+// What a peer sends is read with `get`, never `[i]` or `[a..b]`: a panic there would be the
+// peer's to cause (I95).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use orion_types::{SampleTime, TopicName, TopicRef};
 use orion_wire::{Bytes, List, body, kind, open_enum};
@@ -43,6 +46,13 @@ impl SampleFlags {
     /// Others depend on this one, so a slow reader that lost it should skip to the next sample
     /// without this flag's dependents.
     pub const OTHERS_DEPEND: Self = Self(1 << 0);
+    /// Published before the subscriber asked: sent from the topic's history, as
+    /// [`Subscribe::back_ms`], [`Subscribe::count`] or [`Subscribe::after`] asked.
+    pub const HISTORY: Self = Self(1 << 1);
+    /// On the first sample sent from history: what was asked for reached past what the topic
+    /// still keeps, or past what could be sent, or the cursor is from before the board last
+    /// started. Something may be missing before it.
+    pub const TRUNCATED: Self = Self(1 << 2);
 
     /// Whether every flag in `other` is set.
     #[must_use]
@@ -148,6 +158,10 @@ body! {
         pub shared_memory: bool,
         /// The size of the ring.
         pub ring_bytes: u64,
+        ;
+        /// The board's boot: what a cursor ([`Subscribe::after`]) is good for. A sample's time
+        /// counts from that boot, and means nothing after the next.
+        pub boot: u64,
     }
 }
 
@@ -162,6 +176,22 @@ body! {
         pub max_held: u32,
         /// For a frame topic: how long it may hold one. Zero for no limit.
         pub max_hold_ms: u32,
+        ;
+        /// For one sent samples as messages: samples published up to this long before it
+        /// asked, sent first, oldest first, then on as they are published. Zero for none.
+        pub back_ms: u32,
+        /// At most this many of each field's from history. Zero for no count, only `back_ms`
+        /// or `after`; with neither, this many of each field's newest.
+        pub count: u32,
+        /// A cursor: only samples after this time, less the first [`Subscribe::after_n`] at
+        /// exactly this time, which the subscriber already has. Zero for none.
+        pub after: SampleTime,
+        /// How many samples at exactly `after` the subscriber already has.
+        pub after_n: u32,
+        /// The boot the cursor is from ([`Opened::boot`]). Another boot's cursor means nothing:
+        /// what was asked is sent as if there were no cursor, marked
+        /// [`SampleFlags::TRUNCATED`].
+        pub boot: u64,
     }
 }
 
@@ -180,6 +210,28 @@ body! {
     pub struct TopicWithdraw = kind::TOPIC_WITHDRAW {
         /// The handle from [`Opened`].
         pub handle: u32,
+    }
+}
+
+body! {
+    /// Asks to be told the names of this board's topics under `prefix`: each declared now, as
+    /// a [`TopicAnnounce`], then the answer, a [`TopicState`] with this request's `seq`; then
+    /// each declared or gone from then on, until the session ends or it asks again with `end`.
+    pub struct TopicWatch<'a> = kind::TOPIC_WATCH {
+        /// The start of the names.
+        pub prefix: &'a str,
+        /// Ends the watch on `prefix` instead.
+        pub end: bool,
+    }
+}
+
+body! {
+    /// A topic under a [`TopicWatch`]: declared by a publisher, or its publisher gone.
+    pub struct TopicAnnounce<'a> = kind::TOPIC_ANNOUNCE {
+        /// The topic's name.
+        pub name: &'a str,
+        /// Declared (`true`), or its publisher gone (`false`).
+        pub present: bool,
     }
 }
 

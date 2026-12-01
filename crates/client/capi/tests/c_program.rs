@@ -8,7 +8,7 @@ use std::process::Command;
 use orion_stubs::Board;
 
 /// The functions the library exports, which must be exactly the header's.
-const SURFACE: [&str; 18] = [
+const SURFACE: [&str; 23] = [
     "orion_check_version",
     "orion_last_error",
     "orion_connect",
@@ -18,11 +18,16 @@ const SURFACE: [&str; 18] = [
     "orion_silent_for_ms",
     "orion_pump",
     "orion_close",
+    "orion_host_name",
+    "orion_set_host_name",
     "orion_declare",
     "orion_publish",
     "orion_publisher_subscribers",
     "orion_publisher_free",
     "orion_subscribe",
+    "orion_subscribe_back",
+    "orion_flags",
+    "orion_cursor",
     "orion_wait",
     "orion_next",
     "orion_latest",
@@ -46,11 +51,16 @@ fn library(name: &str) -> PathBuf {
 }
 
 fn compile(out: &Path, link: &[&str]) {
+    compile_with("include", "pubsub.c", out, link);
+}
+
+/// Compiles `tests/c/<program>` against the header in `include` (under the crate).
+fn compile_with(include: &str, program: &str, out: &Path, link: &[&str]) {
     let status = Command::new("cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1"])
         .arg("-I")
-        .arg(manifest().join("include"))
-        .arg(manifest().join("tests/c/pubsub.c"))
+        .arg(manifest().join(include))
+        .arg(manifest().join("tests/c").join(program))
         .args(link)
         .arg("-o")
         .arg(out)
@@ -174,4 +184,122 @@ fn a_c_program_publishes_and_subscribes() {
         .output()
         .expect("spawn");
     assert!(!lost.status.success());
+}
+
+/// Runs `program` and checks that it said "ok".
+fn ran_ok(what: &str, command: &mut Command) {
+    let ran = command.output().expect("the program runs");
+    assert!(
+        ran.status.success(),
+        "{what}: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "ok\n", "{what}");
+}
+
+#[test]
+fn a_c_program_asks_for_history_by_time_count_and_cursor() {
+    let archive = library("liborion_c.a");
+    let board = Board::start("capi-history");
+    let program = board.dir().join("history");
+    compile_with(
+        "include",
+        "history.c",
+        &program,
+        &[archive.to_str().expect("path"), "-lpthread", "-ldl", "-lm"],
+    );
+    let network = format!("orion+tcp://{}", board.network());
+    ran_ok(
+        "across the network",
+        Command::new(&program)
+            .arg(board.socket())
+            .arg(&network)
+            .arg("net"),
+    );
+    // Its own board, for the topic's name.
+    let board = Board::start("capi-history-board");
+    ran_ok(
+        "on the board",
+        Command::new(&program)
+            .arg(board.socket())
+            .arg(board.socket())
+            .arg("board"),
+    );
+    // A board below history's level: not asked (ORION_E_VERSION).
+    let old_dir = board.dir().join("old");
+    std::fs::create_dir_all(&old_dir).expect("a directory for the old board");
+    let old = Board::start_with(
+        &old_dir,
+        orion_stubs::Options {
+            level: 7,
+            ..orion_stubs::Options::default()
+        },
+    );
+    ran_ok(
+        "a level-7 board",
+        Command::new(&program)
+            .arg(old.socket())
+            .arg(old.socket())
+            .arg("old"),
+    );
+}
+
+#[test]
+fn a_c_program_asks_and_sets_the_host_name() {
+    let archive = library("liborion_c.a");
+    let board = Board::start("capi-host-name");
+    let program = board.dir().join("host_name");
+    compile_with(
+        "include",
+        "host_name.c",
+        &program,
+        &[archive.to_str().expect("path"), "-lpthread", "-ldl", "-lm"],
+    );
+    let (default, said) = (
+        orion_stubs::host_name::DEFAULT,
+        orion_stubs::host_name::SAID,
+    );
+    ran_ok(
+        "a board at this level",
+        Command::new(&program)
+            .arg(board.socket())
+            .args(["now", default, said]),
+    );
+    let old_dir = board.dir().join("old");
+    std::fs::create_dir_all(&old_dir).expect("a directory for the old board");
+    let old = orion_stubs::Board::start_with(
+        &old_dir,
+        orion_stubs::Options {
+            level: 10,
+            ..orion_stubs::Options::default()
+        },
+    );
+    ran_ok(
+        "a level-10 board",
+        Command::new(&program)
+            .arg(old.socket())
+            .args(["old", default, said]),
+    );
+}
+
+#[test]
+fn a_program_built_against_the_first_header_runs_with_this_library() {
+    let shared = library("liborion_c.so");
+    let board = Board::start("capi-old");
+    let dir = board.dir().to_owned();
+    let versioned = dir.join("liborion_c.so.1");
+    std::fs::copy(&shared, &versioned).expect("copy");
+    let program = dir.join("pubsub-1.0");
+    compile_with(
+        "tests/c/1.0",
+        "pubsub.c",
+        &program,
+        &[versioned.to_str().expect("path")],
+    );
+    ran_ok(
+        "built against 1.0",
+        Command::new(&program)
+            .arg(board.socket())
+            .env("LD_LIBRARY_PATH", &dir),
+    );
 }

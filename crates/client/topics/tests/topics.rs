@@ -25,7 +25,7 @@ use shm_ring_time::Lookup;
 
 // The counting allocator is the binary's, set once in tests/all.rs.
 
-const FIELDS: [Field<'static>; 2] = [
+pub(crate) const FIELDS: [Field<'static>; 2] = [
     Field {
         name: "angle",
         ty: FieldType::Float,
@@ -39,11 +39,11 @@ const FIELDS: [Field<'static>; 2] = [
         type_name: "",
     },
 ];
-const ANGLE: FieldId = FieldId(0);
+pub(crate) const ANGLE: FieldId = FieldId(0);
 const STATE: FieldId = FieldId(1);
 
 /// A comm core in its own thread, with the topic broker, on a socket and on the network.
-struct Board {
+pub(crate) struct Board {
     socket: PathBuf,
     network: std::net::SocketAddr,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -53,7 +53,7 @@ struct Board {
 }
 
 impl Board {
-    fn start(name: &str) -> Self {
+    pub(crate) fn start(name: &str) -> Self {
         let dir = Scratch::new(&format!("topics-{name}"));
         let socket = dir.join("orion.sock");
         let (ready, started) = mpsc::channel();
@@ -110,7 +110,7 @@ impl Board {
         }
     }
 
-    fn local(&self) -> Address {
+    pub(crate) fn local(&self) -> Address {
         Address::Local(self.socket.clone())
     }
 
@@ -132,12 +132,12 @@ impl Drop for Board {
     }
 }
 
-fn topics(address: &Address, name: &str) -> Topics {
+pub(crate) fn topics(address: &Address, name: &str) -> Topics {
     let session = Session::connect(address, name, Options::default()).expect("connect");
     Topics::new(&Client::new(session))
 }
 
-fn decl(name: &str) -> TopicDecl<'_> {
+pub(crate) fn decl(name: &str) -> TopicDecl<'_> {
     TopicDecl {
         name,
         fields: &FIELDS,
@@ -148,7 +148,7 @@ fn decl(name: &str) -> TopicDecl<'_> {
     }
 }
 
-fn angle(sample: shm_ring::Sample<'_>) -> (f64, u64) {
+pub(crate) fn angle(sample: shm_ring::Sample<'_>) -> (f64, u64) {
     (
         f64::from_le_bytes(sample.payload.try_into().expect("eight bytes")),
         sample.time.as_nanos(),
