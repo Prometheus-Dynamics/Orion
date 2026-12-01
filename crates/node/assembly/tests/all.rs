@@ -481,3 +481,58 @@ fn only_a_key_of_node_logics_own_that_nobody_read_is_reported() {
     let error = orion_assembly::settings(&mut bad).expect_err("not a number");
     assert_eq!(error.key, "files.max_size");
 }
+
+/// A receiver keeps what it is sent, and bounds it: a file it has no room for is rejected at
+/// its begin, in words, and those words reach the sender. Nothing is sent on, and nothing of
+/// it is kept in the node.
+#[test]
+fn a_receiver_with_no_room_rejects_at_the_begin_and_its_words_reach_the_sender() {
+    const ROOM: u64 = 100_000;
+    let dir = dir("no-room");
+    let text = file(&dir);
+    let board = Board::start_for_node(&dir);
+    let address = Address::Local(board.socket().to_owned());
+    let _logic = Logic::start(&text);
+
+    let handed = Arc::new(AtomicU64::new(0));
+    let (counted, socket) = (handed.clone(), board.socket().to_owned());
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let _receiver = Program::start(move |stop| {
+        let orion = Orion::connect(&Address::Local(socket), "slot-keeper").expect("connect");
+        let mut sink = answered(|| orion.files().sink("slots/"));
+        ready.send(()).expect("ready");
+        while !stop.load(Ordering::Relaxed) {
+            match sink.next(Duration::from_millis(20)) {
+                Ok(Some(Handed::Begin { transfer, size, .. })) if size > ROOM => {
+                    let words = format!("no room: 0 bytes kept of {ROOM}");
+                    let _ = sink.status(transfer, 0, FileState::Rejected, &words);
+                }
+                Ok(Some(Handed::Begin { transfer, .. })) => {
+                    let _ = sink.status(transfer, 0, FileState::Receiving, "");
+                }
+                Ok(Some(Handed::Chunk { data, .. })) => {
+                    counted.fetch_add(data.len() as u64, Ordering::Relaxed);
+                }
+                Ok(Some(Handed::Commit { .. }) | None) => {}
+                Err(_) => return,
+            }
+        }
+    });
+    is_ready
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the receiver is there");
+
+    let sender = Orion::connect(&address, "sender").expect("connect");
+    let image = vec![5_u8; 200_000];
+    let pushed = sender
+        .files()
+        .push("slots/b.img", &mut Cursor::new(image), |_, _| {})
+        .expect("push");
+    assert_eq!(pushed.state, FileState::Rejected);
+    assert_eq!(pushed.detail, "no room: 0 bytes kept of 100000");
+    assert_eq!(handed.load(Ordering::Relaxed), 0, "nothing was sent on");
+    assert!(
+        !dir.join("files/slots").exists(),
+        "the node kept none of it"
+    );
+}

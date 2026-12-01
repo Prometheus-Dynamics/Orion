@@ -417,6 +417,25 @@ again in the slot. `orion-files-sink` is how such a program takes them.
   most 1 MiB of a transfer; more is `busy`. A sender that begins again, having heard nothing,
   is passed on at once and what waited is dropped: the receiver says where to go on from.
 
+### What the receiver keeps
+
+The node keeps nothing of a file that goes to a receiver, so what the receiver keeps (an image
+in a slot, a cache of them) is the receiver's to bound. Orion adds no limit of its own: only
+the receiver knows what it holds and what it could evict to make room.
+
+- **The receiver bounds it.** It decides how much it keeps and what it evicts. Orion never
+  asks how much room it has.
+- **No room is a rejection, in words.** The receiver answers the `FileBegin` with
+  `FileStatus { state: Rejected, detail }`, `detail` saying why (`no room: 0 bytes kept of
+  100000`). It decides from the size the begin declares, so the sender stops before sending
+  anything, and the words reach the sender's client as the transfer's `detail`. A receiver
+  that runs out of room later rejects then, and the sender stops at once.
+- **Eviction is the receiver's.** A file it evicts later is not told to whoever sent it. A
+  program that wants to know what the receiver holds asks the receiver: a topic it publishes,
+  or a file it offers.
+- **Across a restart**, what the receiver keeps lasts as the receiver decides. The node keeps
+  no record of the files that went to a receiver.
+
 ## Sending a kept file to a receiver: `files.send`
 
 Node logic has actions of its own: `files.send`, and the actions on the image's roots (next

@@ -848,6 +848,9 @@ what to change.
 - **I165.** The stub board's shell: `orion_stubs::Options::shell`, a session helper's path
   (**Add**), and the `orion-stub-shell-helper` binary in `orion-stubs`. Test crates only; no
   wire changes; level 10.
+- **I166.** What a file receiver keeps is its own to bound (node.md, "What the receiver keeps"):
+  no room is `FileStatus { state: Rejected, detail }` at the begin. Documents and tests what
+  is there; no interface changes; no wire changes; level 10.
 
 ## Builds
 
