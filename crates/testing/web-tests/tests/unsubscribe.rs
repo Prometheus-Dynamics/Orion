@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::{FieldId, SampleTime, TopicDecl};
 use orion::{Address, Orion, fields};
@@ -87,9 +87,9 @@ fn serve(
             let asked = |make: &dyn Fn(mpsc::Sender<String>) -> Ask| {
                 let (answer, answered) = mpsc::channel();
                 let _ = ask.send(make(answer));
-                answered
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap_or_default()
+                // Answered once done; an error at once if the publisher has gone. No bound of
+                // the clock's: the test's, on usable time, is the ceiling.
+                answered.recv().unwrap_or_default()
             };
             let (kind, body) = if let Some(query) = path.strip_prefix("/done?") {
                 let _ = report.send(query.to_owned());
@@ -150,8 +150,10 @@ fn two_subscriptions_of_one_page_to_one_topic_each_outlive_the_other_in_a_browse
                     let _ = answer.send("ok".to_owned());
                 }
                 Ok(Ask::Count(want, answer)) => {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while level.subscribers() != want && Instant::now() < deadline {
+                    // Five seconds the publisher could use, not of the clock (orion-usable):
+                    // then it says what it counts, and the test sees if that is wrong.
+                    let mut bound = Bound::new(Duration::from_secs(5));
+                    while level.subscribers() != want && bound.over().is_none() {
                         orion.pump(Duration::from_millis(5)).expect("pump");
                     }
                     let _ = answer.send(level.subscribers().to_string());
@@ -162,9 +164,10 @@ fn two_subscriptions_of_one_page_to_one_topic_each_outlive_the_other_in_a_browse
             orion.pump(Duration::from_millis(20)).expect("pump");
         }
     });
-    is_ready
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the sensor declared");
+    // Ten seconds the test could use, not of the clock (orion-usable).
+    Bound::new(Duration::from_secs(10))
+        .recv(&is_ready)
+        .unwrap_or_else(|over| panic!("the sensor did not declare: {over}"));
 
     let http = TcpListener::bind("127.0.0.1:0").expect("listen");
     let url = format!("http://{}/", http.local_addr().expect("addr"));

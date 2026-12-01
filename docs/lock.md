@@ -880,6 +880,9 @@ what to change.
   seconds waiting on the disk count toward neither its stall nor its fair share
   (`scripts/bounded.py`, `ORION_BOUND_PRESSURE`, `ORION_BOUND_STATES`; tooling, not an
   interface).
+- **I174.** The browser tests wait on usable time or a state, never the clock: a sensor's
+  start, the site's answers, a browser's end, and the end of what a subscriber is sent (a mark
+  on the history test's topic). Tests, not an interface; no wire changes; level 11.
 
 ## Builds
 

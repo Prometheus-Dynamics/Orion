@@ -286,9 +286,10 @@ fn the_web_client_subscribes_publishes_and_runs_actions_in_a_browser() {
             }
         }
     });
-    is_ready
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the action is registered");
+    // Ten seconds the test could use, not of the clock (orion-usable).
+    Bound::new(Duration::from_secs(10))
+        .recv(&is_ready)
+        .unwrap_or_else(|over| panic!("the action was not registered: {over}"));
 
     // A dashboard on the board that reads what the page publishes. It asks before the page
     // has declared anything, and says what it would like.

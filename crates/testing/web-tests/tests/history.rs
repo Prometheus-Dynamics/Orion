@@ -34,10 +34,17 @@ const value = (sample) => Number(new DataView(sample.payload.buffer, sample.payl
 const write = (sample) => value(sample) + (sample.history ? "h" : "") + (sample.truncated ? "t" : "");
 // The board publishes one more, now, and has when this resolves.
 const publish = (n) => fetch("/publish?" + n);
-// Reads `n` samples, then nothing more for a while.
-const read = async (got, n) => {{
+// A subscriber's samples: those of `litres` into `got`, the marks of `end` into `ended`.
+const into = (got, ended) => (sample) => (sample.field === 1 ? ended.push(value(sample)) : got.push(write(sample)));
+// Reads `n` samples, then has the board publish a mark of its own on the topic's `end` field
+// and waits for it: it comes after all the board sent before it, so what came before it is
+// all there is, and one too many is seen. Earlier marks, sent again as history, are not it.
+let marks = 0;
+const read = async (got, ended, n) => {{
+  const mark = ++marks;
   await until(n + " samples", () => got.length >= n);
-  await new Promise((next) => setTimeout(next, 300));
+  await fetch("/end?" + mark);
+  await until("the mark " + mark, () => ended.includes(mark));
   return got.join(",");
 }};
 const ws = "ws://{ws}/orion";
@@ -50,15 +57,16 @@ try {{
   // The last ten seconds: the minute-old one passed over. The cursor is kept as it was when
   // two of the three at one time had been read. Then one published since.
   const within = [];
+  const withinEnded = [];
   let cursor = null;
   let level = null;
   level = await orion.subscribe("tank.level", (sample) => {{
-    within.push(write(sample));
-    if (value(sample) === 7) cursor = level.cursor();
+    into(within, withinEnded)(sample);
+    if (sample.field === 0 && value(sample) === 7) cursor = level.cursor();
   }}, {{ withinMs: 10000 }});
   await until("nine from the last ten seconds", () => within.length >= 9);
   await publish(10);
-  const first = await read(within, 10);
+  const first = await read(within, withinEnded, 10);
   level.close();
   orion.close();
 
@@ -66,23 +74,26 @@ try {{
   // from history; then one published since. Nothing twice, nothing missing.
   const again = await Orion.connect(ws, "page");
   const after = [];
-  const carried = await again.subscribe("tank.level", (sample) => after.push(write(sample)), {{ after: cursor }});
+  const afterEnded = [];
+  const carried = await again.subscribe("tank.level", into(after, afterEnded), {{ after: cursor }});
   await until("three after the cursor", () => after.length >= 3);
   await publish(11);
-  const second = await read(after, 4);
+  const second = await read(after, afterEnded, 4);
   carried.close();
 
   // A cursor from another boot of the board: everything kept, the first marked truncated.
   const other = [];
-  const foreign = await again.subscribe("tank.level", (sample) => other.push(write(sample)),
+  const otherEnded = [];
+  const foreign = await again.subscribe("tank.level", into(other, otherEnded),
     {{ after: {{ ...cursor, boot: cursor.boot ^ 1n }} }});
-  const third = await read(other, 12);
+  const third = await read(other, otherEnded, 12);
   foreign.close();
 
   // A count: the newest of the field, as many as asked.
   const newest = [];
-  const counted = await again.subscribe("tank.level", (sample) => newest.push(write(sample)), {{ count: 3 }});
-  const fourth = await read(newest, 3);
+  const newestEnded = [];
+  const counted = await again.subscribe("tank.level", into(newest, newestEnded), {{ count: 3 }});
+  const fourth = await read(newest, newestEnded, 3);
   counted.close();
 
   // A board too old to know history is not asked; a subscriber that asks for none still is.
@@ -123,7 +134,7 @@ fn serve(
     client: String,
     report: mpsc::Sender<String>,
     waiting: Waiting,
-    publish: mpsc::Sender<(i64, mpsc::Sender<()>)>,
+    publish: mpsc::Sender<(FieldId, i64, mpsc::Sender<()>)>,
 ) {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
@@ -138,11 +149,17 @@ fn serve(
             let (kind, body) = if let Some(query) = path.strip_prefix("/done?") {
                 let _ = report.send(query.to_owned());
                 ("text/plain", String::from("ok"))
-            } else if let Some(value) = path.strip_prefix("/publish?") {
+            } else if let Some((field, value)) = path
+                .strip_prefix("/publish?")
+                .map(|value| (FieldId(0), value))
+                .or_else(|| path.strip_prefix("/end?").map(|mark| (FieldId(1), mark)))
+            {
                 let (done, published) = mpsc::channel();
                 if let Ok(value) = value.parse() {
-                    let _ = publish.send((value, done));
-                    let _ = published.recv_timeout(Duration::from_secs(10));
+                    let _ = publish.send((field, value, done));
+                    // Answered once published; an error at once if the sensor has gone. No
+                    // bound of the clock's: the test's, on usable time, is the ceiling.
+                    let _ = published.recv();
                 }
                 ("text/plain", String::from("ok"))
             } else if waiting.heard(&path) {
@@ -171,7 +188,7 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
     // A sensor on the board: a minute-old 0, then 1 to 5 now, then 6, 7 and 8 at one time and
     // 9 a microsecond later. After that it publishes what the page asks it to, now.
     let (ready, is_ready) = mpsc::channel();
-    let (publish, to_publish) = mpsc::channel::<(i64, mpsc::Sender<()>)>();
+    let (publish, to_publish) = mpsc::channel::<(FieldId, i64, mpsc::Sender<()>)>();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
     let sensor = std::thread::spawn(move || {
@@ -179,43 +196,46 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
         let mut level = orion
             .declare(&TopicDecl {
                 name: "tank.level",
-                fields: &fields![litres: Int "l"],
+                // `end` carries the page's marks: after them, nothing more is coming.
+                fields: &fields![litres: Int "l", end: Int],
                 history: 64,
                 expiry_ms: 0,
                 max_payload: 8,
                 on_subscribe: Default::default(),
             })
             .expect("declare");
-        let mut put = |value: i64, time: SampleTime| {
+        let mut put = |field: FieldId, value: i64, time: SampleTime| {
             level
-                .publish(FieldId(0), time, &value.to_le_bytes())
+                .publish(field, time, &value.to_le_bytes())
                 .expect("publish");
         };
         put(
+            FieldId(0),
             0,
             SampleTime::from_nanos(SampleTime::now().as_nanos() - 60_000_000_000),
         );
         for value in 1..=5 {
-            put(value, SampleTime::now());
+            put(FieldId(0), value, SampleTime::now());
         }
         let tie = SampleTime::now().as_nanos() + 1;
         for value in 6..=8 {
-            put(value, SampleTime::from_nanos(tie));
+            put(FieldId(0), value, SampleTime::from_nanos(tie));
         }
-        put(9, SampleTime::from_nanos(tie + 1000));
+        put(FieldId(0), 9, SampleTime::from_nanos(tie + 1000));
         ready.send(tie).expect("ready");
         while !stopping.load(Ordering::Relaxed) {
-            if let Ok((value, done)) = to_publish.try_recv() {
-                put(value, SampleTime::now());
+            if let Ok((field, value, done)) = to_publish.try_recv() {
+                put(field, value, SampleTime::now());
                 let _ = done.send(());
             }
             // Not a sleep: a program that goes quiet on its session is taken for dead.
             orion.pump(Duration::from_millis(20)).expect("pump");
         }
     });
-    let tie = is_ready
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the sensor published");
+    // Ten seconds the test could use, not of the clock (orion-usable).
+    let tie = Bound::new(Duration::from_secs(10))
+        .recv(&is_ready)
+        .unwrap_or_else(|over| panic!("the sensor did not publish: {over}"));
 
     let http = TcpListener::bind("127.0.0.1:0").expect("listen");
     let url = format!("http://{}/", http.local_addr().expect("addr"));
