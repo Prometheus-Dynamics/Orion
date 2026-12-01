@@ -465,6 +465,24 @@ impl Orion {
         Ok(node::precheck(&self.client, &self.node, to)?)
     }
 
+    /// Gives the board the host name `name`, or the one it had from its image for `None`: the
+    /// kernel's host name and `<name>.local`, never its node name. The name it had from its
+    /// image is still answered beside it. One DNS label, taken as lowercase.
+    ///
+    /// # Errors
+    ///
+    /// [`orion_connect::ClientError::Level`] from a node below
+    /// [`orion_connect::Feature::HostName`]'s level, and nothing is sent. Refused `denied`
+    /// without the grant `name.set` (an operator) or a place in `name.uids` (a program on the
+    /// board), and `invalid name`, in words, for a name that is not one label.
+    pub fn set_host_name(&self, name: Option<&str>) -> Result<node::HostNameNow, Error> {
+        Ok(node::set_host_name(
+            &self.client,
+            &self.node,
+            name.unwrap_or_default(),
+        )?)
+    }
+
     /// Asks the board to enrol `public_key` as an operator called `name`.
     ///
     /// Who may ask: an administrator on the board (root, on the board's own socket), for any

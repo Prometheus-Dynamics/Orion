@@ -31,7 +31,7 @@ pub(crate) struct Declared {
 const OWN: [&str; 3] = [orion_mdns::ORION, orion_mdns::SSH, orion_mdns::SFTP];
 
 /// Whether `name` is one DNS label a host may have.
-fn label(name: &str) -> bool {
+pub(super) fn label(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name
             .bytes()

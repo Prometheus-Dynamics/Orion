@@ -64,8 +64,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6667000
-CAPI_HOST=753000
+ORION_HOST=6693000
+CAPI_HOST=758000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
@@ -115,6 +115,15 @@ CAPI_HOST=753000
 # 1.6 KB, the setting 1.0 KB. 6,648,000 to 6,667,000, granted, at the 4,000 rule. orion for
 # aarch64 5,608,296, +16,448 over I164 (.text +12,416, .eh_frame +2,304, .gcc_except_table
 # +1,752, .data.rel.ro +1,080, .eh_frame_hdr +608): 5,596,000 to 5,613,000, granted.
+# Raised at I162 for the board's host name, set over a session, 2026-12-01 (docs/prs/I162.md):
+# orion for this machine 6,688,944 measured, +26,704 over I163: the comm core's host name
+# service (the file kept, the uid list, orion/state's line), the responder's rename and kept
+# alias, the login helper's question, and the client and tool. Nothing cut: it is all new.
+# 6,667,000 to 6,693,000 at the 4,000 rule. orion for aarch64 5,626,152, +17,856 over I163
+# (.text +13,376, .eh_frame +2,472, .gcc_except_table +1,728, .data.rel.ro +1,096,
+# .eh_frame_hdr +768, .data +120, .relro_padding -1,352): 5,613,000 to 5,631,000.
+# liborion_c.so 753,544, +1,160 (the client's node handler hears HOST_NAME): 753,000 to
+# 758,000.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,
@@ -192,7 +201,7 @@ CAPI_HOST=753000
 # change to code it shares with orion. It is still built and held to its limit here on every
 # change for this machine, its tests run in the gate, and a release measures it for a board.
 BOARDS=(
-    "aarch64-unknown-linux-musl     2770000          5613000   every     release"
+    "aarch64-unknown-linux-musl     2770000          5631000   every     release"
     "armv7-unknown-linux-musleabihf 2810000          5350000   release"
     "riscv64gc-unknown-linux-musl   3040000          5690000   release"
 )

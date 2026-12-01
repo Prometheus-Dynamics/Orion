@@ -15,6 +15,8 @@ use crate::later::Later;
 mod boards;
 #[path = "declared.rs"]
 mod declared;
+#[path = "host_name.rs"]
+mod host_name;
 
 /// The topic that says how many boards are heard, and moves when `orion/boards` would say
 /// something else: a program subscribes, and reads the file again when it does.
@@ -124,6 +126,37 @@ pub(crate) fn start(settings: &CommSettings, core: &mut crate::CommCore, later: 
     if core.announcing.is_some() {
         core.parts.push("mdns");
     }
+    // The host name, set over a session: with the responder when there is one, and the
+    // kernel's through the login helper either way.
+    let names = host_name::Names::start(
+        &settings.config.state_dir,
+        settings.config.node_name.to_string(),
+        host_name::uids(&settings.name_uids, std::path::Path::new("/etc/passwd")),
+        settings.config.security,
+        kernel(settings),
+        core.announcing.as_ref().map(|on| on.named.clone()),
+    );
+    let names = std::rc::Rc::new(std::cell::RefCell::new(names));
+    let shown = names.clone();
+    later.line(move || shown.borrow().line());
+    core.comm.add_service(host_name::HostNames(names));
+}
+
+/// How the kernel's host name is set: by the login helper, the one process that may.
+#[cfg(feature = "login-helper")]
+fn kernel(settings: &CommSettings) -> host_name::SetKernel {
+    match &settings.login.helper {
+        Some(path) => {
+            let helper = orion_ssh::login::LoginClient::new(path);
+            Box::new(move |name| helper.host_name(name).map_err(|error| error.to_string()))
+        }
+        None => Box::new(|_| Err("no login helper".to_owned())),
+    }
+}
+
+#[cfg(not(feature = "login-helper"))]
+fn kernel(_: &CommSettings) -> host_name::SetKernel {
+    Box::new(|_| Err("no login helper".to_owned()))
 }
 
 fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Option<Announcing> {

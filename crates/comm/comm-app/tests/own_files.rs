@@ -20,6 +20,15 @@ fn run(test: impl Future<Output = ()>) {
     tokio::task::LocalSet::new().block_on(&runtime, test);
 }
 
+/// The state without its host name line: that names the machine the test runs on.
+fn without_host_name(state: &str) -> String {
+    state
+        .lines()
+        .filter(|line| !line.starts_with("host name: "))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 fn temp(name: &str) -> Scratch {
     Scratch::new(&format!("own-{name}"))
 }
@@ -167,7 +176,10 @@ fn a_running_comm_core_offers_its_own_files_with_secrets_left_out() {
             "{said}"
         );
         assert!(!said.contains("very-secret-key"), "{said}");
-        assert_eq!(fetched[2], "running\npanics contained: 0\n");
+        assert_eq!(
+            without_host_name(&fetched[2]),
+            "running\npanics contained: 0\n"
+        );
         assert!(fetched[3].contains(" collector local:"), "{}", fetched[3]);
         assert!(
             fetched[4].contains(&format!(
@@ -286,7 +298,7 @@ fn a_cluster_too_long_to_announce_is_said_in_the_state() {
         let core = CommCore::start(settings).await.expect("start");
         let (fetched, _) = fetch(core.socket(), &["orion/state"]).await;
         assert_eq!(
-            fetched[0],
+            without_host_name(&fetched[0]),
             "running\nmdns: setting `cluster` is 253 bytes, and an announcement carries 252 at \
              most: `_orion._tcp` is not announced; the board's name and SSH still are\n\
              panics contained: 0\n"
@@ -371,7 +383,7 @@ fn settings_nothing_reads_are_said_in_the_state_and_the_hello() {
         let core = CommCore::start(settings).await.expect("start");
         let (fetched, _) = fetch(core.socket(), &["orion/state"]).await;
         assert_eq!(
-            fetched[0],
+            without_host_name(&fetched[0]),
             "running\nsettings not read: topcis.max, ORION_TYPO\npanics contained: 0\n"
         );
         let socket = core.socket().to_owned();
@@ -392,7 +404,10 @@ fn settings_nothing_reads_are_said_in_the_state_and_the_hello() {
         let dir = temp("all-read");
         let core = CommCore::start(self::settings(&dir)).await.expect("start");
         let (fetched, _) = fetch(core.socket(), &["orion/state"]).await;
-        assert_eq!(fetched[0], "running\npanics contained: 0\n");
+        assert_eq!(
+            without_host_name(&fetched[0]),
+            "running\npanics contained: 0\n"
+        );
         let socket = core.socket().to_owned();
         let said = tokio::task::spawn_blocking(move || {
             let orion = orion::Orion::connect(&Address::Local(socket), "tool").expect("connect");

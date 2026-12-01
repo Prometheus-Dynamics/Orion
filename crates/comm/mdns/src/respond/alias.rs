@@ -5,6 +5,9 @@
 //! another board answers for is never renamed: it is not held, and the board's own name still
 //! answers. It is tried again when the other lets it go: at once on its goodbye, or when a
 //! question for it, asked every [`ASK_AGAIN`] while it is not held, goes unanswered for a second.
+//!
+//! A kept alias, the name a renamed board had from its image, is probed the same way and never
+//! given up: that name is the board's alone, so another answering for it is not believed.
 
 use std::time::{Duration, Instant};
 
@@ -39,6 +42,8 @@ pub(super) struct Alias {
     pub(super) label: String,
     step: Step,
     pub(super) next: Instant,
+    /// Never given up: held whoever else answers.
+    kept: bool,
 }
 
 impl Alias {
@@ -47,6 +52,15 @@ impl Alias {
             label,
             step: Step::Probing(0),
             next,
+            kept: false,
+        }
+    }
+
+    /// An alias that is never given up.
+    pub(super) fn kept(label: String, next: Instant) -> Self {
+        Self {
+            kept: true,
+            ..Self::new(label, next)
         }
     }
 
@@ -200,7 +214,7 @@ impl Responder {
                         self.aliases[at].step = Step::Taken(None);
                         self.aliases[at].next = now + ASK_AGAIN;
                     }
-                    Step::Probing(_) | Step::Held if rival => {
+                    Step::Probing(_) | Step::Held if rival && !self.aliases[at].kept => {
                         self.conflicts.push(now);
                         self.aliases[at].step = Step::Taken(None);
                         self.aliases[at].next = now + ASK_AGAIN;

@@ -171,6 +171,8 @@ pub enum Ask {
     /// A child for an SSH connection: with it come the client's connection and the socket
     /// to the comm core.
     Sandbox,
+    /// The kernel's host name set to this: one DNS label, checked again here.
+    HostName(String),
 }
 
 /// What the helper answers.
@@ -185,6 +187,8 @@ pub enum Answer {
     Sandbox(u32),
     /// Not done, and why.
     Refused(String),
+    /// Done, with nothing to hand over.
+    Done,
 }
 
 fn broken(why: impl std::fmt::Display) -> std::io::Error {
@@ -302,12 +306,30 @@ impl LoginClient {
                     format!("the login helper refused: {why}"),
                 ));
             }
-            Answer::Sandbox(_) => return Err(std::io::Error::other("not a session")),
+            Answer::Sandbox(_) | Answer::Done => {
+                return Err(std::io::Error::other("not a session"));
+            }
         };
         Ok(Started {
             io,
             status: next()?,
         })
+    }
+
+    /// Asks for the kernel's host name to be set to `name`.
+    ///
+    /// # Errors
+    ///
+    /// If the helper is not there, or refused: its words.
+    pub fn host_name(&self, name: &str) -> std::io::Result<()> {
+        match self.ask(&Ask::HostName(name.to_owned()), &[])? {
+            (Answer::Done, _) => Ok(()),
+            (Answer::Refused(why), _) => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("the login helper refused: {why}"),
+            )),
+            _ => Err(std::io::Error::other("not an answer to the host name")),
+        }
     }
 
     /// Asks for an SSH connection's child, on `client` and talking to `socket`. Gives its
@@ -495,11 +517,38 @@ fn answer(
             (keeper, admitted, want, term, None)
         }
         Ask::Sandbox => return sandbox(config, fds, running),
+        Ask::HostName(name) => return set_host_name(&name).map(|()| (Answer::Done, Vec::new())),
     };
     let started = keeper
         .start_here(&admitted, want.into(), terminal(term).as_ref(), peer)
         .map_err(|error| format!("the session could not be started: {error}"))?;
     Ok(session(started, running))
+}
+
+/// Whether `name` is a host name the helper sets: one DNS label, 1 to 63 of `a-z`, `0-9` and
+/// `-`, not at either end. The comm core checks the same; the helper checks again, as it does
+/// everything.
+#[must_use]
+pub fn host_name_valid(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+/// Sets the kernel's host name to `name`, if it is one.
+fn set_host_name(name: &str) -> Result<(), String> {
+    if !host_name_valid(name) {
+        return Err(format!(
+            "{name:?} is not a host name: 1 to 63 of a-z, 0-9 and `-`, not at either end"
+        ));
+    }
+    rustix::system::sethostname(name.as_bytes())
+        .map_err(|error| format!("the host name could not be set to {name}: {error}"))?;
+    info!("login helper: the host name is now {name}");
+    Ok(())
 }
 
 /// The trust store, read as it is now.

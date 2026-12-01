@@ -31,6 +31,8 @@ pub enum Concept {
     Node = 0xA,
     /// `0xB0` to `0xBF`: the board's security switch.
     Security = 0xB,
+    /// `0xC0` to `0xCF`: the board itself, as it is changed live: its host name.
+    Board = 0xC,
 }
 
 /// One row of the table.
@@ -184,6 +186,10 @@ kinds! {
     Security {
         SECURITY_PRECHECK = 0xB0,
         SECURITY_PRECHECKED = 0xB1,
+    }
+    Board {
+        HOST_NAME_SET = 0xC0,
+        HOST_NAME = 0xC1,
     }
 }
 

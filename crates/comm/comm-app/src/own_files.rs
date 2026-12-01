@@ -200,9 +200,10 @@ impl OwnFiles for OrionFiles {
         names
     }
 
-    /// The boards heard are read again when `orion.boards` moves: never a minute old.
+    /// The boards heard are read again when `orion.boards` moves: never a minute old. The
+    /// state is made again for each reader: it says what was just changed (the host name).
     fn live(&self, name: &str) -> bool {
-        name.strip_prefix(PREFIX) == Some("boards")
+        matches!(name.strip_prefix(PREFIX), Some("boards" | "state"))
     }
 
     /// `orion/boards` says the interface a link-local address was heard on, its zone, only to

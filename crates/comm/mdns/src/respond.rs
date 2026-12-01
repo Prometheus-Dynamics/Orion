@@ -252,6 +252,26 @@ impl Responder {
         }
     }
 
+    /// Takes the name `name` from `now`, and answers to `keep` too, which is never given up
+    /// (`alias.rs`). Gives the goodbye for the names it had, to be sent first. Every name is
+    /// then claimed again from the start; the aliases the image declares stay as declared.
+    pub fn rename(&mut self, name: &str, keep: Option<&str>, now: Instant) -> Vec<Send> {
+        let goodbye = self.goodbye();
+        let mut announce = self.announce.clone();
+        announce.name = name.to_owned();
+        let interfaces = std::mem::take(&mut self.interfaces);
+        *self = Self::new(announce, now, self.random);
+        if let Some(keep) = keep.map(host_label)
+            && keep != host_label(name)
+        {
+            self.aliases.retain(|alias| alias.label != keep);
+            let next = now + self.jitter(0, 250);
+            self.aliases.push(alias::Alias::kept(keep, next));
+        }
+        self.interfaces = interfaces;
+        goodbye
+    }
+
     /// The name it has, or is probing for.
     #[must_use]
     pub fn name(&self) -> &str {

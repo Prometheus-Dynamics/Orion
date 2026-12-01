@@ -851,6 +851,13 @@ what to change.
 - **I166.** What a file receiver keeps is its own to bound (node.md, "What the receiver keeps"):
   no room is `FileStatus { state: Rejected, detail }` at the begin. Documents and tests what
   is there; no interface changes; no wire changes; level 10.
+- **I162.** The board's host name, set over a session (**Add**, level 11, `INTERFACE_LEVEL`
+  11): the wire concept `Board` (`0xC0`–`0xCF`), `HOST_NAME_SET` (`0xC0`) and `HOST_NAME`
+  (`0xC1`), `orion_msg_peers::HostNameSet`, `HostName`; `Feature::HostName`;
+  `Orion::set_host_name`, `node::HostNameNow`; `orion name set|clear|show`; the setting
+  `name.uids` and the grant `name.set`. The login helper's `Ask::HostName`, `Answer::Done`,
+  `LoginClient::host_name` and `host_name_valid`; `orion_mdns::Responder::rename` and
+  `Named::rename` (**Add**). `orion/state` is made again for each reader (**Change**).
 
 ## Builds
 

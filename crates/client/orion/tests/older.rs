@@ -317,3 +317,33 @@ fn a_level_9_board_is_never_asked_to_keep_a_workload_stopped() {
         .expect("told where it is");
     assert_eq!(told.state, orion::workloads::WorkloadState::Pending);
 }
+
+/// A board one level below the host name is never asked to set it.
+#[test]
+fn a_level_10_board_is_never_asked_to_set_its_host_name() {
+    let dir = orion_scratch::Scratch::new("older-level-10");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 10,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    for name in [Some("left"), None] {
+        let error = orion.set_host_name(name).expect_err("not sent");
+        assert!(
+            matches!(
+                &error,
+                Error::Client(ClientError::Level {
+                    feature: Feature::HostName,
+                    needs: 11,
+                    node: 10
+                })
+            ),
+            "{name:?}: {error:?}"
+        );
+        assert!(error.to_string().contains("level 11"), "{error}");
+    }
+}

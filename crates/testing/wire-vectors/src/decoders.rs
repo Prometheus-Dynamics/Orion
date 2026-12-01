@@ -136,6 +136,8 @@ decoders! {
     TIME_TURN => peers::TimeTurn,
     SECURITY_PRECHECK => peers::SecurityPrecheck,
     SECURITY_PRECHECKED => peers::SecurityPrechecked,
+    HOST_NAME_SET => peers::HostNameSet,
+    HOST_NAME => peers::HostName,
 }
 
 /// List elements decode separately from their bodies, so they get their own turn.
@@ -172,7 +174,8 @@ fn decode_elements(concept: Concept, bytes: &[u8]) {
         | Concept::Time
         | Concept::Shell
         | Concept::Link
-        | Concept::Node => {}
+        | Concept::Node
+        | Concept::Board => {}
     }
 }
 

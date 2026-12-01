@@ -257,7 +257,12 @@ it is sent) and `Pending` until approved without. The answer (`node::Enrollment`
 what the operator may do, and the board's key. `security_precheck(SecurityTo::On | Off)` is
 what Orion has against turning the board's security switch that way, as `missing: ...` /
 `busy: ...` lines and none when nothing is. It changes nothing, and needs a node at level 5
-(`Feature::SecurityPrecheck`).
+(`Feature::SecurityPrecheck`). `set_host_name(Some(name))` gives the board the host name
+`name`, the kernel's and `<name>.local`, never its node name, and `set_host_name(None)` sets it
+back ([`comm.md`](comm.md), "The host name, set over a session"). The answer
+(`node::HostNameNow`) has the name now, the one the board had from its image (still answered),
+and what was not done, in words. It needs `name.set` with security on, and a node at level 11
+(`Feature::HostName`).
 
 **There is one way back.** A call that fails with an error for which `is_lost` is true means
 the connection broke or the comm core went quiet. `reconnect` connects again to the same

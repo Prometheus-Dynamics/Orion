@@ -105,6 +105,7 @@ The name in brackets is the cargo feature that carries the part.
 | `mdns` | on | the board announced by name on the local network, `<name>.local` with `_orion._tcp`, `_ssh._tcp` and `_sftp-ssh._tcp` where they can be reached; `false` announces nothing (`announce`; `docs/comm.md`) |
 | `mdns.interface` | every one that is up | the interfaces it is announced on, by name, comma separated |
 | `mdns.declared` | `/etc/orion/mdns.d` | a directory of `*.conf` files declaring names the board also answers to and services it announces (`alias`, `service`; `docs/comm.md`, "Names and services the image declares"). Each must be root's and written by no one else; none is none |
+| `name.uids` | none | the users, by name or number, whose programs on the board may set its host name (`orion name set`; `docs/comm.md`, "The host name, set over a session"). Root always may; an operator needs the grant `name.set` |
 | `discovery`, `discovery.ttl_ms`, `discovery.interfaces` | off | finding peers (`discovery`, `mdns`); with the responder built in, discovery only browses |
 | `links.serial` | none | `name=path@baud`, comma separated (`link-serial`) |
 | `links.sealed` | none | `name=address:port` (`link-sealed`) |

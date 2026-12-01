@@ -336,6 +336,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I163](docs/prs/I163.md) Names and services the image declares (wave 19; needs I164)
 - [x] [I165](docs/prs/I165.md) The stub board offers a shell when a test asks (wave 19; needs I163)
 - [x] [I166](docs/prs/I166.md) What a file receiver keeps is its own to bound: "no room" is a rejection in words (wave 19; needs I165)
+- [x] [I162](docs/prs/I162.md) The board's host name, set over a session; the name from its image still answered (wave 19; needs I166)
 - [x] [I98](docs/prs/I98.md) Files in a root work under node logic's unit: it no longer has openat2 refused, and a sandbox that refuses it is named (wave 19; needs I97)
 - [x] [I97](docs/prs/I97.md) A write may say which version it is based on, and is refused if the record was written since (wave 19; needs I96)
 - [x] [I96](docs/prs/I96.md) A note for porting a program from dev to next (wave 19; needs I94)

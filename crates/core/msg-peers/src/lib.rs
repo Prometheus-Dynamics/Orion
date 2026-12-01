@@ -315,3 +315,28 @@ body! {
         pub lines: List<'a, PrecheckLine<'a>>,
     }
 }
+
+body! {
+    /// Gives the board the host name `name`: the kernel's host name and `<name>.local`, never
+    /// its node name. Empty: back to the name it had from its image. Answered with
+    /// [`HostName`]. One DNS label, 1 to 63 of `a-z`, `0-9` and `-`, not at either end.
+    pub struct HostNameSet<'a> = kind::HOST_NAME_SET {
+        /// The name, or empty.
+        pub name: &'a str,
+    }
+}
+
+body! {
+    /// Answers a [`HostNameSet`]: the host name in force, the one the board had from its
+    /// image, and what was not done, in words (empty when all was).
+    pub struct HostName<'a> = kind::HOST_NAME {
+        /// The `seq` of the [`HostNameSet`].
+        pub request_seq: u16,
+        /// The host name now.
+        pub name: &'a str,
+        /// The name it had from its image, still answered as `<default>.local`.
+        pub default: &'a str,
+        /// What was not done: `hostname not set: no login helper`, or empty.
+        pub said: &'a str,
+    }
+}

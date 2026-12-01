@@ -2546,6 +2546,7 @@ dependencies = [
  "orion-scratch",
  "orion-stubs",
  "orion-usable",
+ "orion-wire",
  "sha2",
  "socket2",
 ]

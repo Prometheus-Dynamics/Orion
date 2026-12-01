@@ -55,7 +55,7 @@ nt4-client = ["dep:orion-nt4-client-gateway"]
 # Tells systemd when the comm core is ready and that it is alive.
 systemd = []
 # The board announced by name on the local network: an mDNS responder.
-announce = ["dep:orion-mdns"]
+announce = ["dep:orion-mdns", "dep:rustix"]
 # Finding the other nodes of the cluster.
 discovery = ["tcp", "dep:orion-discovery"]
 # Discovery over mDNS on the local network.
@@ -110,7 +110,7 @@ orion-ws = { path = "../ws", optional = true }
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "signal"] }
 sha2 = { version = "0.11.0", default-features = false, optional = true }
 tracing.workspace = true
-rustix = { version = "1", default-features = false, features = ["std", "process", "net", "fs", "stdio", "thread", "event"], optional = true }
+rustix = { version = "1", default-features = false, features = ["std", "process", "net", "fs", "stdio", "thread", "event", "system"], optional = true }
 
 [dev-dependencies]
 orion = { path = "../../client/orion", default-features = false, features = ["shell", "topics", "files"] }

@@ -14,6 +14,7 @@
 //!                                     gives the board this computer's clock, while it runs
 //! node      sync                      where its sync with each other node is
 //! node      forgive PEER              lets a stale peer sync again
+//! name      set NAME | clear | show   the board's host name, not its node name
 //! resource  list [PREFIX]             the things that exist
 //! resource  show NAME                 one of them: its topics, its actions, its labels
 //! topic     read TOPIC                the newest value of each field
@@ -36,6 +37,7 @@
 
 mod args;
 mod files;
+mod name;
 mod operator;
 mod value;
 mod workload;
@@ -59,6 +61,7 @@ usage: orion [--address A] [--name N] [--timeout MS] [--key FILE] <concept> <ver
 
   node      show | peers | time | sync | forgive PEER | boards
             offer-time [--stratum N] [--for MS]   (this computer's clock, while it runs)
+  name      set NAME | clear | show   (the host name, NAME.local; not the node's name)
   resource  list [PREFIX] | show NAME
   topic     read TOPIC | watch TOPIC [--count N] [--for MS] [--back MS]
             publish TOPIC NAME:TYPE=VALUE... [--hold MS]
@@ -161,7 +164,7 @@ fn command(words: &[String], out: &mut dyn Write) -> Done {
         ))?),
         None => None,
     };
-    let concept = args.word("a concept: node, resource, topic, action, workload or file")?;
+    let concept = args.word("a concept: node, name, resource, topic, action, workload or file")?;
     if concept == "help" {
         writeln!(out, "{USAGE}")?;
         return Ok(());
@@ -189,6 +192,9 @@ fn command(words: &[String], out: &mut dyn Write) -> Done {
         ("node", "sync") => node_sync,
         ("node", "forgive") => node_forgive,
         ("node", "boards") => node_boards,
+        ("name", "set") => name::set,
+        ("name", "clear") => name::clear,
+        ("name", "show") => name::show,
         ("resource", "list") => resource_list,
         ("resource", "show") => resource_show,
         ("topic", "read") => topic_read,

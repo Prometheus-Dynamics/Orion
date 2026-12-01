@@ -170,12 +170,21 @@ fn families(interface: &Interface) -> (bool, bool) {
 /// What a reader hands on: the interface, the sender, the message.
 type Heard = (u32, std::net::SocketAddr, Vec<u8>);
 
-/// Where the responder's name and its aliases are kept, to be shown.
+/// Where the responder's name and its aliases are kept, to be shown; and the name it is to
+/// take instead, when it is renamed ([`Named::rename`]).
 #[derive(Clone, Debug, Default)]
 pub struct Named(
     Rc<RefCell<Option<String>>>,
     Rc<RefCell<Vec<(String, Claim)>>>,
+    Rc<Renaming>,
 );
+
+/// A rename asked of a running responder, and what wakes it to take it.
+#[derive(Debug, Default)]
+struct Renaming {
+    asked: RefCell<Option<(String, Option<String>)>>,
+    wake: tokio::sync::Notify,
+}
 
 impl Named {
     /// The name it has, once it is its own.
@@ -188,6 +197,13 @@ impl Named {
     #[must_use]
     pub fn aliases(&self) -> Vec<(String, Claim)> {
         self.1.borrow().clone()
+    }
+
+    /// Asks the responder running with this to take the name `name`, and to answer to `keep`
+    /// too, never given up (see [`Responder::rename`]). The last asked is taken.
+    pub fn rename(&self, name: String, keep: Option<String>) {
+        *self.2.asked.borrow_mut() = Some((name, keep));
+        self.2.wake.notify_one();
     }
 }
 
@@ -311,7 +327,7 @@ pub async fn run(
         .fold(u64::from(std::process::id()), |seed, byte| {
             seed.rotate_left(8) ^ u64::from(byte)
         });
-    let wanted = announce.name.clone();
+    let mut wanted = announce.name.clone();
     let mut responder = Responder::new(announce, Instant::now().into_std(), seed);
     let (tell, mut heard) = mpsc::channel::<Heard>(64);
     let mut open: Vec<Open> = Vec::new();
@@ -345,6 +361,18 @@ pub async fn run(
         tokio::select! {
             () = &mut stop => break,
             () = sleep_until(due) => {}
+            () = named.2.wake.notified() => {
+                let asked = named.2.asked.borrow_mut().take();
+                if let Some((name, keep)) = asked {
+                    let now = Instant::now().into_std();
+                    for send in responder.rename(&name, keep.as_deref(), now) {
+                        deliver(&open, &send).await;
+                    }
+                    info!("mDNS: renamed: {name}.local, probing");
+                    wanted = name;
+                    *named.0.borrow_mut() = None;
+                }
+            }
             got = heard.recv() => {
                 let Some((index, from, bytes)) = got else { break };
                 // Not mDNS, or not whole: dropped, as the network drops.

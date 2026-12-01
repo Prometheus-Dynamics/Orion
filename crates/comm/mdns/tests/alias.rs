@@ -115,6 +115,21 @@ impl Network {
         }
     }
 
+    /// Board `last` takes the name `name`, keeping `keep`: its goodbye for what it had is
+    /// heard.
+    fn rename(&mut self, last: u8, name: &str, keep: Option<&str>) {
+        let now = self.now;
+        let (_, board) = self
+            .boards
+            .iter_mut()
+            .find(|(at, _)| *at == last)
+            .expect("a board");
+        let goodbye = board.rename(name, keep, now);
+        for send in goodbye {
+            self.carry(last, &send.message);
+        }
+    }
+
     /// Board `last` is gone without a word (unplugged).
     fn pulled(&mut self, last: u8) {
         self.boards.retain(|(at, _)| *at != last);
@@ -263,4 +278,56 @@ fn a_held_alias_says_goodbye_with_the_rest() {
         named.iter().any(|name| name == "camera.local."),
         "{named:?}"
     );
+}
+
+#[test]
+fn a_renamed_board_answers_to_its_new_name_and_to_the_name_it_had() {
+    let mut network = Network::new(Instant::now());
+    network.add("board-5a1e", 1, &["camera"]);
+    network.run(Duration::from_secs(3));
+    network.rename(1, "left", Some("board-5a1e"));
+    assert!(!network.at(1).up(), "probing for the new name");
+    network.run(Duration::from_secs(3));
+    assert_eq!(network.at(1).name(), "left");
+    assert_eq!(claim(&network, 1, "board-5a1e"), Claim::Held);
+    assert_eq!(network.ask("left.local"), [[10, 0, 0, 1]]);
+    assert_eq!(network.ask("board-5a1e.local"), [[10, 0, 0, 1]]);
+    assert_eq!(network.ask("camera.local"), [[10, 0, 0, 1]], "as declared");
+    // Back to the name it had: nothing kept beside it.
+    network.rename(1, "board-5a1e", None);
+    network.run(Duration::from_secs(3));
+    assert_eq!(network.ask("board-5a1e.local"), [[10, 0, 0, 1]]);
+    assert!(network.ask("left.local").is_empty());
+}
+
+#[test]
+fn two_boards_renamed_alike_still_answer_apart_by_the_names_they_had() {
+    let mut network = Network::new(Instant::now());
+    network.add("board-0001", 1, &[]);
+    network.add("board-0002", 2, &[]);
+    network.run(Duration::from_secs(3));
+    network.rename(1, "left", Some("board-0001"));
+    network.rename(2, "left", Some("board-0002"));
+    network.run(Duration::from_secs(8));
+    // The name is one board's; the other renames as a lost name does.
+    let names = [network.at(1).name(), network.at(2).name()];
+    assert!(names.contains(&"left"), "{names:?}");
+    assert_ne!(names[0], names[1]);
+    assert_eq!(network.ask("left.local").len(), 1);
+    assert_eq!(network.ask("board-0001.local"), [[10, 0, 0, 1]]);
+    assert_eq!(network.ask("board-0002.local"), [[10, 0, 0, 2]]);
+}
+
+#[test]
+fn the_name_a_board_had_is_kept_though_another_answers_for_it() {
+    let mut network = Network::new(Instant::now());
+    // Another board that says the name is its alias, wrongly: it is this board's own.
+    network.add("other", 2, &["board-0001"]);
+    network.run(Duration::from_secs(3));
+    network.add("board-0001", 1, &[]);
+    network.run(Duration::from_secs(8));
+    network.rename(1, "left", Some("board-0001"));
+    network.run(Duration::from_secs(5));
+    assert_eq!(claim(&network, 1, "board-0001"), Claim::Held);
+    assert!(network.ask("board-0001.local").contains(&[10, 0, 0, 1]));
 }

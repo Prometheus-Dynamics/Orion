@@ -8,10 +8,10 @@ use orion_msg_files::{
 };
 use orion_msg_peers::{
     CLOCK_MONOTONIC, EnrollChallenge, EnrollConfirm, EnrollHello, EnrollRole, GrantedAction,
-    OperatorEnroll, OperatorEntry, OperatorList, OperatorState, OperatorWelcome, Operators,
-    PeerForgive, PeerObserved, PeerRevoke, PeerState, PeerStates, PeerStatus, PeerSync,
-    PrecheckLine, SecurityPrecheck, SecurityPrechecked, SecurityTo, SyncState, TimeOffer,
-    TimeReply, TimeRequest, TimeTurn,
+    HostName, HostNameSet, OperatorEnroll, OperatorEntry, OperatorList, OperatorState,
+    OperatorWelcome, Operators, PeerForgive, PeerObserved, PeerRevoke, PeerState, PeerStates,
+    PeerStatus, PeerSync, PrecheckLine, SecurityPrecheck, SecurityPrechecked, SecurityTo,
+    SyncState, TimeOffer, TimeReply, TimeRequest, TimeTurn,
 };
 use orion_msg_records::{Changed, Get, Label, NodeRecord, Put, RecordClass, RecordEntry, Watch};
 use orion_msg_session::{
@@ -700,6 +700,16 @@ fn peers(out: &mut Vec<Sample>) {
         SecurityPrechecked {
             request_seq: 8,
             lines
+        }
+    );
+    sample!(out, HostNameSet { name: "left" });
+    sample!(
+        out,
+        HostName {
+            request_seq: 9,
+            name: "left",
+            default: "board-5a1e",
+            said: ""
         }
     );
 }

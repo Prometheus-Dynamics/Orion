@@ -241,7 +241,7 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
     assert_eq!(
         result,
         [
-            "level=10".to_owned(),
+            format!("level={}", orion_wire::INTERFACE_LEVEL),
             format!("within={},10", history(1..=9)),
             format!("cursor={tie}:2:true"),
             format!("after={},11", history(8..=10)),

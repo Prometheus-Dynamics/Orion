@@ -214,17 +214,21 @@ offered by the comm core.
 | `orion/log` | `log.window_bytes` | yes | the newest lines of the comm core's log, whole |
 | `orion/settings` | 64 KiB | no | each setting that was set, `name = value    # file` or `# environment`; the value of one whose name may hold a secret (its last part ends in `key`, or it says secret, password or token) is `(left out)` |
 | `orion/last-good.carriers` | 16 KiB | no | the record of the last good start, as recovery reads it |
-| `orion/state` | 4 KiB | no | `running` or `flasher`; in recovery, `recovery` and a line `why: …`; running, a line for each network listener ("Where it listens", below) |
+| `orion/state` | 4 KiB | no | `running` or `flasher`; in recovery, `recovery` and a line `why: …`; running, a line for each network listener ("Where it listens", below), and the host name ("The host name, set over a session", below) |
 | `orion/sessions` | 64 KiB | yes | one line a session: its number, name, principal, roles, level, `local` or `remote`, and since when it has been quiet |
 | `orion/version` | 4 KiB | no | the version, protocol, interface revision and level, and `kinds_sha256`, the digest of every kind's number, concept and name |
 | `orion/boards` | 64 KiB | no | the other boards heard on the local network, one line each ("The boards heard", below); only where the board is announced (`mdns`) |
 
 - **Made when asked for, held for a fetch.** A name's bytes are made at its first fetch, cut at
   its bound, and held for 60 seconds: a fetch that broke off and goes on within that time is
-  given the same bytes, so its digest holds. After it they are made again. So `orion/state`
-  and `orion/sessions` can be up to 60 seconds old when read: build no watch on them.
-  `orion/boards` is live: every fetch of it from the start makes it again, and only a fetch
-  that goes on from where one broke off is given the bytes that one began with.
+  given the same bytes, so its digest holds. After it they are made again. So
+  `orion/sessions` can be up to 60 seconds old when read: build no watch on it.
+  `orion/boards` and `orion/state` are live: every fetch of one from the start makes it
+  again, and only a fetch that goes on from where one broke off is given the bytes that one
+  began with. Making `orion/state` is cheap enough to poll: each line is read
+  from memory the comm core already holds (each listener's state, the clock's word, each
+  alias's claim, the host name, the count of panics contained), with no disk read, no walk
+  of a directory and no call that blocks. A line added to it must keep that.
 - **The comm core gives them itself,** paced by the client as a program's are; at most 64 at
   once, one more is `busy`. A name it does not have is rejected, "<name>: no such file"; one
   that cannot be read now (no record of a last good start), "<name>: cannot be read now".
@@ -1356,6 +1360,42 @@ It is tried again when the other board lets it go:
 Of two boards probing for one alias at once, one holds it (RFC 6762 §8.2). Conflicts count
 toward the responder's limit of 15 in 10 seconds, after which it waits 5 seconds to probe
 (§8.1). A held alias says goodbye with the board's other records as the comm core stops.
+
+### The host name, set over a session
+
+A person names a board for what it does (`left`), and finds it as `left.local`, without
+reflashing it: `Orion::set_host_name`, `orion name set left` (`HostNameSet`, level 11).
+
+- **It renames the host, never the node.** The kernel's host name and `<name>.local` change;
+  `node.name` stays the node's identity, which records, placement and other nodes know it by.
+- **The name** is one DNS label, as an alias is, taken as lowercase. Anything else is refused
+  `invalid name`, in words, and nothing is kept. An empty name sets the board back.
+- **Who may:** an operator granted `name.set`, and on the board root and the users
+  `name.uids` lists (`name.uids = app, 1001`). Any other is refused `denied`, in words. With
+  security off, anyone, as everywhere.
+- **Kept** in `<state.dir>/host-name`, with the name the board had from its image: written
+  whole and then put in place, so a power cut leaves the old file or the new. Set back, the
+  file is removed. The image's root file system is not touched.
+- **Applied at once, and at each start** with a name kept:
+  - the kernel's host name is set by the login helper, the one process that may, which checks
+    the name again itself and answers only the comm core's user. A comm core with no
+    `login.helper` keeps the name and announces it, and says `hostname not set: no login
+    helper`;
+  - the responder says goodbye for its names and claims the new one, as at start: a name
+    another board holds becomes `<name>-<4 hex>`.
+- **The name from the image stays answered**, `<default>.local`, whatever the board is called
+  and whatever became of the name it was given (another board's, or set back). It is the
+  kernel's host name the first time the comm core starts without a name kept, and kept with
+  the name from then on. It is claimed as an alias is, and never given up: it is the board's
+  alone, so another board answering for it is not believed. Two boards given the same name are
+  still found apart by theirs. The aliases the image declares stay as declared.
+- **Said** in the answer (the name, the one from the image, and what was not done) and in
+  `orion/state`, which is made again for each reader:
+
+```text
+host name: left (set; from the image board-5a1e; node name board-5a1e)
+host name: board-5a1e (from the image)
+```
 
 ### The boards heard
 
