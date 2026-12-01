@@ -400,7 +400,8 @@ impl Syncer {
             self.served.set_synced(sample.stratum);
             if let Some(path) = &self.saved_time {
                 let now_ms = sntp::unix_now_ns() / 1_000_000;
-                match std::fs::write(path, now_ms.to_string()) {
+                let mut num = core::fmt::NumBuffer::new();
+                match std::fs::write(path, now_ms.format_into(&mut num)) {
                     Ok(()) => self.saved_ms = i64::try_from(now_ms).ok(),
                     Err(error) => {
                         warn!(%error, path = %path.display(), "could not save the synchronized time");

@@ -150,38 +150,55 @@ macro_rules! name {
 
 name!(
     /// The name of a node.
-    NodeName, 63, slash = false
+    NodeName,
+    63,
+    slash = false
 );
 name!(
     /// The name of a topic on its own node. Across boards see [`TopicRef`].
-    TopicName, 63, slash = false
+    TopicName,
+    63,
+    slash = false
 );
 name!(
     /// The name of an action.
-    ActionName, 63, slash = false
+    ActionName,
+    63,
+    slash = false
 );
 name!(
     /// The name of a workload.
-    WorkloadName, 63, slash = false
+    WorkloadName,
+    63,
+    slash = false
 );
 name!(
     /// The kind of a workload, which picks the executor that runs it.
-    WorkloadKind, 31, slash = false
+    WorkloadKind,
+    31,
+    slash = false
 );
 name!(
     /// The name of a resource. May be a `/` path.
-    ResourceName, 127, slash = true
+    ResourceName,
+    127,
+    slash = true
 );
 name!(
     /// The name of a microcontroller or other device on a link.
-    DeviceName, 63, slash = false
+    DeviceName,
+    63,
+    slash = false
 );
 name!(
     /// A file's name, or a destination for one, which the receiver resolves. May be a `/`
     /// path, never with `..`. A name's bytes are carried escaped ([`crate::Escaped`]): text
     /// outside ASCII as it is, `%XX` for what else is not letters, digits or `. _ - : /`. Only
     /// that one form is a `FileName`, and the limit is on it.
-    FileName, 255, slash = true, file = true
+    FileName,
+    255,
+    slash = true,
+    file = true
 );
 
 /// A topic, optionally on another node: `<topic>` or `<node>/<topic>`.

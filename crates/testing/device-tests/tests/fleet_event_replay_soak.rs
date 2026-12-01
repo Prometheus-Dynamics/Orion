@@ -765,9 +765,9 @@ fn run_event_replay_soak(print_report: bool) {
     let seqs_of =
         |b: usize| -> Vec<u32> { host.events_by_board[b].iter().map(|e| e.seq).collect() };
     assert_eq!((seqs_of(0), host.dropped_by_board[0]), (vec![1, 2, 3], 0));
-    for bid in 1..=3 {
+    for (bid, &dropped) in host.dropped_by_board.iter().enumerate().take(4).skip(1) {
         assert_eq!(seqs_of(bid), (1..=15).collect::<Vec<_>>());
-        assert_eq!(host.dropped_by_board[bid], 0);
+        assert_eq!(dropped, 0);
     }
     assert_eq!(seqs_of(4), vec![1, 2, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
     assert_eq!(host.dropped_by_board[4], 6);

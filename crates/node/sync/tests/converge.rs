@@ -210,9 +210,9 @@ fn a_write_on_one_node_reaches_the_others() {
     assert_eq!(net.value(0, "fan"), None);
     assert_eq!(net.records(0).len(), 1, "the delete is kept");
     assert_eq!(net.fulls(), 0, "changes travel as changes");
-    for node in 0..3 {
+    for (node, sync) in net.syncs.iter().enumerate() {
         for peer in (0..3).filter(|peer| *peer != node) {
-            assert_eq!(net.syncs[node].status(&name(peer)), PeerStatus::InSync);
+            assert_eq!(sync.status(&name(peer)), PeerStatus::InSync);
         }
     }
 }
@@ -401,13 +401,9 @@ fn any_history_of_writes_and_cuts_converges() {
                 name(node)
             );
         }
-        for node in 0..3 {
+        for (node, sync) in net.syncs.iter().enumerate() {
             for peer in (0..3).filter(|peer| *peer != node) {
-                assert_eq!(
-                    net.syncs[node].status(&name(peer)),
-                    PeerStatus::InSync,
-                    "seed {seed}"
-                );
+                assert_eq!(sync.status(&name(peer)), PeerStatus::InSync, "seed {seed}");
             }
         }
     }

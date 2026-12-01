@@ -64,7 +64,8 @@ async fn erased(
         Err(error) if may_clear(&error) => {
             tasks.push(tokio::task::spawn_local(async move {
                 let server = open_retrying(way, &at, retry, &mut start).await;
-                let task = then(&server).map(Abort);
+                let task =
+                    then(&server).map(|handle| core::mem::DropGuard::new(handle, |h| h.abort()));
                 // Held until the comm core's tasks are aborted, which drops them.
                 let _kept = (server, task);
                 std::future::pending::<()>().await;
@@ -72,15 +73,6 @@ async fn erased(
             Ok(None)
         }
         Err(error) => Err(error),
-    }
-}
-
-/// A task that ends when this is dropped.
-struct Abort(JoinHandle<()>);
-
-impl Drop for Abort {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 

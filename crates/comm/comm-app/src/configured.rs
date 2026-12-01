@@ -287,9 +287,15 @@ fn run(
         None => Command::new(&argv[0]),
         Some(who) => {
             let groups: Vec<String> = who.groups.iter().map(u32::to_string).collect();
+            let mut uid_buf = core::fmt::NumBuffer::new();
+            let mut gid_buf = core::fmt::NumBuffer::new();
             let mut command = Command::new(&who.helper);
             command
-                .args([MODE, &who.uid.to_string(), &who.gid.to_string()])
+                .args([
+                    MODE,
+                    who.uid.format_into(&mut uid_buf),
+                    who.gid.format_into(&mut gid_buf),
+                ])
                 .arg(groups.join(","))
                 .arg(&argv[0]);
             command

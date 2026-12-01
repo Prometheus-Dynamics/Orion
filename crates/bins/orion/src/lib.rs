@@ -237,7 +237,6 @@ fn ctl(args: Vec<OsString>) -> ExitCode {
 }
 
 /// `orion`, from its command line.
-#[must_use]
 pub fn main() -> ExitCode {
     // Started as one of the comm core's helpers: be that, and nothing else.
     if let Some(code) = orion_comm_app::helper(std::env::args_os().skip(1)) {

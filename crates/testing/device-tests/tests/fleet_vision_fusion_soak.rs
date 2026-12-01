@@ -480,8 +480,8 @@ fn spawn_fusion_host(
                         let now_us = SampleTime::now().as_nanos() / 1_000;
                         fusion_lat_us.push(now_us.saturating_sub(snap.ref_ts_us));
                         skew_us.push(u64::from(snap.skew_us));
-                        for c in 0..CAMS {
-                            if let Some(f) = snap.frames[c] {
+                        for (c, slot) in snap.frames.iter().enumerate().take(CAMS) {
+                            if let Some(f) = *slot {
                                 let want = make_tags(c, f.header.seq);
                                 if f.tags() != want.as_slice() {
                                     tag_mismatches += 1;

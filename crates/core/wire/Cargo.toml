@@ -4,7 +4,8 @@ description = "The one wire: framing on every carrier, the kind table and the bo
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-rust-version.workspace = true
+# +esp toolchain (rustc 1.97) compatibility for bare-metal no_std targets.
+rust-version = "1.97"
 repository.workspace = true
 
 [package.metadata.orion]
