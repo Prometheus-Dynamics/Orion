@@ -33,7 +33,7 @@ use orion_wire::{Decode, FrameView, body, kind};
 const KNOWN: Admits = Admits::LOCAL.and(Admits::OPERATOR).and(Admits::PEER);
 
 /// Room to encode an answer in, as node logic keeps.
-const ROOM: usize = 64 * 1024;
+pub(crate) const ROOM: usize = 64 * 1024;
 
 /// A registration as it came, as a board's comm core keeps it.
 struct Standing {
@@ -83,9 +83,9 @@ impl Inner {
 }
 
 /// What the list sends, sent on to the sessions.
-struct Through<'a> {
-    sessions: &'a mut Sessions,
-    scratch: &'a mut Vec<u8>,
+pub(crate) struct Through<'a> {
+    pub(crate) sessions: &'a mut Sessions,
+    pub(crate) scratch: &'a mut Vec<u8>,
 }
 
 impl Out for Through<'_> {

@@ -589,7 +589,7 @@ fn workload_put_and_remove() {
     assert_eq!(code, 1);
     assert_eq!(
         out,
-        "nightly is Pending on board: no executor runs this kind\nnightly did not get there in time\n"
+        "nightly is Pending on board: no executor offers its kind\nnightly did not get there in time\n"
     );
 
     let _executor = executor(board.socket());
@@ -602,7 +602,10 @@ fn workload_put_and_remove() {
     assert_eq!(out.lines().last(), Some("nightly is Running on board"));
 
     // One the executor cannot start is reported failed, with the executor's reason.
-    let (code, out, _) = ctl(&board, "workload put bad --kind script --spec broken");
+    let (code, out, _) = ctl(
+        &board,
+        "workload put bad --kind script --spec broken --restart never",
+    );
     assert_eq!(code, 1);
     assert_eq!(
         out.lines().last(),

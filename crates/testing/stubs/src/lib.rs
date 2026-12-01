@@ -466,7 +466,16 @@ impl Board {
                     comm.add_service(receiver::Receiver::new(on_shelf));
                 }
                 if !for_node {
-                    comm.add_service(tracker::Tracker::new(node));
+                    let tracker = tracker::Tracker::new(node, level);
+                    comm.add_service(tracker.clone());
+                    // Workloads start again, and wait to be placed, with time.
+                    let ticking = comm.clone();
+                    tokio::task::spawn_local(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            ticking.with(|sessions, _| tracker.tick(sessions));
+                        }
+                    });
                 }
                 let unix = UnixCarrier::bind(&path, Some(0o600), &node_uids).expect("socket");
                 let options = TcpOptions {

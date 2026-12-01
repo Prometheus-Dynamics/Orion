@@ -832,6 +832,8 @@ what to change.
   interface changes; no wire changes; level 9. The gate: a listing of a package's tests
   found under one of its keys is kept under the other too, and a package that passed on its
   inputs with no listing kept is run by the tests lane, not built alone to be listed.
+- **I160.** The test board's workloads are node logic's (`orion_executors::Workloads`), not a
+  copy. No interface changes; no wire changes; level 9.
 
 ## Builds
 
