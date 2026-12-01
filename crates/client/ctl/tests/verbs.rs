@@ -48,7 +48,7 @@ pub(crate) fn connect(socket: &Path, name: &str, roles: Roles) -> Orion {
 }
 
 /// Something running beside the tool until it is dropped: a provider, an executor.
-struct Beside {
+pub(crate) struct Beside {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -205,7 +205,7 @@ impl Executor for Scripts {
 }
 
 /// An executor of `script` workloads, serving until told to stop.
-fn executor(socket: &Path) -> Beside {
+pub(crate) fn executor(socket: &Path) -> Beside {
     let socket = socket.to_owned();
     let (ready, started) = std::sync::mpsc::channel();
     let beside = Beside::start(move |stop| {

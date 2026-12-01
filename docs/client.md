@@ -808,6 +808,16 @@ used to run out its time.
 the board and the SHA-256 of what must be there. Orion starts it only when every one is in
 place, and until then says which it waits for.
 
+A workload can be kept and not run (level 10). `put_stopped(workload, files)` puts it
+`Stopped` from the first: it is never started, for a program installed disabled or staged
+before its configuration. `stop(name)` stops one that runs and keeps it, `Stopped`; `start(name)`
+runs it again. Both read the workload's record and write it again with that changed, based on
+the stamp it was read with, so a write between is refused as stale, not lost. A plain `put` of
+a stopped workload keeps it stopped. A node below level 10 is asked none of these
+(`ClientError::Level`). `orion workload put --stopped`, `orion workload stop NAME` and `orion
+workload start NAME` do the same; a state the tool does not know (from a newer node) is said as
+such, with its number.
+
 ## From a web page
 
 `web/client` is the client for a browser: one TypeScript file with no dependencies, built to
@@ -931,8 +941,10 @@ action    run NAME [--node N | --resource R] [--args TEXT]
                    [--deadline MS [--detached]] [--for MS]
 action    attach CALL [--for MS]
 workload  put NAME --kind K [--spec TEXT | --spec-file PATH] [--node N]
-                   [--restart always|on-failure|never] [--for MS]
+                   [--restart always|on-failure|never] [--stopped] [--for MS]
 workload  remove NAME [--force] [--for MS]
+workload  stop NAME [--for MS]
+workload  start NAME [--for MS]
 file      push DESTINATION PATH
 file      pull DESTINATION URL --size BYTES --sha256 HEX [--for MS]
 file      fetch NAME PATH [--bound BYTES] [--give-up MS]   a file offered on the board; goes on from what PATH holds

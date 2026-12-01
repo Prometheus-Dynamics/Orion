@@ -261,3 +261,59 @@ fn a_level_8_board_is_never_asked_to_watch_a_prefix() {
     assert!(error.to_string().contains("level 9"), "{error}");
     orion.subscribe("tank.level").expect("plain");
 }
+
+/// A board one level below stopped workloads: a workload is not stopped, started or put
+/// stopped there, since it would take the put as one to run; a plain put is as ever.
+#[test]
+fn a_level_9_board_is_never_asked_to_keep_a_workload_stopped() {
+    use orion::workloads::{RestartPolicy, Workload};
+
+    let dir = orion_scratch::Scratch::new("older-level-9");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 9,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    let level = |error: &ClientError| {
+        matches!(
+            error,
+            ClientError::Level {
+                feature: Feature::StoppedWorkload,
+                needs: 10,
+                node: 9
+            }
+        )
+    };
+    let workload = Workload {
+        name: "camera",
+        kind: "script",
+        spec: b"run",
+        node: None,
+        restart: RestartPolicy::Never,
+    };
+    let error = orion
+        .workloads()
+        .put_stopped(&workload, &[])
+        .expect_err("not sent");
+    assert!(level(&error), "{error:?}");
+    assert!(error.to_string().contains("level 10"), "{error}");
+    let error = orion.workloads().stop("camera").expect_err("not sent");
+    assert!(level(&error), "{error:?}");
+    let error = orion.workloads().start("camera").expect_err("not sent");
+    assert!(level(&error), "{error:?}");
+    // Nothing reached the board: there is no such workload there.
+    orion
+        .workloads()
+        .put(&workload)
+        .expect("a plain put is sent");
+    let told = orion
+        .workloads()
+        .wait("camera", Duration::from_secs(10), |_| true)
+        .expect("not refused")
+        .expect("told where it is");
+    assert_eq!(told.state, orion::workloads::WorkloadState::Pending);
+}

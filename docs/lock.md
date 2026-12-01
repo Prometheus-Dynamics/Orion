@@ -834,6 +834,10 @@ what to change.
   inputs with no listing kept is run by the tests lane, not built alone to be listed.
 - **I160.** The test board's workloads are node logic's (`orion_executors::Workloads`), not a
   copy. No interface changes; no wire changes; level 9.
+- **I161.** A workload kept stopped (**Add**, level 10, `INTERFACE_LEVEL` 10):
+  `WorkloadPut.stopped`, `WorkloadState::Stopped`, `Feature::StoppedWorkload`;
+  `Workloads::put_stopped`, `stop`, `start` (**Add**); the facade's `workloads` feature takes
+  `records` (**Change**). `orion workload put --stopped`, `stop`, `start` (**Add**).
 
 ## Builds
 

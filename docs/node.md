@@ -107,6 +107,7 @@ executors (`Start`, `Stop`, `Kill`) and changes of state for whoever is told.
 | Gone | it ended and is not started again; the record stays until it is removed |
 | Failed | it failed; with a restart due it is started again then, otherwise it stays |
 | Lost | its executor went away, so nobody knows |
+| Stopped | it is kept and is not to run: nothing runs it, and nothing starts it (level 10) |
 
 - **Stop, then kill.** A run that was asked to stop and has not after the grace time
   (10 s) is told to end, once. If it survives that too it stays `Stopping`, with its record,
@@ -133,6 +134,16 @@ executors (`Start`, `Stop`, `Kill`) and changes of state for whoever is told.
   remove it and put it. Other content stops the run and starts it with the new when it is
   gone. A put for a workload that is being removed keeps it: it is started again when the old
   run is gone.
+- **Kept stopped** (level 10). A put with `stopped` set keeps the workload and does not run
+  it: put so from the first it is never started; put so while it runs, its run is asked to stop
+  and it is `Stopped` once the run is gone, its record kept. A stopped workload is not started
+  by an executor that comes, by its restart policy, or by a wait for a restart running out; a
+  run of it an executor has is stopped, as one Orion does not want is. Removed, its record goes
+  at once. Put with `stopped` unset (`false`), it starts as a new workload does. A put that does
+  not say (`None`, all a client below level 10 can send) keeps what the record says: a new
+  workload runs, and a stopped one stays stopped, its spec changed if the put changes it. So a
+  client below level 10 can edit or remove a stopped workload but cannot start it: starting
+  one needs level 10. The record always holds what was decided, `Some`.
 
 ## Peer sync
 

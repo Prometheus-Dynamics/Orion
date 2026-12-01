@@ -43,11 +43,13 @@ pub enum Feature {
     History,
     /// The names of the topics under a prefix, as they are declared and go.
     TopicWatch,
+    /// A workload kept and not run, and started again.
+    StoppedWorkload,
 }
 
 impl Feature {
     /// Every feature, for tables and tests.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::SubscribeFromLatest,
         Self::Shell,
         Self::SignedLink,
@@ -60,6 +62,7 @@ impl Feature {
         Self::BasedOn,
         Self::History,
         Self::TopicWatch,
+        Self::StoppedWorkload,
     ];
 
     /// The lowest level that has it.
@@ -78,6 +81,7 @@ impl Feature {
             Self::BasedOn => 7,
             Self::History => 8,
             Self::TopicWatch => 9,
+            Self::StoppedWorkload => 10,
         }
     }
 
@@ -97,6 +101,7 @@ impl Feature {
             Self::BasedOn => "a write based on a version of the record",
             Self::History => "a subscriber sent what was published before it",
             Self::TopicWatch => "the names of the topics under a prefix",
+            Self::StoppedWorkload => "a workload kept and not run",
         }
     }
 }

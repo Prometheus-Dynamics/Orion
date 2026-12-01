@@ -21,7 +21,7 @@ actions = ["dep:orion-actions"]
 # Push files and ask the board to pull them.
 files = ["dep:orion-files"]
 # Say what should run, and hear where it is.
-workloads = ["dep:orion-msg-workloads"]
+workloads = ["records", "dep:orion-msg-workloads"]
 # Run workloads for Orion.
 executor = ["dep:orion-executor"]
 # Speak for a resource: its topics and its actions.

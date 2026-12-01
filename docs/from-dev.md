@@ -117,7 +117,7 @@ move is the program's choice; an address in a label still works on the same boar
 | --- | --- | --- |
 | `apply_mutations(MutationBatch { base_revision, mutations })` | no batch and no base revision. Each thing is written by its own call | changed |
 | `PutWorkload`, `RemoveWorkload` | `workloads().put(..)`, `.remove(name)`; `remove` with force for a run that will not die | renamed |
-| `DesiredState::Running / Stopped` on a workload | a workload that should run exists; one that should not is removed. There is no stopped-but-kept workload | **gap** if the program keeps disabled workloads in Orion; otherwise it keeps them itself |
+| `DesiredState::Running / Stopped` on a workload | `workloads().put_stopped(..)`, `.stop(name)`, `.start(name)`: a workload kept `Stopped` is not run, and is started again by `start` | renamed |
 | `PutArtifact`, `RemoveArtifact`, `ArtifactRecord` with a content type, a size and labels | no artifact record. A file a workload needs is a file: pushed with `files().push(..)`, and named, with its SHA-256, in `workloads().put_needing(workload, files)`. Orion starts the workload only when each is in place | changed |
 | An artifact's labels (a name, a revision) read back by other programs | the workload's spec, which only its executor reads, or a resource the program publishes | yours |
 | `RemoveResource`, `RemoveProvider`, `RemoveExecutor` (cleanup after a node was renamed) | a resource is taken away by its provider, or is `Lost` when the provider is gone. There are no provider or executor records to remove | removed |
@@ -255,8 +255,8 @@ the account it will run as.
 Things a `dev` program had that `next` has nothing for. Each is small to say and not yet
 decided.
 
-1. **A workload that exists but should not run.** `dev` had `DesiredState::Stopped`; `next`
-   has a workload or no workload.
+1. **A workload that exists but should not run: closed.** `put_stopped`, `stop` and `start`
+   keep a workload `Stopped`, not run, and run it again (level 10).
 2. **Compare before write: closed.** A write may say which version it is based on, and is
    refused as stale if the record was written since. It is strict on one board, and last
    write wins across boards.

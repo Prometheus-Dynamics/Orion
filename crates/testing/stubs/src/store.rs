@@ -9,6 +9,8 @@ use orion_server::{
 use orion_types::HlcTimestamp;
 use orion_wire::{Bytes, FrameView, List, kind};
 
+use crate::tracker::Tracker;
+
 /// How many records go in one message.
 const PAGE: usize = 50;
 
@@ -27,6 +29,20 @@ pub struct Store {
     records: BTreeMap<(u8, String), Kept>,
     clock: u64,
     watchers: Vec<(SessionId, u16, RecordClass, String)>,
+    /// Node logic's workloads, whose records a get of workloads reads.
+    workloads: Option<Tracker>,
+}
+
+impl Store {
+    /// A store whose workload records are those of `workloads`, as on a board, where node
+    /// logic keeps both.
+    #[must_use]
+    pub fn with_workloads(workloads: Option<Tracker>) -> Self {
+        Self {
+            workloads,
+            ..Self::default()
+        }
+    }
 }
 
 fn send(
@@ -116,6 +132,22 @@ impl Service for Store {
             }
             kind::GET => {
                 let get: Get<'_> = incoming.body()?;
+                if get.class == RecordClass::Workload
+                    && let Some(workloads) = &self.workloads
+                {
+                    let kept: Vec<Kept> = workloads
+                        .records(get.prefix)
+                        .into_iter()
+                        .map(|(key, stamp, value)| Kept {
+                            class: RecordClass::Workload,
+                            key,
+                            stamp,
+                            deleted: false,
+                            value,
+                        })
+                        .collect();
+                    return send(cx.sessions(), from, seq, &kept.iter().collect::<Vec<_>>());
+                }
                 let found: Vec<&Kept> = self
                     .records
                     .values()

@@ -432,12 +432,14 @@ impl Board {
                     None,
                 )
                 .expect("time");
+                // Node logic's own workloads; their records are read as node logic's are.
+                let tracker = (!for_node).then(|| tracker::Tracker::new(node.clone(), level));
                 if for_node {
                     comm.add_service(
                         devices.watch(orion_relay::Relay::new(&orion_relay::routes())),
                     );
                 } else {
-                    comm.add_service(store::Store::default());
+                    comm.add_service(store::Store::with_workloads(tracker.clone()));
                     // Node logic's own action list, behind the door.
                     let router = router::Router::new(node.clone());
                     comm.add_service(devices.watch(router.clone()));
@@ -465,8 +467,7 @@ impl Board {
                 if !for_node {
                     comm.add_service(receiver::Receiver::new(on_shelf));
                 }
-                if !for_node {
-                    let tracker = tracker::Tracker::new(node, level);
+                if let Some(tracker) = tracker {
                     comm.add_service(tracker.clone());
                     // Workloads start again, and wait to be placed, with time.
                     let ticking = comm.clone();

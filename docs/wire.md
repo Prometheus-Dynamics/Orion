@@ -105,6 +105,7 @@ safely ignore have no level.
 | 7 | The error `stale` (24) | (told to a session: see below) |
 | 8 | `History`: `Subscribe.back_ms`, `count`, `after`, `after_n`, `boot` | Start the subscriber from now, as if it had asked for nothing |
 | 9 | `TopicWatch`: `TOPIC_WATCH` (`0x4D`), answered `TOPIC_ANNOUNCE` (`0x4E`) and `TopicState` | Not answer |
+| 10 | `StoppedWorkload`: `WorkloadPut.stopped`, `WorkloadState::Stopped` (8) | Run the workload, though the writer said to keep it stopped |
 
 **Errors have levels too.** An error code added after level 1 is told only to a session that said
 it is at that code's level or above. A session below it is told what it was told before the code
@@ -132,6 +133,13 @@ history is not sent at all (`ClientError::Level`), because that node would start
 `Opened` from it has no boot, read as zeros.
 **Level 9** only adds a request: a level-9 client never sends `TopicWatch` to a node below it
 (`ClientError::Level`), and a level-8 client never sends one at all.
+**Levels mixed, both ways, at level 10.** A level-9 client and a level-10 node: the client's
+`WorkloadPut` has no `stopped`, which the node reads as "keep what the record says" (a new
+workload runs, a stopped one stays stopped), and a stopped workload's `WorkloadStatus` has a
+state the client does not know, read as `Unknown(8)`, not an error. A level-10 client and a
+level-9 node: a put that says nothing of stopping carries `None`'s one byte, which the node
+does not read; one that stops or starts a workload is not sent at all (`ClientError::Level`),
+because that node would run it.
 `orion_server::spoken` is the one place this is decided, for the comm core's own refusals and
 for node logic's. Words sent with a refusal go only with the code they were written for: a
 session told the older code is told that code's own words.

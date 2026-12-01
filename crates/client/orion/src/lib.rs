@@ -340,13 +340,17 @@ impl Orion {
         client.add(node.clone());
         #[cfg(feature = "topics")]
         let topics = orion_topics::Topics::new(&client);
+        #[cfg(feature = "records")]
+        let records = orion_records::Records::new(&client);
         Self {
             #[cfg(all(feature = "buffers", target_os = "linux"))]
             buffers: orion_buffers::Buffers::new(&client, &topics),
             #[cfg(feature = "topics")]
             topics,
+            #[cfg(feature = "workloads")]
+            workloads: workloads::Workloads::new(&client, &records),
             #[cfg(feature = "records")]
-            records: orion_records::Records::new(&client),
+            records,
             #[cfg(feature = "actions")]
             actions: orion_actions::Actions::new(&client),
             #[cfg(feature = "files")]
@@ -357,8 +361,6 @@ impl Orion {
                 client.add(shells.clone());
                 shells
             },
-            #[cfg(feature = "workloads")]
-            workloads: workloads::Workloads::new(&client),
             client,
             node,
         }

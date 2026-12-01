@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use orion_executors::{Everything, RestartConfig, Workloads};
+use orion_msg_records::RecordClass;
 use orion_msg_workloads::WorkloadStatus;
 use orion_reply::{Asked, Out};
 use orion_server::{
@@ -126,6 +127,17 @@ impl Tracker {
             started: Instant::now(),
             scratch: vec![0; ROOM],
         })))
+    }
+
+    /// The workload records whose names start with `prefix`: name, stamp and value.
+    #[must_use]
+    pub fn records(&self, prefix: &str) -> Vec<(String, HlcTimestamp, Vec<u8>)> {
+        self.0
+            .borrow()
+            .store
+            .list(RecordClass::Workload, prefix)
+            .map(|record| (record.key, record.version.stamp, record.version.value))
+            .collect()
     }
 
     /// Lets time pass: what is due to start again starts, and what waited for placement is
