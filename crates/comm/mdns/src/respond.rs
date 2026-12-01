@@ -10,8 +10,12 @@
 //! Each interface is answered with its own addresses. What the responder hears from an
 //! address of its own is its own, come back: it is not a rival.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
+
+mod alias;
+pub use alias::{ASK_AGAIN, Claim};
 
 use crate::packet::{
     A, AAAA, ANY, Data, FLUSH, IN, MAX_LABEL, Message, Name, Question, Record, SRV, TXT, UNICAST,
@@ -70,7 +74,7 @@ impl Reach {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Service {
     /// Its type, as `_orion._tcp`.
-    pub kind: &'static str,
+    pub kind: Cow<'static, str>,
     pub port: u16,
     /// Its TXT strings, `key=value` each.
     pub txt: Vec<Vec<u8>>,
@@ -86,6 +90,8 @@ pub struct Announce {
     /// The 4 hex digits a lost name takes after it.
     pub tag: String,
     pub services: Vec<Service>,
+    /// Names it also answers to, each claimed apart and never renamed (`alias.rs`).
+    pub aliases: Vec<String>,
 }
 
 impl Announce {
@@ -148,6 +154,7 @@ pub struct Responder {
     /// Answers held back a little, as answers with shared records are (§6).
     held: Vec<(Instant, Send)>,
     random: u64,
+    aliases: Vec<alias::Alias>,
 }
 
 /// The name a host may have: letters, digits and `-`.
@@ -155,6 +162,16 @@ fn host_label(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
+}
+
+/// The records of `name` among `records`, as two probing for it compare them (§8.2).
+fn keyed(records: &mut dyn Iterator<Item = &Record>, name: &Name) -> Vec<(u16, u16, Vec<u8>)> {
+    let mut keyed: Vec<(u16, u16, Vec<u8>)> = records
+        .filter(|r| &r.name == name)
+        .map(|r| (r.class & !FLUSH, r.data.kind(), r.data.canonical()))
+        .collect();
+    keyed.sort_unstable();
+    keyed
 }
 
 /// The `.local` domain.
@@ -167,6 +184,11 @@ impl Responder {
     #[must_use]
     pub fn new(announce: Announce, now: Instant, seed: u64) -> Self {
         let label = announce.name.clone();
+        let aliases = announce
+            .aliases
+            .iter()
+            .map(|alias| alias::Alias::new(host_label(alias), now))
+            .collect();
         let mut responder = Self {
             announce,
             label,
@@ -179,8 +201,12 @@ impl Responder {
             conflicts: Vec::new(),
             held: Vec::new(),
             random: seed | 1,
+            aliases,
         };
         responder.next = now + responder.jitter(0, 250);
+        for at in 0..responder.aliases.len() {
+            responder.aliases[at].next = now + responder.jitter(0, 250);
+        }
         responder
     }
 
@@ -272,7 +298,7 @@ impl Responder {
     }
 
     fn instance(&self, service: &Service) -> Name {
-        Name::dotted(service.kind)
+        Name::dotted(&service.kind)
             .and_then(|kind| {
                 let mut name = kind;
                 name.0.push(b"local".to_vec());
@@ -303,19 +329,8 @@ impl Responder {
             ttl,
             data,
         };
-        let mut records = Vec::new();
-        for each in self
-            .interfaces
-            .iter()
-            .filter(|each| interface.is_none_or(|index| index == each.index))
-        {
-            for v4 in &each.v4 {
-                records.push(record(&host, IN | FLUSH, HOST_TTL, Data::A(v4.octets())));
-            }
-            for v6 in &each.v6 {
-                records.push(record(&host, IN | FLUSH, HOST_TTL, Data::Aaaa(v6.octets())));
-            }
-        }
+        let mut records = self.host_records(&host, interface);
+        records.extend(self.alias_records(interface));
         let browse = Name::dotted("_services._dns-sd._udp.local").unwrap_or_default();
         let reached = |service: &Service| {
             self.interfaces
@@ -324,7 +339,7 @@ impl Responder {
                 .any(|each| service.reach.on(each))
         };
         for service in self.announce.services.iter().filter(|s| reached(s)) {
-            let Some(mut kind) = Name::dotted(service.kind) else {
+            let Some(mut kind) = Name::dotted(&service.kind) else {
                 continue;
             };
             kind.0.push(b"local".to_vec());
@@ -355,6 +370,7 @@ impl Responder {
                 .map(|a| a.next)
                 .fold(due, Instant::min);
         }
+        let due = self.alias_due().map_or(due, |alias| alias.min(due));
         self.held.iter().map(|(at, _)| *at).fold(due, Instant::min)
     }
 
@@ -415,6 +431,7 @@ impl Responder {
             }
             self.next = now + Duration::from_secs(3600);
         }
+        self.poll_aliases(now, &mut out);
         out
     }
 
@@ -526,6 +543,7 @@ impl Responder {
         if self.own(from) {
             return;
         }
+        self.alias_heard(message, now);
         let unique = self.unique();
         let ours = self.records(None);
         if message.response {
@@ -553,19 +571,11 @@ impl Responder {
             if !message.questions.iter().any(|q| &q.name == name) {
                 continue;
             }
-            let sorted = |records: &mut dyn Iterator<Item = &Record>| {
-                let mut keyed: Vec<(u16, u16, Vec<u8>)> = records
-                    .filter(|r| &r.name == name)
-                    .map(|r| (r.class & !FLUSH, r.data.kind(), r.data.canonical()))
-                    .collect();
-                keyed.sort_unstable();
-                keyed
-            };
-            let theirs = sorted(&mut message.authority.iter());
+            let theirs = keyed(&mut message.authority.iter(), name);
             if theirs.is_empty() {
                 continue;
             }
-            let mine = sorted(&mut ours.iter().filter(|r| r.class & FLUSH != 0));
+            let mine = keyed(&mut ours.iter().filter(|r| r.class & FLUSH != 0), name);
             if mine < theirs {
                 self.restart(now, SECOND);
                 return;

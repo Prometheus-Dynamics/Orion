@@ -1309,6 +1309,54 @@ for a name it holds at once, and says goodbye (its records with no life left) as
 The record says where to connect and which key to expect; the session's handshake is what
 proves the key. Discovery treats a peer it browsed exactly as before: listed, not trusted.
 
+### Names and services the image declares
+
+A product on the board can be found by a name of its own, with no setup on the computer
+that looks for it: the image declares it, in files under `mdns.declared`
+(`/etc/orion/mdns.d` unless set). Orion holds no product's name. Each `*.conf` file there,
+in name order:
+
+```text
+# The camera's web page.
+alias camera
+service _http._tcp 5800 path=/
+```
+
+- **`alias NAME`** is a name the board also answers to, `camera.local`, with the same
+  addresses as its own. It is one DNS label: 1 to 63 of `a-z`, `0-9` and `-`, not at
+  either end.
+- **`service TYPE PORT [TXT...]`** is a service announced under the board's own name
+  (`<name>._http._tcp.local`), so two boards declaring it never conflict. Its type is
+  `_name._tcp` or `_name._udp`, the name 15 bytes at most. Its TXT strings are each
+  `key=value`. It is announced on every interface the responder answers on. A type the comm
+  core announces itself is refused.
+- **A file is root's and written by no one else**, as `offers.file` is. One that is not, or
+  that has a line that does not read, is skipped whole. The log says so, naming the file and
+  the line, and so does `orion/state` (`mdns: <file>: <why>; skipped`). The other files are
+  still taken: the announcement is a way into the board, and is not given up for a file.
+
+**An alias is claimed as a name is, and never renamed.** It is probed for three times a
+quarter second apart, apart from the board's own name, then announced, answered and
+defended. If another board answers for it (two boards with the same product), this board
+does not claim it and does not rename it. Its own name still answers, and the log says once
+`camera.local is answered by another board`. `orion/state` says where each alias is, as it is
+when read:
+
+```text
+mdns: alias camera.local held
+mdns: alias camera.local not held: another board answers for it
+```
+
+It is tried again when the other board lets it go:
+
+- at once, on that board's goodbye;
+- otherwise when a question for it, asked every 60 seconds while it is not held, goes a
+  second unanswered (a board unplugged).
+
+Of two boards probing for one alias at once, one holds it (RFC 6762 §8.2). Conflicts count
+toward the responder's limit of 15 in 10 seconds, after which it waits 5 seconds to probe
+(§8.1). A held alias says goodbye with the board's other records as the comm core stops.
+
 ### The boards heard
 
 The responder also listens for the other boards' `_orion._tcp`, on the same sockets

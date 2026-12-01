@@ -104,6 +104,7 @@ The name in brackets is the cargo feature that carries the part.
 | `time.*` | off | time sync (`time`) |
 | `mdns` | on | the board announced by name on the local network, `<name>.local` with `_orion._tcp`, `_ssh._tcp` and `_sftp-ssh._tcp` where they can be reached; `false` announces nothing (`announce`; `docs/comm.md`) |
 | `mdns.interface` | every one that is up | the interfaces it is announced on, by name, comma separated |
+| `mdns.declared` | `/etc/orion/mdns.d` | a directory of `*.conf` files declaring names the board also answers to and services it announces (`alias`, `service`; `docs/comm.md`, "Names and services the image declares"). Each must be root's and written by no one else; none is none |
 | `discovery`, `discovery.ttl_ms`, `discovery.interfaces` | off | finding peers (`discovery`, `mdns`); with the responder built in, discovery only browses |
 | `links.serial` | none | `name=path@baud`, comma separated (`link-serial`) |
 | `links.sealed` | none | `name=address:port` (`link-sealed`) |

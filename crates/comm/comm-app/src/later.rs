@@ -39,7 +39,7 @@ impl Later {
     }
 
     /// From now, `orion/state` has a line that says what `text` gives when it is read.
-    #[cfg(feature = "tcp")]
+    #[cfg(any(feature = "tcp", feature = "announce"))]
     pub(crate) fn line(&self, text: impl Fn() -> String + 'static) {
         self.0.borrow_mut().lines.push(Box::new(text));
     }

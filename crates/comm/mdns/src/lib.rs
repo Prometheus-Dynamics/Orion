@@ -34,7 +34,8 @@ use tracing::{info, warn};
 
 pub use browse::{AGAIN, ASK, At, Browser, Found, KEEP, Known, MOST, MOST_ADDRESSES, MOST_TXT};
 pub use respond::{
-    Announce, HOST_TTL, Interface, OTHER_TTL, PORT, Reach, Responder, Send, Service,
+    ASK_AGAIN, Announce, Claim, HOST_TTL, Interface, OTHER_TTL, PORT, Reach, Responder, Send,
+    Service,
 };
 pub use socket::{GROUP, GROUP_V6, interfaces};
 
@@ -169,9 +170,12 @@ fn families(interface: &Interface) -> (bool, bool) {
 /// What a reader hands on: the interface, the sender, the message.
 type Heard = (u32, std::net::SocketAddr, Vec<u8>);
 
-/// Where the responder's name is kept, to be shown.
+/// Where the responder's name and its aliases are kept, to be shown.
 #[derive(Clone, Debug, Default)]
-pub struct Named(Rc<RefCell<Option<String>>>);
+pub struct Named(
+    Rc<RefCell<Option<String>>>,
+    Rc<RefCell<Vec<(String, Claim)>>>,
+);
 
 impl Named {
     /// The name it has, once it is its own.
@@ -179,6 +183,33 @@ impl Named {
     pub fn get(&self) -> Option<String> {
         self.0.borrow().clone()
     }
+
+    /// Each alias, and where it is.
+    #[must_use]
+    pub fn aliases(&self) -> Vec<(String, Claim)> {
+        self.1.borrow().clone()
+    }
+}
+
+/// Says in the log where each alias went, when it went there.
+fn tell_aliases(named: &Named, now: Vec<(String, Claim)>, name: Option<&str>) {
+    let before = named.aliases();
+    for (alias, claim) in &now {
+        let was = before.iter().find(|(old, _)| old == alias).map(|(_, c)| *c);
+        if was == Some(*claim) {
+            continue;
+        }
+        match claim {
+            Claim::Held => info!("mDNS: answering {alias}.local too"),
+            Claim::Taken => warn!(
+                "mDNS: {alias}.local is answered by another board: not claimed here, and \
+                 asked for again; {}.local still answers",
+                name.unwrap_or("this board's own name")
+            ),
+            Claim::Probing => {}
+        }
+    }
+    *named.1.borrow_mut() = now;
 }
 
 /// The other boards heard on the network, kept by the responder as it runs: see [`Browser`].
@@ -345,6 +376,7 @@ pub async fn run(
             boards.tell(&mut said);
         }
         let now = responder.up().then(|| responder.name().to_owned());
+        tell_aliases(&named, responder.aliases(), now.as_deref());
         if now != before {
             match &now {
                 Some(name) if *name != wanted => {

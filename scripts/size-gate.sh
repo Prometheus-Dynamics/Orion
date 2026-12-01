@@ -64,7 +64,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6648000
+ORION_HOST=6667000
 CAPI_HOST=753000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
@@ -104,6 +104,17 @@ CAPI_HOST=753000
 # +1,742 B: Unsubscribe's send and encoding about 770 B, drop_subscriber 176, Drop 118,
 # unwind tables 480. Not cut: the only cut encoded it as TopicWithdraw, which does not fit
 # and couples two messages. 751,000 to 753,000, granted; orion's limits unchanged.
+# Raised at I163 for names and services the image declares (mDNS aliases), 2026-12-01
+# (docs/prs/I163.md): orion for this machine 6,662,240 measured, +22,528 over I164 after cuts
+# of 7,792 (no sort of paths or of names: a String sort is its own too, so files go in by a
+# binary-search insert; one place that formats a line's error; the §8.2 keying shared by the
+# board's name and its aliases). By symbol (unstripped): the declared files' reader 4.8 KB,
+# the aliases' claims 4.5 KB (alias_heard 2.2, poll_aliases 1.1, probe_alias, ask,
+# host_records), unwinding 4.6 KB, the comm core's start 3.2 KB (orion/state lines for each
+# alias, which are kept: "not held" must be seen without the log), the responder's run loop
+# 1.6 KB, the setting 1.0 KB. 6,648,000 to 6,667,000, granted, at the 4,000 rule. orion for
+# aarch64 5,608,296, +16,448 over I164 (.text +12,416, .eh_frame +2,304, .gcc_except_table
+# +1,752, .data.rel.ro +1,080, .eh_frame_hdr +608): 5,596,000 to 5,613,000, granted.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,
@@ -181,7 +192,7 @@ CAPI_HOST=753000
 # change to code it shares with orion. It is still built and held to its limit here on every
 # change for this machine, its tests run in the gate, and a release measures it for a board.
 BOARDS=(
-    "aarch64-unknown-linux-musl     2770000          5596000   every     release"
+    "aarch64-unknown-linux-musl     2770000          5613000   every     release"
     "armv7-unknown-linux-musleabihf 2810000          5350000   release"
     "riscv64gc-unknown-linux-musl   3040000          5690000   release"
 )

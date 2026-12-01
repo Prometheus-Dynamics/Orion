@@ -58,18 +58,19 @@ fn announce(tag: &str) -> Announce {
         tag: tag.to_owned(),
         services: vec![
             Service {
-                kind: ORION,
+                kind: ORION.into(),
                 port: 9200,
                 txt: vec![b"v=2".to_vec(), b"state=running".to_vec()],
                 reach: Reach::everywhere(),
             },
             Service {
-                kind: SSH,
+                kind: SSH.into(),
                 port: 22,
                 txt: Vec::new(),
                 reach: Reach::everywhere(),
             },
         ],
+        aliases: Vec::new(),
     }
 }
 

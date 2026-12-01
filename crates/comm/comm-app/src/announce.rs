@@ -13,6 +13,8 @@ use crate::later::Later;
 
 #[path = "boards.rs"]
 mod boards;
+#[path = "declared.rs"]
+mod declared;
 
 /// The topic that says how many boards are heard, and moves when `orion/boards` would say
 /// something else: a program subscribes, and reads the file again when it does.
@@ -167,7 +169,7 @@ fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Op
         }
         match told {
             Ok(txt) => services.push(Service {
-                kind: orion_mdns::ORION,
+                kind: orion_mdns::ORION.into(),
                 port: peer.port(),
                 txt,
                 reach: Reach {
@@ -182,16 +184,29 @@ fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Op
             }
         }
     }
+    let declared = declared::read(&settings.mdns_declared, 0);
+    for (kind, port, txt) in declared.services {
+        services.push(Service {
+            kind: kind.into(),
+            port,
+            txt,
+            reach: Reach::everywhere(),
+        });
+    }
+    for why in declared.skipped {
+        warn!("mDNS: {why}");
+        later.line(move || format!("mdns: {why}"));
+    }
     if let Some((port, reach)) = ssh {
         #[cfg(feature = "ssh-sftp")]
         services.push(Service {
-            kind: orion_mdns::SFTP,
+            kind: orion_mdns::SFTP.into(),
             port,
             txt: Vec::new(),
             reach: reach.clone(),
         });
         services.push(Service {
-            kind: orion_mdns::SSH,
+            kind: orion_mdns::SSH.into(),
             port,
             txt: Vec::new(),
             reach,
@@ -207,8 +222,22 @@ fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Op
         name: node,
         tag: orion_mdns::tag(&key),
         services,
+        aliases: declared.aliases,
     };
     let named = Named::default();
+    // `orion/state` says where each alias is, as it is when read.
+    for (at, alias) in announce.aliases.iter().cloned().enumerate() {
+        let named = named.clone();
+        later.line(move || {
+            let claim = named.aliases().get(at).map(|(_, claim)| *claim);
+            let said = match claim {
+                Some(orion_mdns::Claim::Held) => "held",
+                Some(orion_mdns::Claim::Taken) => "not held: another board answers for it",
+                Some(orion_mdns::Claim::Probing) | None => "probing",
+            };
+            format!("mdns: alias {alias}.local {said}")
+        });
+    }
     // The other boards, heard on the responder's sockets: `orion/boards`, and a topic that
     // moves when the list does.
     let boards = Boards::default();

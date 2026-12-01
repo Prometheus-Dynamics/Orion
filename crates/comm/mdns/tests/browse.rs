@@ -21,11 +21,12 @@ fn board(label: &str, last: u8, txt: &[&str], start: Instant) -> Responder {
             name: label.to_owned(),
             tag: "ab12".to_owned(),
             services: vec![Service {
-                kind: ORION,
+                kind: ORION.into(),
                 port: 9200,
                 txt: txt.iter().map(|s| s.as_bytes().to_vec()).collect(),
                 reach: Reach::everywhere(),
             }],
+            aliases: Vec::new(),
         },
         start,
         u64::from(last),

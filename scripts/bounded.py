@@ -39,7 +39,8 @@ A step that ends says the CPU seconds it used.
 TERM, INT or HUP to this script ends the step and every process under it the same way.
 
 `--self-test` plants a sleeper, a process that ignores TERM, an orphan that holds the output,
-a stop from outside, a step that leaves a file in its TMPDIR, a stalled step, a slow one and a
+a stop from outside, a step that leaves a file in its TMPDIR, a stalled step, one stalled waiting
+for a file lock (its report names the file), a slow one and a
 starved one, and checks each ends within its bound with nothing left running, named as it ended.
 """
 
@@ -238,6 +239,71 @@ def send(group, pids, number):
             pass
 
 
+def read(path, binary=False):
+    try:
+        with open(path, "rb") as file:
+            data = file.read()
+    except OSError:
+        return b"" if binary else ""
+    return data if binary else data.decode(errors="replace").strip()
+
+
+def lock_waits():
+    """Each process waiting for a file lock, and the lock's device and inode, from
+    /proc/locks: a waiter's line has `->` after its number."""
+    waits = {}
+    for line in read("/proc/locks").splitlines():
+        fields = line.split()
+        if len(fields) > 6 and fields[1] == "->":
+            try:
+                waits[int(fields[5])] = fields[6]
+            except ValueError:
+                pass
+    return waits
+
+
+def locked_file(pid, where):
+    """Which of PID's open files is at WHERE (`major:minor:inode`, devices in hex)."""
+    try:
+        major, minor, inode = where.split(":")
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except (OSError, ValueError):
+        return where
+    for fd in fds:
+        try:
+            st = os.stat(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if (
+            st.st_ino == int(inode)
+            and os.major(st.st_dev) == int(major, 16)
+            and os.minor(st.st_dev) == int(minor, 16)
+        ):
+            try:
+                return os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                break
+    return where
+
+
+def stalled_on(root):
+    """What a stalled step was doing: each process under ROOT, its state, the kernel function
+    it waits in, and its command; and each one waiting for a file lock (as cargo does for its
+    build directory or its home), with the file."""
+    lines, waits = [], lock_waits()
+    for pid in under(root):
+        stat = read(f"/proc/{pid}/stat")
+        state = stat[stat.rfind(")") + 2 :].split(" ", 1)[0] if ")" in stat else "?"
+        wchan = read(f"/proc/{pid}/wchan") or "-"
+        command = read(f"/proc/{pid}/cmdline", binary=True).replace(b"\0", b" ").decode(errors="replace").strip()
+        lines.append(f"      {pid} {state} {wchan} {command[:200]}")
+        if pid in waits:
+            lines.append(f"        waits for a file lock: {locked_file(pid, waits[pid])}")
+    if not any("waits for a file lock" in line for line in lines):
+        lines.append("      no process under it waits for a file lock")
+    return lines
+
+
 def end_all(group):
     """TERM to the step's group and every process under this script; KILL to what is left."""
     me = os.getpid()
@@ -366,6 +432,7 @@ def run(bound, label, command, cpu=None, stall=None):
             done.set()
             used = max(state.used, tree_cpu(os.getpid()))
             took = time.monotonic() - started
+            seen = stalled_on(os.getpid()) if state.passed == "stalled" else []
             end_all(group)
             drain()
             how = "every process under it" if subreaper else "its process group"
@@ -381,6 +448,10 @@ def run(bound, label, command, cpu=None, stall=None):
             else:
                 why = f"past its bound of {bound} s, with {used:.1f} CPU-s used"
             print(f"    {label}: TIMED OUT after {took:.0f} s, {why}; {how} ended", flush=True)
+            if seen:
+                print(f"    {label}: when it stalled, under it (pid, state, waiting in, command):", flush=True)
+                for line in seen:
+                    print(line, flush=True)
             return 124
         except Stopped as stopped:
             signal.alarm(0)
@@ -442,6 +513,16 @@ def self_test():
             6,
             "stalled: no CPU used for 2 s",
         ),
+        # Stalled waiting for a file lock another holds, as cargo waits for its build
+        # directory: the report names the waiter and the file.
+        "a stalled one waiting for a lock": (
+            "100 --cpu 100 --stall 2",
+            f'flock "$TMPDIR/{marker}-lock" sleep 1000 & sleep 0.3; '
+            f'exec -a {marker}-locked flock "$TMPDIR/{marker}-lock" true',
+            124,
+            6,
+            "waits for a file lock: ",
+        ),
         # A child spins, under a parent that waits: the child's CPU counts.
         "a slow one": (
             "100 --cpu 1 --stall 100",
@@ -469,6 +550,7 @@ def self_test():
         "an orphan holding the output": f"{marker}-orphan",
         "a stop from outside": f"{marker}-stop",
         "a stalled one": f"{marker}-stalled",
+        "a stalled one waiting for a lock": f"{marker}-locked",
         "a slow one": f"{marker}-slow",
         "a starved one": f"{marker}-starved",
     }
