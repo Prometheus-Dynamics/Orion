@@ -216,7 +216,7 @@ offered by the comm core.
 | `orion/last-good.carriers` | 16 KiB | no | the record of the last good start, as recovery reads it |
 | `orion/state` | 4 KiB | no | `running` or `flasher`; in recovery, `recovery` and a line `why: …`; running, a line for each network listener ("Where it listens", below), and the host name ("The host name, set over a session", below) |
 | `orion/sessions` | 64 KiB | yes | one line a session: its number, name, principal, roles, level, `local` or `remote`, and since when it has been quiet |
-| `orion/version` | 4 KiB | no | the version, protocol, interface revision and level, and `kinds_sha256`, the digest of every kind's number, concept and name |
+| `orion/version` | 4 KiB | no | the version, `rev` (the source revision the builder stamped, or `unknown`: `docs/release.md`), protocol, interface revision and level, and `kinds_sha256`, the digest of every kind's number, concept and name |
 | `orion/boards` | 64 KiB | no | the other boards heard on the local network, one line each ("The boards heard", below); only where the board is announced (`mdns`) |
 
 - **Made when asked for, held for a fetch.** A name's bytes are made at its first fetch, cut at

@@ -39,6 +39,7 @@ mod precheck;
 mod recover;
 #[cfg(feature = "recovery")]
 mod recovery_comm;
+mod rev;
 mod settings;
 mod state_dirs;
 #[cfg(feature = "systemd")]
@@ -46,13 +47,12 @@ pub mod systemd;
 #[cfg(any(feature = "ssh", feature = "nt4"))]
 mod ways;
 
-use std::cell::RefCell;
-use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 #[cfg(any(feature = "tcp", feature = "systemd", feature = "ws"))]
 use std::time::Duration;
+use std::{cell::RefCell, fmt};
 
 use orion_broker::{Broker, Topics};
 use orion_hello::Hello;
@@ -68,6 +68,7 @@ pub use helper::helper;
 pub use recover::{InRecovery, RecoverWith, Started, recover, run_or_recover, start_or_recover};
 #[cfg(feature = "recovery")]
 pub use recovery_comm::RecoveryComm;
+pub use rev::REV;
 pub use settings::CommSettings;
 #[cfg(feature = "link-sealed")]
 pub use settings::SealedLink;

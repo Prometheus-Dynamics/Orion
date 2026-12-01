@@ -858,6 +858,11 @@ what to change.
   `name.uids` and the grant `name.set`. The login helper's `Ask::HostName`, `Answer::Done`,
   `LoginClient::host_name` and `host_name_valid`; `orion_mdns::Responder::rename` and
   `Named::rename` (**Add**). `orion/state` is made again for each reader (**Change**).
+- **I167.** The source revision a build says (release.md, "The revision a build
+  says"): `orion_comm_app::REV` from `ORION_REV` at compile time (**Add**); `rev` in
+  `orion/version` and `(rev …)` in `orion --version` and `orion-recovery --version`
+  (**Change**). No wire change. The gate's step bounds count fair-share seconds, with a hard
+  stop at ten times in wall seconds (`scripts/bounded.py`; tooling, not an interface).
 
 ## Builds
 

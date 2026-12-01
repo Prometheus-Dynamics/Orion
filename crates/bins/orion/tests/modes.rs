@@ -156,7 +156,14 @@ fn the_version_and_a_bad_service_line_are_answered() {
     let binary = Path::new(BINARY);
     let version = run(binary, &["--version"]);
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).starts_with("orion "));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout),
+        format!(
+            "orion {} (rev {})\n",
+            env!("CARGO_PKG_VERSION"),
+            orion_comm_app::REV
+        )
+    );
     let bad = run(binary, &["node", "a.conf", "b.conf"]);
     assert_eq!(bad.status.code(), Some(2));
     let help = run(binary, &["help"]);

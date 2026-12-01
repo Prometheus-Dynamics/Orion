@@ -257,7 +257,11 @@ pub fn main() -> ExitCode {
         Mode::LoginHelper(args) => login_helper(&args),
         Mode::Ctl(args) => ctl(args),
         Mode::Version => {
-            println!("orion {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "orion {} (rev {})",
+                env!("CARGO_PKG_VERSION"),
+                orion_comm_app::REV
+            );
             ExitCode::SUCCESS
         }
     }

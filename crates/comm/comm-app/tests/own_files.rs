@@ -190,6 +190,11 @@ fn a_running_comm_core_offers_its_own_files_with_secrets_left_out() {
             fetched[4]
         );
         assert!(fetched[4].contains("\nkinds_sha256 "), "{}", fetched[4]);
+        assert!(
+            fetched[4].contains(&format!("\nrev {}\n", orion_comm_app::REV)),
+            "{}",
+            fetched[4]
+        );
         // Other tests in this process log too, so which lines are newest is not this test's
         // to say: the lines themselves are checked through a large window, below.
         assert!(fetched[5].len() <= 4096);

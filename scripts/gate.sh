@@ -66,7 +66,10 @@ done
 # taken in a gate that passed, here or in CI, in seconds and in CPU seconds (its whole process
 # tree's, as scripts/bounded.py counts them; the CPU number from cold builds too, with nothing
 # reused). Each bound is three times its number, and never under a minute. Past its CPU bound a
-# step is slow; past its wall bound with CPU to spare it was starved of the machine. A step
+# step is slow. Its wall bound is counted in fair-share seconds (scripts/bounded.py): each wall
+# second counts min(1, CPUs / load1), so a busy machine stretches it, with a hard stop at ten
+# times the bound in wall seconds; a step stopped at either says load1, and each of its
+# processes' state, wait and CPU, so a starved step and a blocked one read apart. A step
 # runs under scripts/bounded.py, in a session of its own, its output through a file: past its
 # bounds, it and everything it started are ended (TERM, then KILL) and the gate fails, naming
 # it and which bound it passed. A step that ends with a process of its own still running fails too, so no process it
@@ -513,9 +516,11 @@ shipped_tests() {
 # Every filter in .config/nextest.toml (a priority, a test group) matches a test: a test renamed
 # or moved into a shared binary would otherwise lose it without a word. Against the list nextest
 # gives for the binaries the tests just ran; nothing to check without nextest.
+# Each call it makes says how long it took: the I167 gate stopped this step with 0.5 CPU-s used
+# in 60 s and nothing said, waiting on something no log named (docs/flakes.md).
 test_filters() {
   if cargo nextest --version > /dev/null 2>&1; then
-    local state="$GATE_LANE_STATE_DIR/tests" fresh="" listing run=() built=() filter="" name
+    local state="$GATE_LANE_STATE_DIR/tests" fresh="" listing run=() built=() filter="" name began
     listing="$(mktemp)"
     mapfile -t run < <(awk -F'\t' '$3 == "run" {print $1}' "$state")
     if [ "${#run[@]}" -gt 0 ]; then
@@ -525,13 +530,23 @@ test_filters() {
         filter="${filter:+$filter | }package(=$name)"
       done
       fresh="$(mktemp)"
+      began="$EPOCHREALTIME"
       cargo nextest list "${built[@]}" --all-features -E "$filter" --message-format json > "$fresh"
+      echo "    cargo nextest list: $(seconds_since "$began") s"
     fi
     # Those that ran, as listed now; those reused, as listed when they last ran.
+    began="$EPOCHREALTIME"
     scripts/lane-reuse.py listing "$state" ${fresh:+"$fresh"} "$listing"
+    echo "    lane-reuse listing: $(seconds_since "$began") s"
+    began="$EPOCHREALTIME"
     scripts/check-test-filters.py "$listing"
+    echo "    check-test-filters: $(seconds_since "$began") s"
     # What ran was built only from what its key holds.
-    [ -z "$fresh" ] || scripts/lane-reuse.py depinfo "$state" "$fresh"
+    if [ -n "$fresh" ]; then
+      began="$EPOCHREALTIME"
+      scripts/lane-reuse.py depinfo "$state" "$fresh"
+      echo "    lane-reuse depinfo: $(seconds_since "$began") s"
+    fi
     rm -f "$listing" ${fresh:+"$fresh"}
   fi
 }

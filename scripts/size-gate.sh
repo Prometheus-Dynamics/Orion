@@ -54,6 +54,10 @@
 set -euo pipefail
 # Never incremental, whatever the caller set: the bytes measured are of a build made whole, as it ships.
 export CARGO_INCREMENTAL=0
+# The revision a build says (`ORION_REV`, docs/release.md), fixed: the commit changes with no
+# change to the source a key reads, and a key must make the same bytes. Forty zeros are as long
+# as a real one, so a size here is a stamped build's.
+export ORION_REV=0000000000000000000000000000000000000000
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Bytes. Each is what was measured when it was last set, and a small margin: 20-30 KB, rounded
@@ -64,7 +68,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6693000
+ORION_HOST=6694000
 CAPI_HOST=758000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
@@ -124,6 +128,10 @@ CAPI_HOST=758000
 # .eh_frame_hdr +768, .data +120, .relro_padding -1,352): 5,613,000 to 5,631,000.
 # liborion_c.so 753,544, +1,160 (the client's node handler hears HOST_NAME): 753,000 to
 # 758,000.
+# Raised at I167 for the source revision a build says, 2026-12-01 (docs/prs/I167.md): orion
+# for this machine 6,689,024 measured with ORION_REV at forty zeros, +80 over I162 (the
+# revision, its line in orion/version, the --version words): 6,693,000 to 6,694,000, granted,
+# at the 4,000 rule. aarch64 5,626,168 (+16) and liborion_c.so (+0) stay within theirs.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,

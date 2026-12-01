@@ -14,7 +14,8 @@
 //! - `orion/sessions`: who is connected, as what;
 //! - `orion/boards`: the other boards heard on the local network (`boards.rs`), where the
 //!   board is announced;
-//! - `orion/version`: this build, its interface revision and level, and a digest of its wire.
+//! - `orion/version`: this build, the source revision its builder stamped (`REV`), its
+//!   interface revision and level, and a digest of its wire.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -299,8 +300,9 @@ fn version_text() -> String {
         let _ = write!(digest, "{byte:02x}");
     }
     format!(
-        "version {}\nprotocol {}\ninterface_revision {}\ninterface_level {}\nkinds_sha256 {digest}\n",
+        "version {}\nrev {}\nprotocol {}\ninterface_revision {}\ninterface_level {}\nkinds_sha256 {digest}\n",
         env!("CARGO_PKG_VERSION"),
+        crate::REV,
         orion_wire::PROTOCOL_VERSION,
         orion_wire::INTERFACE_REVISION,
         orion_wire::INTERFACE_LEVEL,
