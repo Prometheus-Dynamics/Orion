@@ -139,6 +139,7 @@ name = "orion-device-topics"
 version = "1.0.1-dev"
 dependencies = [
  "orion-device-core",
+ "orion-device-firmware",
  "orion-msg-topics",
  "orion-wire",
 ]
@@ -289,7 +290,7 @@ dependencies = [
 [[package]]
 name = "shm-sample-time"
 version = "2.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=87e4f04b406b9efeedc4fe0455f937bc57f3580b#87e4f04b406b9efeedc4fe0455f937bc57f3580b"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=d90089c7e50256e9667255980b7bc8d495e2ad6f#d90089c7e50256e9667255980b7bc8d495e2ad6f"
 dependencies = [
  "libc",
  "serde",
