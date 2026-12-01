@@ -16,6 +16,7 @@ use orion_scratch::Scratch;
 use orion_stubs::Board;
 use orion_usable::Bound;
 use orion_web_tests::browser::browse;
+use orion_web_tests::page::{UNTIL, Waiting};
 
 fn client_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/client")
@@ -28,17 +29,14 @@ fn page(ws: std::net::SocketAddr) -> String {
         r#"<!doctype html><meta charset="utf-8"><title>orion web client history</title>
 <script type="module">
 const report = (what) => fetch("/done?" + what).catch(() => {{}});
-const until = async (done) => {{
-  for (let tries = 0; tries < 2000 && !done(); tries++) await new Promise((next) => setTimeout(next, 5));
-  if (!done()) throw new Error("it never happened");
-}};
+{until}
 const value = (sample) => Number(new DataView(sample.payload.buffer, sample.payload.byteOffset).getBigInt64(0, true));
 const write = (sample) => value(sample) + (sample.history ? "h" : "") + (sample.truncated ? "t" : "");
 // The board publishes one more, now, and has when this resolves.
 const publish = (n) => fetch("/publish?" + n);
 // Reads `n` samples, then nothing more for a while.
 const read = async (got, n) => {{
-  await until(() => got.length >= n);
+  await until(n + " samples", () => got.length >= n);
   await new Promise((next) => setTimeout(next, 300));
   return got.join(",");
 }};
@@ -58,7 +56,7 @@ try {{
     within.push(write(sample));
     if (value(sample) === 7) cursor = level.cursor();
   }}, {{ withinMs: 10000 }});
-  await until(() => within.length >= 9);
+  await until("nine from the last ten seconds", () => within.length >= 9);
   await publish(10);
   const first = await read(within, 10);
   level.close();
@@ -69,7 +67,7 @@ try {{
   const again = await Orion.connect(ws, "page");
   const after = [];
   const carried = await again.subscribe("tank.level", (sample) => after.push(write(sample)), {{ after: cursor }});
-  await until(() => after.length >= 3);
+  await until("three after the cursor", () => after.length >= 3);
   await publish(11);
   const second = await read(after, 4);
   carried.close();
@@ -112,7 +110,8 @@ try {{
 }} catch (error) {{
   report("error=" + encodeURIComponent(String(error && error.stack ? error.stack : error)));
 }}
-</script>"#
+</script>"#,
+        until = UNTIL
     )
 }
 
@@ -123,6 +122,7 @@ fn serve(
     page: String,
     client: String,
     report: mpsc::Sender<String>,
+    waiting: Waiting,
     publish: mpsc::Sender<(i64, mpsc::Sender<()>)>,
 ) {
     std::thread::spawn(move || {
@@ -144,6 +144,8 @@ fn serve(
                     let _ = publish.send((value, done));
                     let _ = published.recv_timeout(Duration::from_secs(10));
                 }
+                ("text/plain", String::from("ok"))
+            } else if waiting.heard(&path) {
                 ("text/plain", String::from("ok"))
             } else if path == "/orion.js" {
                 ("text/javascript", client.clone())
@@ -219,7 +221,15 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
     let url = format!("http://{}/", http.local_addr().expect("addr"));
     let client = std::fs::read_to_string(client_dir().join("dist/orion.js")).expect("the client");
     let (report, reported) = mpsc::channel();
-    serve(http, page(board.websocket()), client, report, publish);
+    let waiting = Waiting::default();
+    serve(
+        http,
+        page(board.websocket()),
+        client,
+        report,
+        waiting.clone(),
+        publish,
+    );
 
     let profile = Scratch::new("web-history");
     let Some(mut browser) = browse(&url, &profile) else {
@@ -229,7 +239,8 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
     // Ninety seconds the test could use, not of the clock (orion-usable).
     let result = Bound::new(Duration::from_secs(90)).recv(&reported);
     assert!(browser.end(), "a process of the browser outlived it");
-    let result = result.unwrap_or_else(|over| panic!("the page did not report: {over}"));
+    let result =
+        result.unwrap_or_else(|over| panic!("the page did not report: {over}; {}", waiting.said()));
     println!("the page reported: {result}");
 
     let history = |values: std::ops::RangeInclusive<i64>| {

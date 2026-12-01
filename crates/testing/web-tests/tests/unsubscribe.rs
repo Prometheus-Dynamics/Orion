@@ -15,6 +15,7 @@ use orion_scratch::Scratch;
 use orion_stubs::Board;
 use orion_usable::Bound;
 use orion_web_tests::browser::browse;
+use orion_web_tests::page::{UNTIL, Waiting};
 
 fn client_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/client")
@@ -27,10 +28,7 @@ fn page(ws: std::net::SocketAddr) -> String {
         r#"<!doctype html><meta charset="utf-8"><title>orion web client unsubscribe</title>
 <script type="module">
 const report = (what) => fetch("/done?" + what).catch(() => {{}});
-const until = async (done) => {{
-  for (let tries = 0; tries < 2000 && !done(); tries++) await new Promise((next) => setTimeout(next, 5));
-  if (!done()) throw new Error("it never happened");
-}};
+{until}
 const value = (sample) => Number(new DataView(sample.payload.buffer, sample.payload.byteOffset).getBigInt64(0, true));
 // What the publisher counts once it is `n`, or after a while, what it counts then.
 const count = async (n) => (await fetch("/count?" + n)).text();
@@ -46,7 +44,7 @@ try {{
   // A round trip on the session: answered after the comm core took what was sent before it.
   const sync = await orion.subscribe("sync.point", () => {{}});
   await fetch("/publish?5");
-  await until(() => got.includes(5));
+  await until("the sample 5", () => got.includes(5));
   const kept = await count(1);
   second.close();
   sync.close();
@@ -55,7 +53,8 @@ try {{
 }} catch (error) {{
   report("error=" + encodeURIComponent(String(error && error.stack ? error.stack : error)));
 }}
-</script>"#
+</script>"#,
+        until = UNTIL
     )
 }
 
@@ -72,6 +71,7 @@ fn serve(
     page: String,
     client: String,
     report: mpsc::Sender<String>,
+    waiting: Waiting,
     ask: mpsc::Sender<Ask>,
 ) {
     std::thread::spawn(move || {
@@ -100,6 +100,8 @@ fn serve(
             } else if let Some(count) = path.strip_prefix("/count?") {
                 let count = count.parse().unwrap_or(0);
                 ("text/plain", asked(&|answer| Ask::Count(count, answer)))
+            } else if waiting.heard(&path) {
+                ("text/plain", String::from("ok"))
             } else if path == "/orion.js" {
                 ("text/javascript", client.clone())
             } else if path == "/" {
@@ -168,7 +170,15 @@ fn two_subscriptions_of_one_page_to_one_topic_each_outlive_the_other_in_a_browse
     let url = format!("http://{}/", http.local_addr().expect("addr"));
     let client = std::fs::read_to_string(client_dir().join("dist/orion.js")).expect("the client");
     let (report, reported) = mpsc::channel();
-    serve(http, page(board.websocket()), client, report, asks);
+    let waiting = Waiting::default();
+    serve(
+        http,
+        page(board.websocket()),
+        client,
+        report,
+        waiting.clone(),
+        asks,
+    );
 
     let profile = Scratch::new("web-unsubscribe");
     let Some(mut browser) = browse(&url, &profile) else {
@@ -178,7 +188,8 @@ fn two_subscriptions_of_one_page_to_one_topic_each_outlive_the_other_in_a_browse
     // Ninety seconds the test could use, not of the clock (orion-usable).
     let result = Bound::new(Duration::from_secs(90)).recv(&reported);
     assert!(browser.end(), "a process of the browser outlived it");
-    let result = result.unwrap_or_else(|over| panic!("the page did not report: {over}"));
+    let result =
+        result.unwrap_or_else(|over| panic!("the page did not report: {over}; {}", waiting.said()));
     println!("the page reported: {result}");
     assert_eq!(result, "both=1&kept=1&got=5&none=0");
     stop.store(true, Ordering::Relaxed);

@@ -34,9 +34,14 @@ A step has up to three bounds, and a report that says which it passed:
 - SECONDS of fair-share time: a wide backstop. Each wall second counts min(1, CPUs / load1),
   the share of a CPU a runnable thread gets when the machine is shared (CPUs: this script's
   affinity; load1: /proc/loadavg), so at a load of 130 on 26 CPUs a step's bound is five times
-  its wall seconds. A step blocked waiting (a lock, the disk) is still stopped: its fair-share
-  seconds run whether it uses the CPU or not. A hard stop at ten times SECONDS of wall time
-  holds at any load.
+  its wall seconds. A step blocked waiting on a lock is still stopped: its fair-share seconds
+  run whether it uses the CPU or not. A hard stop at ten times SECONDS of wall time holds at
+  any load.
+
+A second in which a process under the step waits on the disk (state D) counts toward neither
+its stall nor its fair share: the step is starved of I/O, not stuck, on a disk others share
+(docs/flakes.md, I171). Only the hard stop bounds it then, and its report says how many seconds
+it waited so, and the disk's pressure (/proc/pressure/io, `some` and `full`, avg60).
 
 A step stopped at a bound says what it was: its fair-share and wall seconds, load1 when it
 started and when it was stopped, and each process under it with its state (R running, S
@@ -48,12 +53,16 @@ A step that ends says the CPU seconds it used, and load1 when it started and end
 TERM, INT or HUP to this script ends the step and every process under it the same way.
 
 `ORION_BOUND_LOADAVG` and `ORION_BOUND_CPUS` set where the load is read and the CPUs it is shared
-by: the self-test plants its own.
+by, and `ORION_BOUND_PRESSURE` where the disk's pressure is: the self-test plants its own.
+`ORION_BOUND_STATES`, a file, is read as the state of every process under the step, in place
+of each one's own: the self-test's stand-in for a process waiting on the disk.
 
 `--self-test` plants a sleeper, a process that ignores TERM, an orphan that holds the output,
 a stop from outside, a step that leaves a file in its TMPDIR, a stalled step, one stalled waiting
 for a file lock (its report names the file), a slow one, one
-past its fair-share bound, one given longer under load, one at its hard stop, and checks each ends within its bound with nothing left running, named as it ended.
+past its fair-share bound, one given longer under load, one at its hard stop, one waiting on the
+disk past its stall and fair-share bounds, and one waiting on the disk until its hard stop, and
+checks each ends within its bound with nothing left running, named as it ended.
 """
 
 import ctypes
@@ -77,6 +86,8 @@ MOVING = 0.1
 HARD = 10
 LOADAVG = os.environ.get("ORION_BOUND_LOADAVG", "/proc/loadavg")
 CPUS = int(os.environ.get("ORION_BOUND_CPUS") or len(os.sched_getaffinity(0)))
+PRESSURE = os.environ.get("ORION_BOUND_PRESSURE", "/proc/pressure/io")
+STATES = os.environ.get("ORION_BOUND_STATES")
 
 
 class Bound(Exception):
@@ -90,6 +101,8 @@ class Watch:
         self.cpu, self.stall, self.bound = cpu, stall, bound
         self.used = 0.0
         self.fair = 0.0
+        # Seconds a process under the step waited on the disk: neither stalled nor fair-share.
+        self.disk = 0.0
         self.passed = None
 
 
@@ -100,6 +113,32 @@ def load1():
             return float(file.read().split()[0])
     except (OSError, IndexError, ValueError):
         return None
+
+
+def pressure():
+    """The disk's pressure as `some X% full Y%` (avg60), or `unknown` when it cannot be read."""
+    said = {}
+    try:
+        with open(PRESSURE) as file:
+            for line in file:
+                kind, *fields = line.split()
+                said[kind] = dict(field.split("=", 1) for field in fields).get("avg60")
+    except (OSError, ValueError):
+        pass
+    if said.get("some") is None:
+        return "unknown"
+    return f"some {said['some']}% full {said.get('full', '?')}% (avg60)"
+
+
+def on_disk(root):
+    """Whether a process under ROOT waits on the disk (state D) now."""
+    if STATES is not None:
+        return read(STATES).strip().startswith("D")
+    for pid in under(root):
+        stat = read(f"/proc/{pid}/stat")
+        if ")" in stat and stat[stat.rfind(")") + 2 :].startswith("D"):
+            return True
+    return False
 
 
 def share(load):
@@ -236,7 +275,12 @@ def watch(state, done):
     while not done.wait(SAMPLE):
         state.used = max(state.used, tree_cpu(me))
         now = time.monotonic()
-        state.fair += (now - last) * share(load1())
+        if on_disk(me):
+            # Starved of I/O, not stuck: the hard stop alone bounds it.
+            state.disk += now - last
+            moved_at, moved_from = now, state.used
+        else:
+            state.fair += (now - last) * share(load1())
         last = now
         if state.used - moved_from >= MOVING:
             moved_at, moved_from = now, state.used
@@ -463,6 +507,8 @@ def run(bound, label, command, cpu=None, stall=None):
             drain()
             print(f"    {label}: {used:.1f} CPU-s", flush=True)
             print(f"    {label}: load1 {load_start} at start, {load1()} at end, on {CPUS} CPUs", flush=True)
+            if state.disk > 0:
+                print(f"    {label}: {state.disk:.0f} s waiting on the disk; its pressure {pressure()}", flush=True)
             if left:
                 print(f"    {label}: ended, but left these running (now ended):", flush=True)
                 for pid, line in left:
@@ -506,6 +552,11 @@ def run(bound, label, command, cpu=None, stall=None):
                 f" {group_cpu:.1f} CPU-s",
                 flush=True,
             )
+            print(
+                f"    {label}: {state.disk:.0f} s of it waiting on the disk, counted neither stalled"
+                f" nor toward its fair share; the disk's pressure {pressure()}",
+                flush=True,
+            )
             print(f"    {label}: when it was stopped, under it (pid, state, waiting in, CPU, age, command):", flush=True)
             for line in seen or ["      nothing: it had ended"]:
                 print(line, flush=True)
@@ -537,6 +588,14 @@ def self_test():
         return path
 
     env = dict(os.environ, ORION_BOUND_GRACE="1", ORION_BOUND_CPUS="4", ORION_BOUND_LOADAVG=load_file(0))
+    # The disk's pressure, planted; and for the cases on the disk, a state of D for each process
+    # under the step, in place of the kernel's: a stand-in for a step blocked in an fsync.
+    with open(os.path.join(planted, "pressure"), "w") as file:
+        file.write("some avg10=1.00 avg60=17.37 avg300=1.00 total=1\nfull avg10=1.00 avg60=6.70 avg300=1.00 total=1\n")
+    with open(os.path.join(planted, "states"), "w") as file:
+        file.write("D\n")
+    env["ORION_BOUND_PRESSURE"] = os.path.join(planted, "pressure")
+    on_the_disk = {"waiting on the disk", "on the disk until its hard stop"}
     # On four CPUs: at 16 a second counts a quarter; at 4000, a thousandth, so only the hard stop ends it.
     loads = {"given longer under load": 16, "at its hard stop": 4000}
     me = [sys.executable, os.path.abspath(__file__)]
@@ -624,6 +683,23 @@ def self_test():
             14,
             f" s {marker}-hard",
         ),
+        # Using no CPU for four seconds, past a stall bound of one, and past a fair-share bound of
+        # one at no load: but on the disk all the while, so it ends as it would, and says so.
+        "waiting on the disk": (
+            "1 --cpu 100 --stall 1",
+            f"exec -a {marker}-disk sleep 4",
+            0,
+            10,
+            "s waiting on the disk; its pressure some 17.37% full 6.70% (avg60)",
+        ),
+        # On the disk for ever: the hard stop still ends it, and the report says the disk's part.
+        "on the disk until its hard stop": (
+            "1 --cpu 100 --stall 1",
+            f"exec -a {marker}-disk-hard sleep 1000",
+            124,
+            14,
+            "of it waiting on the disk, counted neither stalled nor toward its fair share; the disk's pressure some 17.37%",
+        ),
         # A step that ends says what it used.
         "says what it used": (20, "exit 0", 0, 10, " CPU-s"),
     }
@@ -640,6 +716,8 @@ def self_test():
         "past its fair-share bound": f"{marker}-starved",
         "given longer under load": f"{marker}-loaded",
         "at its hard stop": f"{marker}-hard",
+        "waiting on the disk": f"{marker}-disk",
+        "on the disk until its hard stop": f"{marker}-disk-hard",
     }
     results, failures = {}, []
 
@@ -688,7 +766,11 @@ def self_test():
             me + str(bound).split(" ", 1)[:1] + [name] + str(bound).split()[1:] + ["--", "bash", "-c", script],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            env=dict(env, ORION_BOUND_LOADAVG=load_file(loads[name])) if name in loads else env,
+            env=dict(
+                env,
+                **({"ORION_BOUND_LOADAVG": load_file(loads[name])} if name in loads else {}),
+                **({"ORION_BOUND_STATES": os.path.join(planted, "states")} if name in on_the_disk else {}),
+            ),
         )
         if name in starts:
             waited = time.monotonic() + 30

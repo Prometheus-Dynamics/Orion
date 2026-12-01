@@ -16,6 +16,7 @@ use orion_scratch::Scratch;
 use orion_stubs::Board;
 use orion_usable::Bound;
 use orion_web_tests::browser::browse;
+use orion_web_tests::page::{UNTIL, Waiting};
 use sha2::{Digest, Sha256};
 
 fn client_dir() -> PathBuf {
@@ -29,10 +30,7 @@ fn page(ws: std::net::SocketAddr) -> String {
 <script type="module">
 import {{ Orion, FieldType, Status, Outcome, Refused, TimedOut, crc32c }} from "/orion.js";
 const report = (what) => fetch("/done?" + what).catch(() => {{}});
-const until = async (done) => {{
-  for (let tries = 0; tries < 2000 && !done(); tries++) await new Promise((next) => setTimeout(next, 5));
-  if (!done()) throw new Error("it never happened");
-}};
+{until}
 try {{
   // The checksum, against the standard's own example.
   const check = crc32c(new TextEncoder().encode("123456789")).toString(16);
@@ -45,7 +43,7 @@ try {{
     const litres = new DataView(sample.payload.buffer, sample.payload.byteOffset).getFloat64(0, true);
     seen.push([sample.field, sample.time, litres]);
   }});
-  await until(() => seen.length >= 3 && level.declaration !== null);
+  await until("three samples and the declaration", () => seen.length >= 3 && level.declaration !== null);
   const field = level.declaration.fields[0];
   const declared = [level.declaration.name, field.name, field.type, field.unit, level.declaration.history].join(":");
   // In order, each a step after the one before, with the time it was published under.
@@ -60,7 +58,7 @@ try {{
     history: 16,
     maxPayload: 8,
   }});
-  await until(() => clicks.subscribers >= 1);
+  await until("a subscriber to page.clicks", () => clicks.subscribers >= 1);
   for (let count = 1; count <= 3; count++) {{
     const payload = new Uint8Array(8);
     new DataView(payload.buffer).setBigInt64(0, BigInt(count * 100), true);
@@ -129,12 +127,19 @@ try {{
 }} catch (error) {{
   report("error=" + encodeURIComponent(String(error && error.stack ? error.stack : error)));
 }}
-</script>"#
+</script>"#,
+        until = UNTIL
     )
 }
 
 /// Serves the page and the client it imports, and takes the page's report.
-fn serve(listener: TcpListener, page: String, client: String, report: mpsc::Sender<String>) {
+fn serve(
+    listener: TcpListener,
+    page: String,
+    client: String,
+    report: mpsc::Sender<String>,
+    waiting: Waiting,
+) {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
@@ -147,6 +152,8 @@ fn serve(listener: TcpListener, page: String, client: String, report: mpsc::Send
             let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
             let (kind, body) = if let Some(query) = path.strip_prefix("/done?") {
                 let _ = report.send(query.to_owned());
+                ("text/plain", String::from("ok"))
+            } else if waiting.heard(&path) {
                 ("text/plain", String::from("ok"))
             } else if path == "/orion.js" {
                 ("text/javascript", client.clone())
@@ -308,7 +315,14 @@ fn the_web_client_subscribes_publishes_and_runs_actions_in_a_browser() {
     let url = format!("http://{}/", http.local_addr().expect("addr"));
     let client = std::fs::read_to_string(client_dir().join("dist/orion.js")).expect("the client");
     let (report, reported) = mpsc::channel();
-    serve(http, page(board.websocket()), client, report);
+    let waiting = Waiting::default();
+    serve(
+        http,
+        page(board.websocket()),
+        client,
+        report,
+        waiting.clone(),
+    );
 
     let profile = Scratch::new("web-client");
     let Some(mut browser) = browse(&url, &profile) else {
@@ -340,7 +354,8 @@ fn the_web_client_subscribes_publishes_and_runs_actions_in_a_browser() {
     if let Some(over) = ended {
         println!("the board stopped reading the page's samples: {over}");
     }
-    let result = result.unwrap_or_else(|over| panic!("the page did not report: {over}"));
+    let result =
+        result.unwrap_or_else(|over| panic!("the page did not report: {over}; {}", waiting.said()));
     println!("the page reported: {result}");
 
     assert_eq!(

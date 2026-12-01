@@ -874,6 +874,12 @@ what to change.
   `orion_host_name`, `orion_set_host_name`; in the browser client, `HOST_NAME_LEVEL`,
   `HostNameNow`, `Orion.hostName`, `Orion.setHostName`. `orion name show` asks with the call
   instead of reading `orion/state` (**Change**); `orion/state` still says the line.
+- **I171.** The shm crates are pinned at 87e4f04b. Their sources are the same as at 07d6f06b.
+  No interface changes; no wire changes; level 11. The browser tests' pages wait with
+  `orion_web_tests::page::UNTIL` and `Waiting` (tests, not an interface). A gate step's
+  seconds waiting on the disk count toward neither its stall nor its fair share
+  (`scripts/bounded.py`, `ORION_BOUND_PRESSURE`, `ORION_BOUND_STATES`; tooling, not an
+  interface).
 
 ## Builds
 
