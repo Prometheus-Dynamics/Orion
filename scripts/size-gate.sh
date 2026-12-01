@@ -158,6 +158,13 @@ CAPI_HOST=753000
 # Orion for a board at I100, gap 6: 5,573,144 bytes, +30,440 over I99 after a cut of 6,344;
 # the limit raised from 5,550,000 to 5,590,000 for gap 6, I95 and gap 5, with a margin. Gap 4
 # brings its own raise (docs/prs/I100.md).
+# Orion for a board at I164 (the shm pins moved to 07d6f06b, their source byte for byte the
+# same): 5,591,848, +5,504 over I161's 5,586,344, measured again fresh to the same bytes. Only
+# 824 of it is in sections (.text +896, .gcc_except_table +832, .eh_frame +408, .eh_frame_hdr
+# +96, .relro_padding -1,408); the other 4,680 is the segments' alignment in the file. The rev
+# is in the crates' identity, as at I88, and the link came out differently: orion for this
+# machine went 848 smaller. The limit raised from 5,591,000 to 5,596,000, 4,152 above the
+# measurement, by the 4,000-byte rule above.
 # Ruled by the user, 2026-11-23: the separate orion-recovery binary is kept. It stays built and
 # its tests stay in the gate; nothing is cut from it and it is not built with abort. Its size
 # for a board is held to its limit by `--release` (I93), which a release must pass
@@ -174,7 +181,7 @@ CAPI_HOST=753000
 # change to code it shares with orion. It is still built and held to its limit here on every
 # change for this machine, its tests run in the gate, and a release measures it for a board.
 BOARDS=(
-    "aarch64-unknown-linux-musl     2770000          5591000   every     release"
+    "aarch64-unknown-linux-musl     2770000          5596000   every     release"
     "armv7-unknown-linux-musleabihf 2810000          5350000   release"
     "riscv64gc-unknown-linux-musl   3040000          5690000   release"
 )

@@ -838,6 +838,9 @@ what to change.
   `WorkloadPut.stopped`, `WorkloadState::Stopped`, `Feature::StoppedWorkload`;
   `Workloads::put_stopped`, `stop`, `start` (**Add**); the facade's `workloads` feature takes
   `records` (**Change**). `orion workload put --stopped`, `stop`, `start` (**Add**).
+- **I164.** The shm crates are pinned at 07d6f06b. Their sources are the same as at 75c8d529.
+  `orion` for a board's limit is 5,596,000 (the link came out 5,504 bytes larger). No
+  interface changes; no wire changes; level 10.
 
 ## Builds
 
