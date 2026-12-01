@@ -168,6 +168,8 @@ pub struct Topics {
     /// Whether something here carries other nodes' topics across. Without it, a subscription
     /// to one is refused.
     carries_remote: bool,
+    /// Each session's watches on the names under a prefix (`names`).
+    pub(crate) prefixes: Vec<(SessionId, String)>,
 }
 
 impl std::fmt::Debug for Topics {
@@ -189,6 +191,7 @@ impl Topics {
             watchers: Vec::new(),
             offboard_bell: None,
             carries_remote: false,
+            prefixes: Vec::new(),
         }
     }
 

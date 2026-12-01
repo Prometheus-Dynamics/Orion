@@ -21,8 +21,8 @@ use orion_msg_session::{
 };
 use orion_msg_topics::{
     BatchSample, Bell, BufferInfo, BufferOffer, Declare, Demand, Field, FieldType, Holds, Open,
-    Opened, Sample as TopicSample, SampleBatch, SampleFlags, Subscribe, TopicState, TopicStatus,
-    TopicWithdraw, Unsubscribe,
+    Opened, Sample as TopicSample, SampleBatch, SampleFlags, Subscribe, TopicAnnounce, TopicState,
+    TopicStatus, TopicWatch, TopicWithdraw, Unsubscribe,
 };
 use orion_msg_workloads::{
     ExecutorAsk, ExecutorInventory, ExecutorKill, ExecutorOffer, ExecutorReport, ExecutorStart,
@@ -545,6 +545,20 @@ fn topics(out: &mut Vec<Sample>) {
         }
     );
     sample!(out, TopicWithdraw { handle: 2 });
+    sample!(
+        out,
+        TopicWatch {
+            prefix: "arm.",
+            end: false
+        }
+    );
+    sample!(
+        out,
+        TopicAnnounce {
+            name: "arm.left",
+            present: true
+        }
+    );
 }
 
 fn workloads(out: &mut Vec<Sample>) {

@@ -271,5 +271,7 @@ decided.
    the load averages and each temperature sensor (up to 8), each a field.
 6. **The discovery list for a client: closed.** `boards()` and `orion node boards`, watched
    by `orion.boards`. It lists what is heard; enrolling a board from it is not built.
-7. **A subscription to every topic under a prefix.** A program lists the resources and
-   subscribes to each topic, and must do so again when one appears.
+7. **A subscription to every topic under a prefix: closed.** `topics.watch(prefix)` and
+   `orion.watch(prefix)` name each topic of this board under the prefix as it comes and goes,
+   subscribe to it, and give its samples with its name, through one wait. Not yet from C or
+   the browser, and not for another node's topics.

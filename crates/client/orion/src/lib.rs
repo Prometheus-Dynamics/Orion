@@ -66,8 +66,8 @@ pub mod topics {
     pub use orion_msg_topics::{Field, FieldType, OnSubscribe};
     pub use orion_topics::RingReader;
     pub use orion_topics::{
-        Back, Cursor, HISTORY, Holding, Publisher, Status, Subscriber, TRUNCATED, TopicDecl,
-        TopicError, Topics,
+        Back, Cursor, HISTORY, Holding, MAX_UNDER, Publisher, Status, Subscriber, TRUNCATED,
+        TopicDecl, TopicError, Topics, TopicsUnder, Under,
     };
     #[cfg(target_os = "linux")]
     pub use shm_ring::Ring;

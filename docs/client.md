@@ -336,6 +336,18 @@ a timer and the session is kept up while the program sleeps.
 A `Subscriber` dropped ends its subscription (`Unsubscribe`), unless another subscriber of the
 same session holds the same topic: the comm core keeps one subscription a session.
 
+Every topic under a prefix: `topics.watch("arm.")` or `orion.watch("arm.")` gives a
+`TopicsUnder`. Its `next()` gives `Under::Appeared(name)` when a topic under the prefix is
+there or declared, `Under::Gone(name)` when its publisher goes (and `Appeared` again when one
+declares it again), and `Under::Sample(name, sample)` or `Under::Lost(name, n)` for each topic
+in turn; `wait(for)` is one wait for all of them. Each named topic is subscribed to as it is
+named, so on the board it is read from its ring. `names()` lists them, and at most
+`MAX_UNDER` (256) are kept: one more is left out and `truncated()` says so. After a reconnect
+the watch asks again by itself the first time it is used, and nothing is named twice. Dropping it ends the watch and
+its subscriptions. A node below level 9 is not asked (`ClientError::Level`). Only this board's
+topics: not another node's, not history, and not yet from C or the browser. A program that
+never watches links none of it.
+
 ## Buffer topics
 
 `orion-buffers`, for frames. A frame is too large to copy into a ring, so a buffer topic's

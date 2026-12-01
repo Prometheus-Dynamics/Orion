@@ -125,6 +125,8 @@ kinds! {
         TOPIC_STATE = 0x4A,
         TOPIC_HOLDS = 0x4B,
         TOPIC_WITHDRAW = 0x4C,
+        TOPIC_WATCH = 0x4D,
+        TOPIC_ANNOUNCE = 0x4E,
     }
     Workloads {
         WORKLOAD_PUT = 0x50,

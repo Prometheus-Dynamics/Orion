@@ -105,6 +105,8 @@ decoders! {
     TOPIC_STATE => topics::TopicState,
     TOPIC_HOLDS => topics::Holds,
     TOPIC_WITHDRAW => topics::TopicWithdraw,
+    TOPIC_WATCH => topics::TopicWatch,
+    TOPIC_ANNOUNCE => topics::TopicAnnounce,
     WORKLOAD_PUT => workloads::WorkloadPut,
     WORKLOAD_REMOVE => workloads::WorkloadRemove,
     WORKLOAD_STATUS => workloads::WorkloadStatus,

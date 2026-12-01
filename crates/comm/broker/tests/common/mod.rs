@@ -73,6 +73,10 @@ pub enum Event {
         error: Option<Error>,
         detail: String,
     },
+    Announce {
+        name: String,
+        present: bool,
+    },
     Other(u8),
     Closed,
 }
@@ -189,6 +193,13 @@ impl Client {
                     request_seq: refusal.request_seq,
                     error: refusal.error(),
                     detail: refusal.detail.to_owned(),
+                }
+            }
+            kind::TOPIC_ANNOUNCE => {
+                let announce = orion_msg_topics::TopicAnnounce::decode(payload).expect("announce");
+                Event::Announce {
+                    name: announce.name.to_owned(),
+                    present: announce.present,
                 }
             }
             other => Event::Other(other),

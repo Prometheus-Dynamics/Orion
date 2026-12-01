@@ -6,5 +6,7 @@ mod common;
 
 #[path = "broker.rs"]
 mod broker;
+#[path = "names.rs"]
+mod names;
 #[path = "processes.rs"]
 mod processes;

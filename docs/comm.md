@@ -137,6 +137,7 @@ programs, and the broker handles no request until someone connects, subscribes o
 | `Subscribe` before the topic exists | Answers `TopicState: Waiting`. The declaration and `Opened` follow when someone declares it |
 | `Unsubscribe`, or the subscriber's connection closing | Tells the publisher to drop that doorbell, and the new count |
 | `Open` | A read end without subscribing, for a look. The write end again, for the publisher only |
+| `TopicWatch { prefix, end }` | Starts or ends the session's watch on a prefix, let through as opening the prefix. Starting it sends `TopicAnnounce { name, present: true }` for each topic of this board under the prefix that has a ring and a publisher (or is the comm core's own); then `TopicState: Live` naming the request. After that, a topic under it that is declared is announced `present`, and one whose publisher goes is announced not. A session watching two prefixes of one name is told once. Ending a watch it does not have is `not found` |
 | `TopicWithdraw` | From the topic's publisher only (anyone else is `not found`): ends its topic while its session goes on. Subscribers are told `PublisherGone`, as when the session ends, and the publisher is answered with the same `TopicState` |
 
 - **Start order does not matter.** A subscriber that comes first waits and is given the ring when
@@ -153,6 +154,10 @@ programs, and the broker handles no request until someone connects, subscribes o
   to is removed, and its memory with it.
 - **Who may**: by default programs on the board, other nodes and devices declare; programs on the
   board, other nodes and operators subscribe.
+- **A watch is names only.** It subscribes to nothing: a program that wants a named topic's
+  samples subscribes to it, under the same check as any subscribe, so rings, history and slow
+  readers are as for any subscriber. One session has one subscription to a topic however many
+  of its subscribers ask: subscribing again replaces it, and `Unsubscribe` ends it.
 - **A program that cannot map shared memory** is answered `shared_memory: false` and still counts
   as a subscriber. `orion-broker-proxy` carries its samples.
 

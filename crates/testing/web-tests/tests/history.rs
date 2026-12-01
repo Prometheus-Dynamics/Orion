@@ -88,7 +88,7 @@ try {{
   counted.close();
 
   // A board too old to know history is not asked; a subscriber that asks for none still is.
-  const level8 = again.level;
+  const readLevel = again.level;
   again.level = HISTORY_LEVEL - 1;
   let older = "asked";
   try {{
@@ -101,7 +101,7 @@ try {{
   again.close();
 
   await report([
-    "level=" + level8,
+    "level=" + readLevel,
     "within=" + first,
     "cursor=" + cursor.time + ":" + cursor.n + ":" + (cursor.boot !== 0n),
     "after=" + second,
@@ -241,7 +241,7 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
     assert_eq!(
         result,
         [
-            "level=8".to_owned(),
+            "level=9".to_owned(),
             format!("within={},10", history(1..=9)),
             format!("cursor={tie}:2:true"),
             format!("after={},11", history(8..=10)),

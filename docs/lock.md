@@ -824,6 +824,9 @@ what to change.
   no other subscriber of the session holds the topic (**Change**: before, a dropped
   subscriber stayed subscribed, and `restore` subscribed it again). No interface changes; no
   wire changes; level 8.
+- **I157.** A watch on a prefix (**Add**, level 9, `INTERFACE_LEVEL` 9): `TopicWatch`
+  (`0x4D`) and `TopicAnnounce` (`0x4E`), `Feature::TopicWatch`; `Topics::watch`,
+  `Orion::watch`, `TopicsUnder`, `Under`, `MAX_UNDER` (**Add**).
 
 ## Builds
 

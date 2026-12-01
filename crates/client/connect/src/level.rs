@@ -41,11 +41,13 @@ pub enum Feature {
     /// A subscriber that asks for what was published before it subscribed, or carries on from
     /// a cursor.
     History,
+    /// The names of the topics under a prefix, as they are declared and go.
+    TopicWatch,
 }
 
 impl Feature {
     /// Every feature, for tables and tests.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::SubscribeFromLatest,
         Self::Shell,
         Self::SignedLink,
@@ -57,6 +59,7 @@ impl Feature {
         Self::KeptRuns,
         Self::BasedOn,
         Self::History,
+        Self::TopicWatch,
     ];
 
     /// The lowest level that has it.
@@ -74,6 +77,7 @@ impl Feature {
             Self::KeptRuns => 6,
             Self::BasedOn => 7,
             Self::History => 8,
+            Self::TopicWatch => 9,
         }
     }
 
@@ -92,6 +96,7 @@ impl Feature {
             Self::KeptRuns => "a detached run kept while its program reconnects",
             Self::BasedOn => "a write based on a version of the record",
             Self::History => "a subscriber sent what was published before it",
+            Self::TopicWatch => "the names of the topics under a prefix",
         }
     }
 }

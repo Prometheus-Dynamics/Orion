@@ -5,8 +5,8 @@ use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
 use orion_msg_topics::{
-    Bell, Declare, Demand, Open, Opened, Subscribe, TopicState, TopicStatus, TopicWithdraw,
-    Unsubscribe,
+    Bell, Declare, Demand, Open, Opened, Subscribe, TopicState, TopicStatus, TopicWatch,
+    TopicWithdraw, Unsubscribe,
 };
 use orion_server::{
     Checked, Cx, Delivery, Error, Incoming, Policy, Service, SessionId, Sessions, What,
@@ -44,7 +44,7 @@ impl Broker {
 fn asked_name<'a>(frame: &FrameView<'a>) -> Result<&'a str, Error> {
     let payload = frame.payload();
     match frame.kind() {
-        kind::TOPIC_DECLARE => Ok(body::take::<&str>(payload)?.0),
+        kind::TOPIC_DECLARE | kind::TOPIC_WATCH => Ok(body::take::<&str>(payload)?.0),
         kind::TOPIC_OPEN | kind::TOPIC_SUBSCRIBE => {
             let (_node, rest) = body::take::<Option<&str>>(payload)?;
             Ok(body::take::<&str>(rest)?.0)
@@ -61,6 +61,7 @@ impl Service for Broker {
             kind::TOPIC_SUBSCRIBE,
             kind::TOPIC_UNSUBSCRIBE,
             kind::TOPIC_WITHDRAW,
+            kind::TOPIC_WATCH,
         ]
     }
 
@@ -95,6 +96,10 @@ impl Service for Broker {
                 let marks = incoming.take_fd(2);
                 self::subscribe(topics, cx, &subscribe, bell, marks)
             }
+            kind::TOPIC_WATCH => {
+                let watch: TopicWatch<'_> = incoming.body()?;
+                crate::names::watch(topics, cx, &watch)
+            }
             kind::TOPIC_WITHDRAW => {
                 let withdraw: TopicWithdraw = incoming.body()?;
                 let id = TopicId(withdraw.handle);
@@ -124,11 +129,13 @@ impl Service for Broker {
             };
             if topic.publisher == Some(session) {
                 publisher_gone(topic, sessions);
+                crate::names::announce(topics, sessions, id, false);
             }
             if leave(topics, sessions, id, session).is_err() {
                 topics.remove_if_unused(id);
             }
         }
+        crate::names::closed(topics, session);
     }
 
     fn quiet(&mut self, _session: SessionId, _quiet_ms: u64, _sessions: &mut Sessions) {}
@@ -299,6 +306,7 @@ fn withdraw(topics: &mut Topics, cx: &mut Cx<'_>, id: TopicId) -> Result<(), Err
         return Err(Error::NotFound);
     }
     publisher_gone(topic, cx.sessions());
+    crate::names::announce(topics, cx.sessions(), id, false);
     cx.reply(&TopicState {
         request_seq: cx.request_seq(),
         handle: id.0,
@@ -372,6 +380,9 @@ fn declare(
         }
     }
     let topic = topics.get_mut(id).ok_or(Error::NotFound)?;
+    // Named to watches only when it was not published a moment ago: one declared twice by its
+    // publisher is not named twice.
+    let new = topic.publisher.is_none();
     topic.declare.clear();
     topic.declare.extend_from_slice(raw);
     topic.publisher = Some(from);
@@ -410,6 +421,9 @@ fn declare(
         tell_publisher(sessions, from, shared, id, count, subscription);
     }
     topics.tell(id, |watcher, topic| watcher.declared(topic, sessions));
+    if new {
+        crate::names::announce(topics, sessions, id, true);
+    }
     Ok(())
 }
 

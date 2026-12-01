@@ -375,10 +375,29 @@ impl Sessions {
         fds: impl IntoIterator<Item = OwnedFd>,
         delivery: Delivery,
     ) -> Result<(), Error> {
+        // Only the encoding is of `B`: the rest is one copy, not one for each kind of body.
+        self.send_encoded(
+            session,
+            B::KIND,
+            &|out: &mut [u8]| encode_fields(body, out),
+            fds,
+            delivery,
+        )
+    }
+
+    /// Encodes a body with `encode` into the session's buffer, and sends it.
+    fn send_encoded(
+        &mut self,
+        session: SessionId,
+        kind: u8,
+        encode: &dyn Fn(&mut [u8]) -> Result<usize, Error>,
+        fds: impl IntoIterator<Item = OwnedFd>,
+        delivery: Delivery,
+    ) -> Result<(), Error> {
         let mut payload = std::mem::take(&mut self.payload);
         payload.resize(self.limits.max_frame as usize, 0);
-        let sent = encode_fields(body, &mut payload)
-            .and_then(|len| self.send_frame(session, B::KIND, &payload[..len], fds, delivery));
+        let sent = encode(&mut payload)
+            .and_then(|len| self.send_frame(session, kind, &payload[..len], fds, delivery));
         self.payload = payload;
         sent
     }

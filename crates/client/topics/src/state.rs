@@ -137,6 +137,11 @@ fn identity(fd: &OwnedFd) -> Option<(u64, u64)> {
 pub(crate) struct State {
     publishers: Vec<Option<PublisherState>>,
     subscribers: Vec<Option<SubscriberState>>,
+    /// The `seq` of the last request answered with a `TopicState`: a watch's answer.
+    pub(crate) answered: u16,
+    /// The session's watches, once it has one: kept as `Any`, so that a program that never
+    /// watches links none of their code.
+    pub(crate) watches: Option<std::rc::Rc<dyn std::any::Any>>,
     /// The declaration that came just before the ring it describes.
     declaration: Vec<u8>,
     /// What this program sleeps on: one doorbell for every topic it subscribes to.
@@ -426,6 +431,7 @@ impl Handler for State {
             kind::TOPIC_OPENED => self.opened(&frame.body()?, cx)?,
             kind::TOPIC_STATE => {
                 let state: TopicState = frame.body()?;
+                self.answered = state.request_seq;
                 // The answer to a withdrawal.
                 if state.request_seq != 0
                     && let Some(publisher) = self

@@ -328,6 +328,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I155](docs/prs/I155.md) The shm crates at 75c8d529, and one revision of them checked (wave 19; needs I154)
 - [x] [I156](docs/prs/I156.md) One number for "something changed": the board's records revision (wave 19; needs I155)
 - [x] [I158](docs/prs/I158.md) A dropped subscriber ends its subscription (wave 19; needs I156)
+- [ ] [I157](docs/prs/I157.md) A subscription to every topic under a prefix (wave 19; needs I158)
 - [x] [I98](docs/prs/I98.md) Files in a root work under node logic's unit: it no longer has openat2 refused, and a sandbox that refuses it is named (wave 19; needs I97)
 - [x] [I97](docs/prs/I97.md) A write may say which version it is based on, and is refused if the record was written since (wave 19; needs I96)
 - [x] [I96](docs/prs/I96.md) A note for porting a program from dev to next (wave 19; needs I94)

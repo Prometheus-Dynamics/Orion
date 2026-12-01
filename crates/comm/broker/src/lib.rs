@@ -30,6 +30,7 @@
 
 mod boot;
 mod local;
+mod names;
 mod service;
 mod topics;
 

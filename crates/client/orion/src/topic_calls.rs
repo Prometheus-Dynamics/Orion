@@ -59,6 +59,17 @@ impl Orion {
         Ok(self.topics.subscribe_back(topic, &[], back)?)
     }
 
+    /// Watches every topic of this board whose name starts with `prefix`, now and as they
+    /// come and go, each subscribed to as it is named: see [`topics::TopicsUnder`].
+    ///
+    /// # Errors
+    ///
+    /// On a node below level 9, `ClientError::Level`, and nothing is sent. If the comm core
+    /// refuses.
+    pub fn watch(&self, prefix: &str) -> Result<topics::TopicsUnder, Error> {
+        Ok(self.topics.watch(prefix)?)
+    }
+
     /// As [`Orion::subscribe`], with a request that goes to the publisher unread: what this
     /// subscriber would like of it.
     ///

@@ -440,9 +440,26 @@ impl Session {
         body: &B,
         fds: &[BorrowedFd<'_>],
     ) -> Result<u16, ClientError> {
+        // Only the encoding is of `B`: the rest is one copy, not one for each kind of body.
+        self.send_encoded(
+            B::KIND,
+            &|out: &mut [u8]| orion_wire::body::encode_fields(body, out),
+            fds,
+        )
+    }
+
+    /// Encodes a body with `encode` after a header of `kind`, and sends it.
+    fn send_encoded(
+        &mut self,
+        kind: u8,
+        encode: &dyn Fn(&mut [u8]) -> Result<usize, orion_wire::types::Error>,
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<u16, ClientError> {
         self.seq = self.seq.wrapping_add(1);
         let limit = (self.welcomed.max_frame as usize).min(self.outbox.len());
-        let len = encode_body(body, self.seq, &mut self.outbox[..limit])
+        let out = &mut self.outbox[..limit];
+        let used = encode(frame::payload_area(out)).map_err(|_| ClientError::TooLarge)?;
+        let len = frame::encode_in_place(frame::FrameHeader::new(kind, self.seq), used, out)
             .map_err(|_| ClientError::TooLarge)?;
         self.transport.send(&self.outbox[..len], fds)?;
         Ok(self.seq)

@@ -225,3 +225,39 @@ fn a_level_7_board_is_never_asked_for_history() {
         .subscribe_back("tank.level", &Back::default())
         .expect("plain");
 }
+
+/// A board one level below watches: a watch on a prefix is not sent to it, saying it needs
+/// level 9, and the session goes on, subscribing to topics one by one as ever.
+#[test]
+fn a_level_8_board_is_never_asked_to_watch_a_prefix() {
+    let dir = orion_scratch::Scratch::new("older-level-8");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 8,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    let error = orion.watch("tank.").expect_err("not sent");
+    let level = |error: &ClientError| {
+        matches!(
+            error,
+            ClientError::Level {
+                feature: Feature::TopicWatch,
+                needs: 9,
+                node: 8
+            }
+        )
+    };
+    let refused = match &error {
+        Error::Client(error) | Error::Topic(orion::topics::TopicError::Client(error)) => {
+            level(error)
+        }
+        Error::Topic(_) => false,
+    };
+    assert!(refused, "{error:?}");
+    assert!(error.to_string().contains("level 9"), "{error}");
+    orion.subscribe("tank.level").expect("plain");
+}

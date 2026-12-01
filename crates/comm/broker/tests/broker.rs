@@ -18,7 +18,7 @@ const USER: Principal = Principal::Local {
     gid: 1000,
 };
 
-fn run(test: impl Future<Output = ()>) {
+pub(crate) fn run(test: impl Future<Output = ()>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -27,13 +27,13 @@ fn run(test: impl Future<Output = ()>) {
     tokio::task::LocalSet::new().block_on(&runtime, test);
 }
 
-struct Board {
+pub(crate) struct Board {
     comm: Comm,
     connector: MemConnector,
     topics: std::rc::Rc<std::cell::RefCell<orion_broker::Topics>>,
 }
 
-fn board(security: Security, config: BrokerConfig) -> Board {
+pub(crate) fn board(security: Security, config: BrokerConfig) -> Board {
     let comm = Comm::new(
         "board".parse().expect("name"),
         security,
@@ -54,7 +54,7 @@ fn board(security: Security, config: BrokerConfig) -> Board {
 }
 
 impl Board {
-    async fn client(&self, name: &str) -> Client {
+    pub(crate) async fn client(&self, name: &str) -> Client {
         Client::open(Wire::Mem(self.connector.connect(USER)), name).await
     }
 }
@@ -588,6 +588,19 @@ fn with_security_on_the_policy_decides_and_a_program_without_descriptors_is_told
             }
         ));
         stranger.subscribe("cpu.temp", None, b"").await;
+        assert!(matches!(
+            stranger.next().await,
+            Event::Refused {
+                error: Some(Error::Denied),
+                ..
+            }
+        ));
+        // Watching a prefix is opening it, under the same policy: refused alike.
+        let watch = orion_msg_topics::TopicWatch {
+            prefix: "cpu.",
+            end: false,
+        };
+        stranger.send(&watch, &[]).await;
         assert!(matches!(
             stranger.next().await,
             Event::Refused {

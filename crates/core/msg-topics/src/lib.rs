@@ -214,6 +214,28 @@ body! {
 }
 
 body! {
+    /// Asks to be told the names of this board's topics under `prefix`: each declared now, as
+    /// a [`TopicAnnounce`], then the answer, a [`TopicState`] with this request's `seq`; then
+    /// each declared or gone from then on, until the session ends or it asks again with `end`.
+    pub struct TopicWatch<'a> = kind::TOPIC_WATCH {
+        /// The start of the names.
+        pub prefix: &'a str,
+        /// Ends the watch on `prefix` instead.
+        pub end: bool,
+    }
+}
+
+body! {
+    /// A topic under a [`TopicWatch`]: declared by a publisher, or its publisher gone.
+    pub struct TopicAnnounce<'a> = kind::TOPIC_ANNOUNCE {
+        /// The topic's name.
+        pub name: &'a str,
+        /// Declared (`true`), or its publisher gone (`false`).
+        pub present: bool,
+    }
+}
+
+body! {
     /// One sample, for a publisher or subscriber without shared memory.
     pub struct Sample<'a> = kind::TOPIC_SAMPLE {
         /// The handle from [`Opened`].

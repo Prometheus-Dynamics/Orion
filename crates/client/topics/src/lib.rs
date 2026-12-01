@@ -27,6 +27,7 @@ mod platform;
 mod publisher;
 mod shared;
 mod state;
+mod under;
 
 use std::cell::RefCell;
 use std::fmt;
@@ -49,6 +50,7 @@ pub use publisher::Publisher;
 use publisher::withdraw;
 pub use shared::from_ring;
 use state::State;
+pub use under::{MAX_UNDER, TopicsUnder, Under};
 
 /// Why a call on a topic failed.
 #[derive(Debug)]

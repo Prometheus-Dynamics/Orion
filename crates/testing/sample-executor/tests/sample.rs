@@ -218,14 +218,51 @@ fn put(orion: &Orion, workload: &str, spec: &str) {
         .expect("put");
 }
 
-fn reaches(orion: &Orion, workload: &str, state: WorkloadState) {
+/// What happened in a test, each with its time since the executor was started: said when a
+/// wait runs out, so that a run that failed tells where it stuck.
+struct Timeline {
+    since: Instant,
+    said: Vec<String>,
+}
+
+impl Timeline {
+    fn start(what: &str) -> Self {
+        let mut timeline = Self {
+            since: Instant::now(),
+            said: Vec::new(),
+        };
+        timeline.mark(what);
+        timeline
+    }
+
+    fn mark(&mut self, what: &str) {
+        let at = self.since.elapsed().as_millis();
+        self.said.push(format!("+{at} ms {what}"));
+    }
+}
+
+fn reaches(orion: &Orion, workload: &str, state: WorkloadState, timeline: &mut Timeline) {
+    timeline.mark(&format!("waiting for {workload} to be {state:?}"));
+    // Each status the comm core sent that differs from the one before, with its time.
+    let mut last = String::new();
     let reached = orion
         .workloads()
         .wait(workload, Duration::from_secs(10), |tracked| {
+            let now = format!("{tracked:?}");
+            if now != last {
+                timeline.mark(&now);
+                last = now;
+            }
             tracked.state == state
         })
         .expect("connected");
-    assert!(reached.is_some(), "{workload} never was {state:?}");
+    if reached.is_none() {
+        let last = if last.is_empty() { "nothing" } else { &last };
+        panic!(
+            "{workload} never was {state:?}; the last status sent: {last}\n{}",
+            timeline.said.join("\n")
+        );
+    }
 }
 
 #[test]
@@ -234,6 +271,7 @@ fn it_runs_what_orion_asks_and_says_how_it_goes() {
     let board = Board::start("sample-executor");
     let stop = Arc::new(AtomicBool::new(false));
     let (socket, stopping) = (board.socket().to_owned(), stop.clone());
+    let mut timeline = Timeline::start("the executor started");
     let executor = std::thread::spawn(move || {
         let mut sample = Sample::new(vec![kind()]);
         run(&socket, &mut sample, || !stopping.load(Ordering::Relaxed)).expect("run");
@@ -244,15 +282,18 @@ fn it_runs_what_orion_asks_and_says_how_it_goes() {
     std::thread::sleep(Duration::from_millis(200));
 
     let file = dir.join("pid");
+    timeline.mark("put sleeper");
     put(&orion, "sleeper", &sleeper(&file));
-    reaches(&orion, "sleeper", WorkloadState::Running);
+    reaches(&orion, "sleeper", WorkloadState::Running, &mut timeline);
     let pid = pid(&file);
     assert!(alive(pid));
+    timeline.mark("put broken");
     put(&orion, "broken", "exit 3");
-    reaches(&orion, "broken", WorkloadState::Failed);
+    reaches(&orion, "broken", WorkloadState::Failed, &mut timeline);
 
+    timeline.mark("remove sleeper");
     orion.workloads().remove("sleeper", false).expect("remove");
-    reaches(&orion, "sleeper", WorkloadState::Gone);
+    reaches(&orion, "sleeper", WorkloadState::Gone, &mut timeline);
     assert!(!alive(pid));
 
     stop.store(true, Ordering::Relaxed);
@@ -272,6 +313,7 @@ impl Drop for Program {
 fn as_a_program_it_does_the_same() {
     let dir = dir("program");
     let board = Board::start("sample-executor-program");
+    let mut timeline = Timeline::start("the executor started");
     let program = Program(
         Command::new(env!("CARGO_BIN_EXE_orion-sample-executor"))
             .arg("--socket")
@@ -284,8 +326,9 @@ fn as_a_program_it_does_the_same() {
         Orion::connect(&Address::Local(board.socket().to_owned()), "operator").expect("connect");
     std::thread::sleep(Duration::from_millis(300));
     let file = dir.join("pid");
+    timeline.mark("put sleeper");
     put(&orion, "sleeper", &sleeper(&file));
-    reaches(&orion, "sleeper", WorkloadState::Running);
+    reaches(&orion, "sleeper", WorkloadState::Running, &mut timeline);
     let pid = pid(&file);
     assert!(alive(pid));
     orion.workloads().remove("sleeper", true).expect("remove");
