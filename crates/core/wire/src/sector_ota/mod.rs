@@ -49,6 +49,7 @@ mod receiver;
 #[cfg(test)]
 mod tests;
 
+use crate::codec_io::{WireReader, WireWriter, has_magic, rd_u8, verify_crc32c};
 use crate::{Crc32c, crc32c};
 
 pub use receiver::{
@@ -314,28 +315,25 @@ impl<'a> OtaDeltaChunkFrame<'a> {
             return Err(OtaDeltaError::BufferTooSmall);
         }
         let h = &self.header;
-        dst[0..2].copy_from_slice(&OTA_SECTOR_MAGIC);
-        dst[2] = OTA_SECTOR_VERSION;
-        dst[3] = h.op as u8;
-        dst[4..8].copy_from_slice(&h.session_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&h.target_crc32c.to_le_bytes());
-        dst[12..16].copy_from_slice(&h.sector_crc32c.to_le_bytes());
-        dst[16..18].copy_from_slice(&h.total_sectors.to_le_bytes());
-        dst[18..20].copy_from_slice(&h.sector_idx.to_le_bytes());
-        dst[20..22].copy_from_slice(&h.src_sector.to_le_bytes());
-        dst[22..24].copy_from_slice(&h.chunk_offset.to_le_bytes());
-        dst[24..26].copy_from_slice(&h.chunk_len.to_le_bytes());
-        dst[26] = h.chunk_idx;
-        dst[27] = h.chunk_count;
-        dst[28..32].copy_from_slice(&h.tx_seq.to_le_bytes());
-        dst[32..40].copy_from_slice(&h.timestamp_us.to_le_bytes());
-        let body_end = OTA_CHUNK_HEADER_LEN + self.payload.len();
-        if !self.payload.is_empty() {
-            dst[OTA_CHUNK_HEADER_LEN..body_end].copy_from_slice(self.payload);
-        }
-        let crc = crc32c(&dst[..body_end]);
-        dst[body_end..total].copy_from_slice(&crc.to_le_bytes());
-        Ok(total)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_SECTOR_MAGIC)
+            .and_then(|()| w.u8(OTA_SECTOR_VERSION))
+            .and_then(|()| w.u8(h.op as u8))
+            .and_then(|()| w.u32(h.session_id))
+            .and_then(|()| w.u32(h.target_crc32c))
+            .and_then(|()| w.u32(h.sector_crc32c))
+            .and_then(|()| w.u16(h.total_sectors))
+            .and_then(|()| w.u16(h.sector_idx))
+            .and_then(|()| w.u16(h.src_sector))
+            .and_then(|()| w.u16(h.chunk_offset))
+            .and_then(|()| w.u16(h.chunk_len))
+            .and_then(|()| w.u8(h.chunk_idx))
+            .and_then(|()| w.u8(h.chunk_count))
+            .and_then(|()| w.u32(h.tx_seq))
+            .and_then(|()| w.u64(h.timestamp_us))
+            .and_then(|()| w.bytes(self.payload))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(OtaDeltaError::BufferTooSmall)
     }
 
     /// Decodes and validates one `"OD"` v1 chunk frame from `src` (fail-closed).
@@ -347,29 +345,29 @@ impl<'a> OtaDeltaChunkFrame<'a> {
         if src.len() < OTA_CHUNK_HEADER_LEN + OTA_CHUNK_CRC_LEN {
             return Err(OtaDeltaError::Truncated);
         }
-        if src[0..2] != OTA_SECTOR_MAGIC {
+        if !has_magic(src, OTA_SECTOR_MAGIC) {
             return Err(OtaDeltaError::BadMagic);
         }
-        if src[2] != OTA_SECTOR_VERSION {
+        if rd_u8(src, 2) != Some(OTA_SECTOR_VERSION) {
             return Err(OtaDeltaError::UnsupportedVersion);
         }
-        let op = SectorOp::from_u8(src[3])?;
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
+        let op = SectorOp::from_u8(r.u8().ok_or(OtaDeltaError::Truncated)?)?;
         let header = OtaDeltaChunkHeader {
             op,
-            session_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            target_crc32c: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            sector_crc32c: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            total_sectors: u16::from_le_bytes([src[16], src[17]]),
-            sector_idx: u16::from_le_bytes([src[18], src[19]]),
-            src_sector: u16::from_le_bytes([src[20], src[21]]),
-            chunk_offset: u16::from_le_bytes([src[22], src[23]]),
-            chunk_len: u16::from_le_bytes([src[24], src[25]]),
-            chunk_idx: src[26],
-            chunk_count: src[27],
-            tx_seq: u32::from_le_bytes([src[28], src[29], src[30], src[31]]),
-            timestamp_us: u64::from_le_bytes([
-                src[32], src[33], src[34], src[35], src[36], src[37], src[38], src[39],
-            ]),
+            session_id: r.u32().ok_or(OtaDeltaError::Truncated)?,
+            target_crc32c: r.u32().ok_or(OtaDeltaError::Truncated)?,
+            sector_crc32c: r.u32().ok_or(OtaDeltaError::Truncated)?,
+            total_sectors: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            sector_idx: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            src_sector: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            chunk_offset: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            chunk_len: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            chunk_idx: r.u8().ok_or(OtaDeltaError::Truncated)?,
+            chunk_count: r.u8().ok_or(OtaDeltaError::Truncated)?,
+            tx_seq: r.u32().ok_or(OtaDeltaError::Truncated)?,
+            timestamp_us: r.u64().ok_or(OtaDeltaError::Truncated)?,
         };
         header.validate()?;
 
@@ -381,19 +379,13 @@ impl<'a> OtaDeltaChunkFrame<'a> {
             return Err(OtaDeltaError::TrailingBytes);
         }
         let body_end = expected - OTA_CHUNK_CRC_LEN;
-        let want_crc = u32::from_le_bytes([
-            src[body_end],
-            src[body_end + 1],
-            src[body_end + 2],
-            src[body_end + 3],
-        ]);
-        if crc32c(&src[..body_end]) != want_crc {
+        if !verify_crc32c(src, body_end) {
             return Err(OtaDeltaError::BadChunkCrc);
         }
-        Ok(Self {
-            header,
-            payload: &src[OTA_CHUNK_HEADER_LEN..body_end],
-        })
+        let payload = src
+            .get(OTA_CHUNK_HEADER_LEN..body_end)
+            .ok_or(OtaDeltaError::Truncated)?;
+        Ok(Self { header, payload })
     }
 }
 
@@ -468,20 +460,20 @@ impl OtaDeltaAck {
         if dst.len() < OTA_ACK_LEN {
             return Err(OtaDeltaError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_SECTOR_ACK_MAGIC);
-        dst[2] = OTA_SECTOR_VERSION;
-        dst[3] = self.status as u8;
-        dst[4..8].copy_from_slice(&self.node_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.session_id.to_le_bytes());
-        dst[12..14].copy_from_slice(&self.sector_idx.to_le_bytes());
-        dst[14..16].copy_from_slice(&self.sectors_done.to_le_bytes());
-        dst[16..18].copy_from_slice(&self.received_chunk_mask.to_le_bytes());
-        dst[18..20].copy_from_slice(&self.missing_chunk_mask.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.last_tx_seq.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.detail.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(OTA_ACK_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_SECTOR_ACK_MAGIC)
+            .and_then(|()| w.u8(OTA_SECTOR_VERSION))
+            .and_then(|()| w.u8(self.status as u8))
+            .and_then(|()| w.u32(self.node_id))
+            .and_then(|()| w.u32(self.session_id))
+            .and_then(|()| w.u16(self.sector_idx))
+            .and_then(|()| w.u16(self.sectors_done))
+            .and_then(|()| w.u16(self.received_chunk_mask))
+            .and_then(|()| w.u16(self.missing_chunk_mask))
+            .and_then(|()| w.u32(self.last_tx_seq))
+            .and_then(|()| w.u32(self.detail))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(OtaDeltaError::BufferTooSmall)
     }
 
     /// Decodes and validates an exact 32-byte `"OA"` v1 [`OtaDeltaAck`] (fail-closed).
@@ -496,31 +488,32 @@ impl OtaDeltaAck {
         if src.len() > OTA_ACK_LEN {
             return Err(OtaDeltaError::TrailingBytes);
         }
-        if src[0..2] != OTA_SECTOR_ACK_MAGIC {
+        if !has_magic(src, OTA_SECTOR_ACK_MAGIC) {
             return Err(OtaDeltaError::BadMagic);
         }
-        if src[2] != OTA_SECTOR_VERSION {
+        if rd_u8(src, 2) != Some(OTA_SECTOR_VERSION) {
             return Err(OtaDeltaError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(OtaDeltaError::BadChunkCrc);
         }
-        let status = OtaDeltaAckStatus::from_u8(src[3])?;
-        let node_id = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
+        let status = OtaDeltaAckStatus::from_u8(r.u8().ok_or(OtaDeltaError::Truncated)?)?;
+        let node_id = r.u32().ok_or(OtaDeltaError::Truncated)?;
         if node_id == 0 {
             return Err(OtaDeltaError::InvalidHeader);
         }
         Ok(Self {
             status,
             node_id,
-            session_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            sector_idx: u16::from_le_bytes([src[12], src[13]]),
-            sectors_done: u16::from_le_bytes([src[14], src[15]]),
-            received_chunk_mask: u16::from_le_bytes([src[16], src[17]]),
-            missing_chunk_mask: u16::from_le_bytes([src[18], src[19]]),
-            last_tx_seq: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            detail: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
+            session_id: r.u32().ok_or(OtaDeltaError::Truncated)?,
+            sector_idx: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            sectors_done: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            received_chunk_mask: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            missing_chunk_mask: r.u16().ok_or(OtaDeltaError::Truncated)?,
+            last_tx_seq: r.u32().ok_or(OtaDeltaError::Truncated)?,
+            detail: r.u32().ok_or(OtaDeltaError::Truncated)?,
         })
     }
 }
@@ -591,26 +584,26 @@ pub fn plan_sector_delta<const MAX_SECTORS: usize>(
     let mut erase_sectors = 0_u16;
     let mut write_sectors = 0_u16;
 
-    for (idx, tsec) in target.iter().enumerate() {
+    for (idx, (tsec, entry)) in target.iter().zip(entries.iter_mut()).enumerate() {
         whole_crc.update(tsec);
         let sector_crc32c = crc32c(tsec);
 
         if base.get(idx).is_some_and(|b| b == tsec) {
-            entries[idx] = SectorPlanEntry {
+            *entry = SectorPlanEntry {
                 op: SectorOp::CopyBase,
                 src_sector: idx as u16,
                 sector_crc32c,
             };
             copy_sectors += 1;
         } else if tsec.iter().all(|&b| b == 0xFF) {
-            entries[idx] = SectorPlanEntry {
+            *entry = SectorPlanEntry {
                 op: SectorOp::EraseFF,
                 src_sector: 0,
                 sector_crc32c,
             };
             erase_sectors += 1;
         } else {
-            entries[idx] = SectorPlanEntry {
+            *entry = SectorPlanEntry {
                 op: SectorOp::WriteData,
                 src_sector: 0,
                 sector_crc32c,

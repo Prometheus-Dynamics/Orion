@@ -21,7 +21,7 @@
 //! [44..48] crc32c       = u32 LE covering [0..44]
 //! ```
 
-use crate::crc32c;
+use crate::codec_io::{WireWriter, has_magic, rd_u8, rd_u32, rd_u64, verify_crc32c};
 
 mod cmd;
 
@@ -206,25 +206,24 @@ impl TimeSyncBeacon {
     /// [`FleetCtrlError::InvalidFields`] or [`FleetCtrlError::BufferTooSmall`].
     pub fn encode(&self, dst: &mut [u8]) -> Result<usize, FleetCtrlError> {
         self.validate()?;
-        if dst.len() < TIME_SYNC_LEN {
-            return Err(FleetCtrlError::BufferTooSmall);
-        }
-        dst[0..2].copy_from_slice(&TIME_SYNC_MAGIC);
-        dst[2] = TIME_SYNC_VERSION;
-        dst[3] = self.kind as u8;
-        dst[4] = self.flags;
-        dst[5] = self.stratum;
-        dst[6] = 0;
-        dst[7] = 0;
-        dst[8..12].copy_from_slice(&self.src_node_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.dst_node_id.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.seq.to_le_bytes());
-        dst[20..28].copy_from_slice(&self.t1_origin_us.to_le_bytes());
-        dst[28..36].copy_from_slice(&self.t2_rx_us.to_le_bytes());
-        dst[36..44].copy_from_slice(&self.t3_tx_us.to_le_bytes());
-        let crc = crc32c(&dst[..44]);
-        dst[44..48].copy_from_slice(&crc.to_le_bytes());
-        Ok(TIME_SYNC_LEN)
+        let out = dst
+            .get_mut(..TIME_SYNC_LEN)
+            .ok_or(FleetCtrlError::BufferTooSmall)?;
+        let mut w = WireWriter::new(out);
+        w.bytes(&TIME_SYNC_MAGIC)
+            .and_then(|()| w.u8(TIME_SYNC_VERSION))
+            .and_then(|()| w.u8(self.kind as u8))
+            .and_then(|()| w.u8(self.flags))
+            .and_then(|()| w.u8(self.stratum))
+            .and_then(|()| w.bytes(&[0, 0]))
+            .and_then(|()| w.u32(self.src_node_id))
+            .and_then(|()| w.u32(self.dst_node_id))
+            .and_then(|()| w.u32(self.seq))
+            .and_then(|()| w.u64(self.t1_origin_us))
+            .and_then(|()| w.u64(self.t2_rx_us))
+            .and_then(|()| w.u64(self.t3_tx_us))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(FleetCtrlError::BufferTooSmall)
     }
 
     /// Decodes and validates a 48-byte [`TimeSyncBeacon`] (fail-closed).
@@ -239,36 +238,29 @@ impl TimeSyncBeacon {
         if src.len() > TIME_SYNC_LEN {
             return Err(FleetCtrlError::TrailingBytes);
         }
-        if src[0..2] != TIME_SYNC_MAGIC {
+        if !has_magic(src, TIME_SYNC_MAGIC) {
             return Err(FleetCtrlError::BadMagic);
         }
-        if src[2] != TIME_SYNC_VERSION {
+        if rd_u8(src, 2) != Some(TIME_SYNC_VERSION) {
             return Err(FleetCtrlError::UnsupportedVersion);
         }
-        if src[6] != 0 || src[7] != 0 {
+        if rd_u8(src, 6) != Some(0) || rd_u8(src, 7) != Some(0) {
             return Err(FleetCtrlError::InvalidFields);
         }
-        let want_crc = u32::from_le_bytes([src[44], src[45], src[46], src[47]]);
-        if crc32c(&src[..44]) != want_crc {
+        if !verify_crc32c(src, 44) {
             return Err(FleetCtrlError::BadCrc);
         }
-        let kind = TimeSyncKind::from_u8(src[3])?;
+        let kind = TimeSyncKind::from_u8(rd_u8(src, 3).ok_or(FleetCtrlError::Truncated)?)?;
         let beacon = Self {
             kind,
-            flags: src[4],
-            stratum: src[5],
-            src_node_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            dst_node_id: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            seq: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            t1_origin_us: u64::from_le_bytes([
-                src[20], src[21], src[22], src[23], src[24], src[25], src[26], src[27],
-            ]),
-            t2_rx_us: u64::from_le_bytes([
-                src[28], src[29], src[30], src[31], src[32], src[33], src[34], src[35],
-            ]),
-            t3_tx_us: u64::from_le_bytes([
-                src[36], src[37], src[38], src[39], src[40], src[41], src[42], src[43],
-            ]),
+            flags: rd_u8(src, 4).ok_or(FleetCtrlError::Truncated)?,
+            stratum: rd_u8(src, 5).ok_or(FleetCtrlError::Truncated)?,
+            src_node_id: rd_u32(src, 8).ok_or(FleetCtrlError::Truncated)?,
+            dst_node_id: rd_u32(src, 12).ok_or(FleetCtrlError::Truncated)?,
+            seq: rd_u32(src, 16).ok_or(FleetCtrlError::Truncated)?,
+            t1_origin_us: rd_u64(src, 20).ok_or(FleetCtrlError::Truncated)?,
+            t2_rx_us: rd_u64(src, 28).ok_or(FleetCtrlError::Truncated)?,
+            t3_tx_us: rd_u64(src, 36).ok_or(FleetCtrlError::Truncated)?,
         };
         beacon.validate()?;
         Ok(beacon)

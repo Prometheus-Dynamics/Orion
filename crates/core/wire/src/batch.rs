@@ -111,13 +111,9 @@ pub fn encode_record_into(
 #[inline]
 pub fn write_header(buf: &mut [u8], count: u16) -> Option<()> {
     let hdr = buf.get_mut(..BATCH_HEADER_LEN)?;
+    let [m0, m1] = BATCH_MAGIC;
     let [lo, hi] = count.to_le_bytes();
-    hdr[0] = BATCH_MAGIC[0];
-    hdr[1] = BATCH_MAGIC[1];
-    hdr[2] = BATCH_VERSION;
-    hdr[3] = 0;
-    hdr[4] = lo;
-    hdr[5] = hi;
+    hdr.copy_from_slice(&[m0, m1, BATCH_VERSION, 0, lo, hi]);
     Some(())
 }
 
@@ -250,16 +246,13 @@ impl<'a> BatchReader<'a> {
     /// [`BatchError::Malformed`] if magic, version, flags, or header length are invalid, or if
     /// an empty batch (`count == 0`) carries unexpected trailing bytes.
     pub fn new(bytes: &'a [u8]) -> Result<Self, BatchError> {
-        let hdr = bytes.get(..BATCH_HEADER_LEN).ok_or(BatchError::Malformed)?;
-        if hdr[0] != BATCH_MAGIC[0]
-            || hdr[1] != BATCH_MAGIC[1]
-            || hdr[2] != BATCH_VERSION
-            || hdr[3] != 0
-        {
+        let (&[m0, m1, ver, flags, lo, hi], rest) = bytes
+            .split_first_chunk::<BATCH_HEADER_LEN>()
+            .ok_or(BatchError::Malformed)?;
+        if [m0, m1] != BATCH_MAGIC || ver != BATCH_VERSION || flags != 0 {
             return Err(BatchError::Malformed);
         }
-        let total = u16::from_le_bytes([hdr[4], hdr[5]]);
-        let rest = bytes.get(BATCH_HEADER_LEN..).ok_or(BatchError::Malformed)?;
+        let total = u16::from_le_bytes([lo, hi]);
         if total == 0 && !rest.is_empty() {
             return Err(BatchError::Malformed);
         }

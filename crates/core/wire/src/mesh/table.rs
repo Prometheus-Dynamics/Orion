@@ -314,11 +314,32 @@ impl<const N: usize> McuPeerTable<N> {
             return Err(err);
         }
 
-        let mut existing = None;
         let mut free = None;
-        for (idx, slot) in self.slots.iter().enumerate() {
+        let mut existing = None;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             match slot {
                 Some(entry) if entry.beacon.node_id == beacon.node_id => {
+                    let prev_uptime = entry.beacon.uptime_s;
+                    entry.beacon = beacon;
+                    entry.last_seen_ms = now_ms;
+                    entry.updates = entry.updates.wrapping_add(1);
+                    if beacon.uptime_s < prev_uptime {
+                        entry.reboots = entry.reboots.wrapping_add(1);
+                        entry.faulted = false;
+                        self.stats.reboots = self.stats.reboots.wrapping_add(1);
+                        on_event(PeerTableEvent::Rebooted {
+                            slot: idx,
+                            node_id: beacon.node_id,
+                            prev_uptime_s: prev_uptime,
+                            new_uptime_s: beacon.uptime_s,
+                        });
+                    } else {
+                        self.stats.updates = self.stats.updates.wrapping_add(1);
+                        on_event(PeerTableEvent::Updated {
+                            slot: idx,
+                            node_id: beacon.node_id,
+                        });
+                    }
                     existing = Some(idx);
                     break;
                 }
@@ -328,31 +349,11 @@ impl<const N: usize> McuPeerTable<N> {
         }
 
         let slot_idx = if let Some(idx) = existing {
-            let entry = self.slots[idx].as_mut().expect("existing slot occupied");
-            let prev_uptime = entry.beacon.uptime_s;
-            entry.beacon = beacon;
-            entry.last_seen_ms = now_ms;
-            entry.updates = entry.updates.wrapping_add(1);
-            if beacon.uptime_s < prev_uptime {
-                entry.reboots = entry.reboots.wrapping_add(1);
-                entry.faulted = false;
-                self.stats.reboots = self.stats.reboots.wrapping_add(1);
-                on_event(PeerTableEvent::Rebooted {
-                    slot: idx,
-                    node_id: beacon.node_id,
-                    prev_uptime_s: prev_uptime,
-                    new_uptime_s: beacon.uptime_s,
-                });
-            } else {
-                self.stats.updates = self.stats.updates.wrapping_add(1);
-                on_event(PeerTableEvent::Updated {
-                    slot: idx,
-                    node_id: beacon.node_id,
-                });
-            }
             idx
-        } else if let Some(idx) = free {
-            self.slots[idx] = Some(McuPeerEntry {
+        } else if let Some(idx) = free
+            && let Some(target) = self.slots.get_mut(idx)
+        {
+            *target = Some(McuPeerEntry {
                 beacon,
                 last_seen_ms: now_ms,
                 updates: 1,

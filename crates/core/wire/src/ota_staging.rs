@@ -8,7 +8,9 @@
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division, strictly zero
 //! `min` fields.
 
-use crate::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_slice, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c,
+};
 
 /// Magic bytes for `"OM"` v1 OTA staging manifest frames.
 pub const OTA_MANIFEST_MAGIC: [u8; 2] = *b"OM";
@@ -232,23 +234,33 @@ impl OtaManifestFrame {
         if dst.len() < OTA_MANIFEST_LEN {
             return Err(OtaStagingError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_MANIFEST_MAGIC);
-        dst[2] = OTA_STAGING_VERSION;
-        dst[3] = self.phase.to_wire();
-        dst[4] = self.flags;
-        dst[5] = 0;
-        dst[6..8].copy_from_slice(&self.chunk_size.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.coordinator_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.target_node_id.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.rollout_id.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.image_version.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.total_bytes.to_le_bytes());
-        dst[28..32].copy_from_slice(&self.image_crc32c.to_le_bytes());
-        dst[32..34].copy_from_slice(&self.total_chunks.to_le_bytes());
-        dst[34..36].copy_from_slice(&0u16.to_le_bytes());
-        let crc = crc32c(&dst[0..36]);
-        dst[36..40].copy_from_slice(&crc.to_le_bytes());
-        Ok(OTA_MANIFEST_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_MANIFEST_MAGIC)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u8(OTA_STAGING_VERSION)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u8(self.phase.to_wire())
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u8(self.flags).ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u8(0).ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u16(self.chunk_size)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.coordinator_id)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.target_node_id)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.rollout_id)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.image_version)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.total_bytes)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.image_crc32c)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u16(self.total_chunks)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u16(0).ok_or(OtaStagingError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(OtaStagingError::BufferTooSmall)
     }
 
     /// Decode and fail-closed verify an `"OM"` v1 frame from `src`.
@@ -256,30 +268,32 @@ impl OtaManifestFrame {
         if src.len() != OTA_MANIFEST_LEN {
             return Err(OtaStagingError::InvalidLength);
         }
-        if src[0..2] != OTA_MANIFEST_MAGIC {
+        if !has_magic(src, OTA_MANIFEST_MAGIC) {
             return Err(OtaStagingError::BadMagic);
         }
-        if src[2] != OTA_STAGING_VERSION {
-            return Err(OtaStagingError::UnsupportedVersion(src[2]));
+        let version = rd_u8(src, 2).ok_or(OtaStagingError::InvalidLength)?;
+        if version != OTA_STAGING_VERSION {
+            return Err(OtaStagingError::UnsupportedVersion(version));
         }
-        let expected_crc = u32::from_le_bytes([src[36], src[37], src[38], src[39]]);
-        if crc32c(&src[0..36]) != expected_crc {
+        if !verify_crc32c(src, 36) {
             return Err(OtaStagingError::BadCrc);
         }
-        if src[5] != 0 || src[34] != 0 || src[35] != 0 {
+        if rd_u8(src, 5) != Some(0) || rd_u16(src, 34) != Some(0) {
             return Err(OtaStagingError::NonZeroReserved);
         }
         let frame = Self {
-            coordinator_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            target_node_id: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            rollout_id: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            image_version: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            total_bytes: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            chunk_size: u16::from_le_bytes([src[6], src[7]]),
-            total_chunks: u16::from_le_bytes([src[32], src[33]]),
-            image_crc32c: u32::from_le_bytes([src[28], src[29], src[30], src[31]]),
-            phase: OtaStagingPhase::from_wire(src[3])?,
-            flags: src[4],
+            coordinator_id: rd_u32(src, 8).ok_or(OtaStagingError::InvalidLength)?,
+            target_node_id: rd_u32(src, 12).ok_or(OtaStagingError::InvalidLength)?,
+            rollout_id: rd_u32(src, 16).ok_or(OtaStagingError::InvalidLength)?,
+            image_version: rd_u32(src, 20).ok_or(OtaStagingError::InvalidLength)?,
+            total_bytes: rd_u32(src, 24).ok_or(OtaStagingError::InvalidLength)?,
+            chunk_size: rd_u16(src, 6).ok_or(OtaStagingError::InvalidLength)?,
+            total_chunks: rd_u16(src, 32).ok_or(OtaStagingError::InvalidLength)?,
+            image_crc32c: rd_u32(src, 28).ok_or(OtaStagingError::InvalidLength)?,
+            phase: OtaStagingPhase::from_wire(
+                rd_u8(src, 3).ok_or(OtaStagingError::InvalidLength)?,
+            )?,
+            flags: rd_u8(src, 4).ok_or(OtaStagingError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -351,19 +365,24 @@ pub fn encode_ota_chunk(
     if dst.len() < total {
         return Err(OtaStagingError::BufferTooSmall);
     }
-    dst[0..2].copy_from_slice(&OTA_CHUNK_MAGIC);
-    dst[2] = OTA_STAGING_VERSION;
-    dst[3] = 0;
-    dst[4..8].copy_from_slice(&header.coordinator_id.to_le_bytes());
-    dst[8..12].copy_from_slice(&header.target_node_id.to_le_bytes());
-    dst[12..16].copy_from_slice(&header.rollout_id.to_le_bytes());
-    dst[16..18].copy_from_slice(&header.chunk_idx.to_le_bytes());
-    dst[18..20].copy_from_slice(&header.payload_len.to_le_bytes());
-    let payload_end = OTA_STAGING_CHUNK_HEADER_LEN + payload.len();
-    dst[OTA_STAGING_CHUNK_HEADER_LEN..payload_end].copy_from_slice(payload);
-    let crc = crc32c(&dst[0..payload_end]);
-    dst[payload_end..total].copy_from_slice(&crc.to_le_bytes());
-    Ok(total)
+    let mut w = WireWriter::new(dst);
+    w.bytes(&OTA_CHUNK_MAGIC)
+        .ok_or(OtaStagingError::BufferTooSmall)?;
+    w.u8(OTA_STAGING_VERSION)
+        .ok_or(OtaStagingError::BufferTooSmall)?;
+    w.u8(0).ok_or(OtaStagingError::BufferTooSmall)?;
+    w.u32(header.coordinator_id)
+        .ok_or(OtaStagingError::BufferTooSmall)?;
+    w.u32(header.target_node_id)
+        .ok_or(OtaStagingError::BufferTooSmall)?;
+    w.u32(header.rollout_id)
+        .ok_or(OtaStagingError::BufferTooSmall)?;
+    w.u16(header.chunk_idx)
+        .ok_or(OtaStagingError::BufferTooSmall)?;
+    w.u16(header.payload_len)
+        .ok_or(OtaStagingError::BufferTooSmall)?;
+    w.bytes(payload).ok_or(OtaStagingError::BufferTooSmall)?;
+    w.finish_crc32c().ok_or(OtaStagingError::BufferTooSmall)
 }
 
 /// Decode and fail-closed verify an `"OC"` v1 chunk frame from `src` with zero copy.
@@ -371,41 +390,35 @@ pub fn decode_ota_chunk(src: &[u8]) -> Result<OtaChunkView<'_>, OtaStagingError>
     if src.len() < OTA_STAGING_CHUNK_OVERHEAD || src.len() > OTA_STAGING_CHUNK_MAX_WIRE_LEN {
         return Err(OtaStagingError::InvalidLength);
     }
-    if src[0..2] != OTA_CHUNK_MAGIC {
+    if !has_magic(src, OTA_CHUNK_MAGIC) {
         return Err(OtaStagingError::BadMagic);
     }
-    if src[2] != OTA_STAGING_VERSION {
-        return Err(OtaStagingError::UnsupportedVersion(src[2]));
+    let version = rd_u8(src, 2).ok_or(OtaStagingError::InvalidLength)?;
+    if version != OTA_STAGING_VERSION {
+        return Err(OtaStagingError::UnsupportedVersion(version));
     }
     let payload_end = src.len() - OTA_STAGING_CRC_LEN;
-    let expected_crc = u32::from_le_bytes([
-        src[payload_end],
-        src[payload_end + 1],
-        src[payload_end + 2],
-        src[payload_end + 3],
-    ]);
-    if crc32c(&src[0..payload_end]) != expected_crc {
+    if !verify_crc32c(src, payload_end) {
         return Err(OtaStagingError::BadCrc);
     }
-    if src[3] != 0 {
+    if rd_u8(src, 3) != Some(0) {
         return Err(OtaStagingError::NonZeroReserved);
     }
-    let payload_len = u16::from_le_bytes([src[18], src[19]]);
+    let payload_len = rd_u16(src, 18).ok_or(OtaStagingError::InvalidLength)?;
     if (payload_len as usize) != payload_end - OTA_STAGING_CHUNK_HEADER_LEN {
         return Err(OtaStagingError::InvalidLength);
     }
     let header = OtaChunkHeader {
-        coordinator_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-        target_node_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-        rollout_id: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-        chunk_idx: u16::from_le_bytes([src[16], src[17]]),
+        coordinator_id: rd_u32(src, 4).ok_or(OtaStagingError::InvalidLength)?,
+        target_node_id: rd_u32(src, 8).ok_or(OtaStagingError::InvalidLength)?,
+        rollout_id: rd_u32(src, 12).ok_or(OtaStagingError::InvalidLength)?,
+        chunk_idx: rd_u16(src, 16).ok_or(OtaStagingError::InvalidLength)?,
         payload_len,
     };
     header.validate()?;
-    Ok(OtaChunkView {
-        header,
-        payload: &src[OTA_STAGING_CHUNK_HEADER_LEN..payload_end],
-    })
+    let payload = rd_slice(src, OTA_STAGING_CHUNK_HEADER_LEN, payload_end)
+        .ok_or(OtaStagingError::InvalidLength)?;
+    Ok(OtaChunkView { header, payload })
 }
 
 /// Owned fixed-capacity `"OC"` v1 chunk frame (`no_std`, zero heap allocation).
@@ -438,7 +451,9 @@ impl OtaChunkFrame {
         };
         header.validate()?;
         let mut buf = [0u8; OTA_STAGING_CHUNK_MAX_PAYLOAD];
-        buf[..payload.len()].copy_from_slice(payload);
+        buf.get_mut(..payload.len())
+            .ok_or(OtaStagingError::PayloadTooLarge(payload.len()))?
+            .copy_from_slice(payload);
         Ok(Self {
             header,
             payload: buf,
@@ -447,7 +462,9 @@ impl OtaChunkFrame {
 
     /// Borrow the active chunk payload bytes.
     pub fn payload(&self) -> &[u8] {
-        &self.payload[..self.header.payload_len as usize]
+        self.payload
+            .get(..self.header.payload_len as usize)
+            .unwrap_or(&[])
     }
 
     /// Exact encoded wire length in bytes.
@@ -464,7 +481,9 @@ impl OtaChunkFrame {
     pub fn decode(src: &[u8]) -> Result<Self, OtaStagingError> {
         let view = decode_ota_chunk(src)?;
         let mut buf = [0u8; OTA_STAGING_CHUNK_MAX_PAYLOAD];
-        buf[..view.payload.len()].copy_from_slice(view.payload);
+        buf.get_mut(..view.payload.len())
+            .ok_or(OtaStagingError::InvalidLength)?
+            .copy_from_slice(view.payload);
         Ok(Self {
             header: view.header,
             payload: buf,
@@ -521,18 +540,25 @@ impl OtaAckFrame {
         if dst.len() < OTA_STAGING_ACK_LEN {
             return Err(OtaStagingError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_STAGING_ACK_MAGIC);
-        dst[2] = OTA_STAGING_VERSION;
-        dst[3] = self.status.to_wire();
-        dst[4..8].copy_from_slice(&self.node_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.coordinator_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.rollout_id.to_le_bytes());
-        dst[16..18].copy_from_slice(&self.received_chunks.to_le_bytes());
-        dst[18..20].copy_from_slice(&self.first_missing_chunk.to_le_bytes());
-        dst[20..28].copy_from_slice(&self.missing_window_mask.to_le_bytes());
-        let crc = crc32c(&dst[0..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(OTA_STAGING_ACK_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_STAGING_ACK_MAGIC)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u8(OTA_STAGING_VERSION)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u8(self.status.to_wire())
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.node_id).ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.coordinator_id)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u32(self.rollout_id)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u16(self.received_chunks)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u16(self.first_missing_chunk)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.u64(self.missing_window_mask)
+            .ok_or(OtaStagingError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(OtaStagingError::BufferTooSmall)
     }
 
     /// Decode and fail-closed verify an `"OA"` v1 frame from `src`.
@@ -540,26 +566,26 @@ impl OtaAckFrame {
         if src.len() != OTA_STAGING_ACK_LEN {
             return Err(OtaStagingError::InvalidLength);
         }
-        if src[0..2] != OTA_STAGING_ACK_MAGIC {
+        if !has_magic(src, OTA_STAGING_ACK_MAGIC) {
             return Err(OtaStagingError::BadMagic);
         }
-        if src[2] != OTA_STAGING_VERSION {
-            return Err(OtaStagingError::UnsupportedVersion(src[2]));
+        let version = rd_u8(src, 2).ok_or(OtaStagingError::InvalidLength)?;
+        if version != OTA_STAGING_VERSION {
+            return Err(OtaStagingError::UnsupportedVersion(version));
         }
-        let expected_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[0..28]) != expected_crc {
+        if !verify_crc32c(src, 28) {
             return Err(OtaStagingError::BadCrc);
         }
         let frame = Self {
-            node_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            coordinator_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            rollout_id: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            status: OtaStagingStatus::from_wire(src[3])?,
-            received_chunks: u16::from_le_bytes([src[16], src[17]]),
-            first_missing_chunk: u16::from_le_bytes([src[18], src[19]]),
-            missing_window_mask: u64::from_le_bytes([
-                src[20], src[21], src[22], src[23], src[24], src[25], src[26], src[27],
-            ]),
+            node_id: rd_u32(src, 4).ok_or(OtaStagingError::InvalidLength)?,
+            coordinator_id: rd_u32(src, 8).ok_or(OtaStagingError::InvalidLength)?,
+            rollout_id: rd_u32(src, 12).ok_or(OtaStagingError::InvalidLength)?,
+            status: OtaStagingStatus::from_wire(
+                rd_u8(src, 3).ok_or(OtaStagingError::InvalidLength)?,
+            )?,
+            received_chunks: rd_u16(src, 16).ok_or(OtaStagingError::InvalidLength)?,
+            first_missing_chunk: rd_u16(src, 18).ok_or(OtaStagingError::InvalidLength)?,
+            missing_window_mask: rd_u64(src, 20).ok_or(OtaStagingError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)

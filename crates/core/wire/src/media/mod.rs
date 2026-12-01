@@ -31,6 +31,8 @@
 //! Chunk 0 carries `[MediaChunkHeader (16 B)][MediaFrameHeader (32 B)][payload slice]`.
 //! Subsequent chunks (`chunk_idx > 0`) carry `[MediaChunkHeader (16 B)][payload slice]`.
 
+use crate::codec_io::{WireWriter, has_magic, rd_array, rd_u8, rd_u16, rd_u32, rd_u64};
+
 /// Magic bytes starting every [`MediaFrameHeader`]: `"OM"`.
 pub const MEDIA_MAGIC: [u8; 2] = *b"OM";
 
@@ -161,20 +163,17 @@ impl MediaFrameHeader {
             return None;
         }
         let dst = out.get_mut(..MEDIA_HEADER_LEN)?;
-        dst[0] = MEDIA_MAGIC[0];
-        dst[1] = MEDIA_MAGIC[1];
-        dst[2] = MEDIA_VERSION;
-        dst[3] = self.flags;
-        write_u32_le(dst, 4, self.frame_id)?;
-        write_u32_le(dst, 8, self.keyframe_id)?;
-        write_u16_le(dst, 12, self.width)?;
-        write_u16_le(dst, 14, self.height)?;
-        dst[16] = self.fourcc[0];
-        dst[17] = self.fourcc[1];
-        dst[18] = self.fourcc[2];
-        dst[19] = self.fourcc[3];
-        write_u64_le(dst, 20, self.ts_us)?;
-        write_u32_le(dst, 28, self.payload_len)?;
+        let mut w = WireWriter::new(dst);
+        w.bytes(&MEDIA_MAGIC)?;
+        w.u8(MEDIA_VERSION)?;
+        w.u8(self.flags)?;
+        w.u32(self.frame_id)?;
+        w.u32(self.keyframe_id)?;
+        w.u16(self.width)?;
+        w.u16(self.height)?;
+        w.bytes(&self.fourcc)?;
+        w.u64(self.ts_us)?;
+        w.u32(self.payload_len)?;
         Some(MEDIA_HEADER_LEN)
     }
 
@@ -185,19 +184,19 @@ impl MediaFrameHeader {
     /// [`MediaError::Malformed`] if magic, version, flags, or length are invalid.
     pub fn decode(input: &[u8]) -> Result<Self, MediaError> {
         let src = input.get(..MEDIA_HEADER_LEN).ok_or(MediaError::Malformed)?;
-        if src[0] != MEDIA_MAGIC[0] || src[1] != MEDIA_MAGIC[1] || src[2] != MEDIA_VERSION {
+        if !has_magic(src, MEDIA_MAGIC) || rd_u8(src, 2) != Some(MEDIA_VERSION) {
             return Err(MediaError::Malformed);
         }
-        let flags = src[3];
+        let flags = rd_u8(src, 3).ok_or(MediaError::Malformed)?;
         let header = Self {
-            frame_id: read_u32_le(src, 4).ok_or(MediaError::Malformed)?,
-            keyframe_id: read_u32_le(src, 8).ok_or(MediaError::Malformed)?,
-            width: read_u16_le(src, 12).ok_or(MediaError::Malformed)?,
-            height: read_u16_le(src, 14).ok_or(MediaError::Malformed)?,
-            fourcc: [src[16], src[17], src[18], src[19]],
+            frame_id: rd_u32(src, 4).ok_or(MediaError::Malformed)?,
+            keyframe_id: rd_u32(src, 8).ok_or(MediaError::Malformed)?,
+            width: rd_u16(src, 12).ok_or(MediaError::Malformed)?,
+            height: rd_u16(src, 14).ok_or(MediaError::Malformed)?,
+            fourcc: rd_array::<4>(src, 16).ok_or(MediaError::Malformed)?,
             flags,
-            ts_us: read_u64_le(src, 20).ok_or(MediaError::Malformed)?,
-            payload_len: read_u32_le(src, 28).ok_or(MediaError::Malformed)?,
+            ts_us: rd_u64(src, 20).ok_or(MediaError::Malformed)?,
+            payload_len: rd_u32(src, 28).ok_or(MediaError::Malformed)?,
         };
         header.validate()?;
         Ok(header)
@@ -262,56 +261,6 @@ pub const fn frame_id_newer(candidate: u32, reference: u32) -> bool {
 #[inline]
 const fn valid_flags(flags: u8) -> bool {
     (flags & !MEDIA_FLAGS_MASK) == 0 && (flags & MEDIA_FLAGS_MASK) != MEDIA_FLAGS_MASK
-}
-
-#[inline]
-fn write_u16_le(dst: &mut [u8], at: usize, value: u16) -> Option<()> {
-    let [b0, b1] = value.to_le_bytes();
-    let slot = dst.get_mut(at..at + 2)?;
-    slot[0] = b0;
-    slot[1] = b1;
-    Some(())
-}
-
-#[inline]
-fn write_u32_le(dst: &mut [u8], at: usize, value: u32) -> Option<()> {
-    let [b0, b1, b2, b3] = value.to_le_bytes();
-    let slot = dst.get_mut(at..at + 4)?;
-    slot[0] = b0;
-    slot[1] = b1;
-    slot[2] = b2;
-    slot[3] = b3;
-    Some(())
-}
-
-#[inline]
-fn write_u64_le(dst: &mut [u8], at: usize, value: u64) -> Option<()> {
-    let bytes = value.to_le_bytes();
-    let slot = dst.get_mut(at..at + 8)?;
-    for (to, from) in slot.iter_mut().zip(bytes) {
-        *to = from;
-    }
-    Some(())
-}
-
-#[inline]
-fn read_u16_le(src: &[u8], at: usize) -> Option<u16> {
-    let s = src.get(at..at + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[inline]
-fn read_u32_le(src: &[u8], at: usize) -> Option<u32> {
-    let s = src.get(at..at + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[inline]
-fn read_u64_le(src: &[u8], at: usize) -> Option<u64> {
-    let s = src.get(at..at + 8)?;
-    Some(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
 }
 
 #[inline]
@@ -397,14 +346,14 @@ pub fn encode_chunk_into(
         return None;
     }
     let hdr = out.get_mut(..MEDIA_CHUNK_HEADER_LEN)?;
-    hdr[0] = MEDIA_CHUNK_MAGIC[0];
-    hdr[1] = MEDIA_CHUNK_MAGIC[1];
-    hdr[2] = MEDIA_VERSION;
-    hdr[3] = header.flags;
-    write_u32_le(hdr, 4, header.frame_id)?;
-    write_u16_le(hdr, 8, chunk_idx)?;
-    write_u16_le(hdr, 10, chunk_count)?;
-    write_u32_le(hdr, 12, offset_u32)?;
+    let mut w = WireWriter::new(hdr);
+    w.bytes(&MEDIA_CHUNK_MAGIC)?;
+    w.u8(MEDIA_VERSION)?;
+    w.u8(header.flags)?;
+    w.u32(header.frame_id)?;
+    w.u16(chunk_idx)?;
+    w.u16(chunk_count)?;
+    w.u32(offset_u32)?;
     if chunk_idx == 0 {
         header.encode(out.get_mut(MEDIA_CHUNK_HEADER_LEN..prefix)?)?;
     }
@@ -422,17 +371,17 @@ pub fn decode_chunk(bytes: &[u8]) -> Result<MediaChunkView<'_>, MediaError> {
     let hdr = bytes
         .get(..MEDIA_CHUNK_HEADER_LEN)
         .ok_or(MediaError::Malformed)?;
-    if hdr[0] != MEDIA_CHUNK_MAGIC[0] || hdr[1] != MEDIA_CHUNK_MAGIC[1] || hdr[2] != MEDIA_VERSION {
+    if !has_magic(hdr, MEDIA_CHUNK_MAGIC) || rd_u8(hdr, 2) != Some(MEDIA_VERSION) {
         return Err(MediaError::Malformed);
     }
-    let flags = hdr[3];
+    let flags = rd_u8(hdr, 3).ok_or(MediaError::Malformed)?;
     if !valid_flags(flags) {
         return Err(MediaError::Malformed);
     }
-    let frame_id = read_u32_le(hdr, 4).ok_or(MediaError::Malformed)?;
-    let chunk_idx = read_u16_le(hdr, 8).ok_or(MediaError::Malformed)?;
-    let chunk_count = read_u16_le(hdr, 10).ok_or(MediaError::Malformed)?;
-    let offset = read_u32_le(hdr, 12).ok_or(MediaError::Malformed)?;
+    let frame_id = rd_u32(hdr, 4).ok_or(MediaError::Malformed)?;
+    let chunk_idx = rd_u16(hdr, 8).ok_or(MediaError::Malformed)?;
+    let chunk_count = rd_u16(hdr, 10).ok_or(MediaError::Malformed)?;
+    let offset = rd_u32(hdr, 12).ok_or(MediaError::Malformed)?;
     if chunk_count == 0 || chunk_idx >= chunk_count {
         return Err(MediaError::Malformed);
     }

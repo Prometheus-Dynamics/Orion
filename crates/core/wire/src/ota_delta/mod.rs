@@ -23,6 +23,7 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
+use crate::codec_io::{WireWriter, has_magic, rd_array, rd_slice, rd_u8, rd_u16, rd_u32};
 use crate::crc32c;
 
 mod diff;
@@ -156,17 +157,21 @@ impl DeltaBegin {
         if dst.len() < DELTA_BEGIN_LEN {
             return Err(DeltaError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_DELTA_MAGIC);
-        dst[2] = OTA_DELTA_VERSION;
-        dst[3] = op::BEGIN;
-        dst[4..8].copy_from_slice(&self.transfer_id.to_le_bytes());
-        dst[8..10].copy_from_slice(&self.block_size.to_le_bytes());
-        dst[10..12].copy_from_slice(&self.flags.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.base_size.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.target_size.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.total_ops.to_le_bytes());
-        dst[24..56].copy_from_slice(&self.base_sha256);
-        dst[56..88].copy_from_slice(&self.target_sha256);
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_DELTA_MAGIC)
+            .ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(OTA_DELTA_VERSION).ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(op::BEGIN).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.transfer_id).ok_or(DeltaError::BufferTooSmall)?;
+        w.u16(self.block_size).ok_or(DeltaError::BufferTooSmall)?;
+        w.u16(self.flags).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.base_size).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.target_size).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.total_ops).ok_or(DeltaError::BufferTooSmall)?;
+        w.bytes(&self.base_sha256)
+            .ok_or(DeltaError::BufferTooSmall)?;
+        w.bytes(&self.target_sha256)
+            .ok_or(DeltaError::BufferTooSmall)?;
         Ok(DELTA_BEGIN_LEN)
     }
 }
@@ -195,12 +200,14 @@ impl CopyBlock {
         if dst.len() < DELTA_COPY_BLOCK_LEN {
             return Err(DeltaError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_DELTA_MAGIC);
-        dst[2] = OTA_DELTA_VERSION;
-        dst[3] = op::COPY_BLOCK;
-        dst[4..8].copy_from_slice(&self.transfer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.src_block.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.dst_block.to_le_bytes());
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_DELTA_MAGIC)
+            .ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(OTA_DELTA_VERSION).ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(op::COPY_BLOCK).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.transfer_id).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.src_block).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.dst_block).ok_or(DeltaError::BufferTooSmall)?;
         Ok(DELTA_COPY_BLOCK_LEN)
     }
 }
@@ -244,14 +251,16 @@ impl<'a> WriteBlock<'a> {
         if dst.len() < total {
             return Err(DeltaError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_DELTA_MAGIC);
-        dst[2] = OTA_DELTA_VERSION;
-        dst[3] = op::WRITE_BLOCK;
-        dst[4..8].copy_from_slice(&self.transfer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.dst_block.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.crc32c.to_le_bytes());
-        dst[16..18].copy_from_slice(&len_u16.to_le_bytes());
-        dst[DELTA_WRITE_HEADER_LEN..total].copy_from_slice(self.data);
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_DELTA_MAGIC)
+            .ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(OTA_DELTA_VERSION).ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(op::WRITE_BLOCK).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.transfer_id).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.dst_block).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.crc32c).ok_or(DeltaError::BufferTooSmall)?;
+        w.u16(len_u16).ok_or(DeltaError::BufferTooSmall)?;
+        w.bytes(self.data).ok_or(DeltaError::BufferTooSmall)?;
         Ok(total)
     }
 }
@@ -307,16 +316,19 @@ impl<'a> WriteChunk<'a> {
         if dst.len() < total {
             return Err(DeltaError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_DELTA_MAGIC);
-        dst[2] = OTA_DELTA_VERSION;
-        dst[3] = op::WRITE_CHUNK;
-        dst[4..8].copy_from_slice(&self.transfer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.dst_block.to_le_bytes());
-        dst[12..14].copy_from_slice(&self.offset_in_block.to_le_bytes());
-        dst[14..16].copy_from_slice(&len_u16.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.block_crc32c.to_le_bytes());
-        dst[20..22].copy_from_slice(&self.chunk_crc16.to_le_bytes());
-        dst[DELTA_CHUNK_HEADER_LEN..total].copy_from_slice(self.data);
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_DELTA_MAGIC)
+            .ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(OTA_DELTA_VERSION).ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(op::WRITE_CHUNK).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.transfer_id).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.dst_block).ok_or(DeltaError::BufferTooSmall)?;
+        w.u16(self.offset_in_block)
+            .ok_or(DeltaError::BufferTooSmall)?;
+        w.u16(len_u16).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.block_crc32c).ok_or(DeltaError::BufferTooSmall)?;
+        w.u16(self.chunk_crc16).ok_or(DeltaError::BufferTooSmall)?;
+        w.bytes(self.data).ok_or(DeltaError::BufferTooSmall)?;
         Ok(total)
     }
 }
@@ -343,11 +355,13 @@ impl DeltaCommit {
         if dst.len() < DELTA_COMMIT_LEN {
             return Err(DeltaError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_DELTA_MAGIC);
-        dst[2] = OTA_DELTA_VERSION;
-        dst[3] = op::COMMIT;
-        dst[4..8].copy_from_slice(&self.transfer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.expected_ops.to_le_bytes());
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_DELTA_MAGIC)
+            .ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(OTA_DELTA_VERSION).ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(op::COMMIT).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.transfer_id).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.expected_ops).ok_or(DeltaError::BufferTooSmall)?;
         Ok(DELTA_COMMIT_LEN)
     }
 }
@@ -378,16 +392,6 @@ const fn check_exact_len(actual: usize, expected: usize) -> Result<(), DeltaErro
     }
 }
 
-#[inline]
-const fn u16_le(src: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([src[off], src[off + 1]])
-}
-
-#[inline]
-const fn u32_le(src: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-
 impl<'a> DeltaFrame<'a> {
     /// Decodes and validates a delta patch wire frame (fail-closed, verifying CRC-32C on data).
     ///
@@ -398,60 +402,55 @@ impl<'a> DeltaFrame<'a> {
         if src.len() < 4 {
             return Err(DeltaError::Truncated);
         }
-        if src[0..2] != OTA_DELTA_MAGIC {
+        if !has_magic(src, OTA_DELTA_MAGIC) {
             return Err(DeltaError::BadMagic);
         }
-        if src[2] != OTA_DELTA_VERSION {
+        if rd_u8(src, 2) != Some(OTA_DELTA_VERSION) {
             return Err(DeltaError::UnsupportedVersion);
         }
-        match src[3] {
+        match rd_u8(src, 3).ok_or(DeltaError::Truncated)? {
             op::BEGIN => {
                 check_exact_len(src.len(), DELTA_BEGIN_LEN)?;
-                let mut base_sha256 = [0_u8; 32];
-                let mut target_sha256 = [0_u8; 32];
-                base_sha256.copy_from_slice(&src[24..56]);
-                target_sha256.copy_from_slice(&src[56..88]);
                 let begin = DeltaBegin {
-                    transfer_id: u32_le(src, 4),
-                    block_size: u16_le(src, 8),
-                    flags: u16_le(src, 10),
-                    base_size: u32_le(src, 12),
-                    target_size: u32_le(src, 16),
-                    total_ops: u32_le(src, 20),
-                    base_sha256,
-                    target_sha256,
+                    transfer_id: rd_u32(src, 4).ok_or(DeltaError::Truncated)?,
+                    block_size: rd_u16(src, 8).ok_or(DeltaError::Truncated)?,
+                    flags: rd_u16(src, 10).ok_or(DeltaError::Truncated)?,
+                    base_size: rd_u32(src, 12).ok_or(DeltaError::Truncated)?,
+                    target_size: rd_u32(src, 16).ok_or(DeltaError::Truncated)?,
+                    total_ops: rd_u32(src, 20).ok_or(DeltaError::Truncated)?,
+                    base_sha256: rd_array::<32>(src, 24).ok_or(DeltaError::Truncated)?,
+                    target_sha256: rd_array::<32>(src, 56).ok_or(DeltaError::Truncated)?,
                 };
                 begin.validate()?;
                 Ok(Self::Begin(begin))
             }
             op::COPY_BLOCK => {
                 check_exact_len(src.len(), DELTA_COPY_BLOCK_LEN)?;
-                let transfer_id = u32_le(src, 4);
+                let transfer_id = rd_u32(src, 4).ok_or(DeltaError::Truncated)?;
                 if transfer_id == 0 {
                     return Err(DeltaError::InvalidHeader);
                 }
                 Ok(Self::CopyBlock(CopyBlock {
                     transfer_id,
-                    src_block: u32_le(src, 8),
-                    dst_block: u32_le(src, 12),
+                    src_block: rd_u32(src, 8).ok_or(DeltaError::Truncated)?,
+                    dst_block: rd_u32(src, 12).ok_or(DeltaError::Truncated)?,
                 }))
             }
             op::WRITE_BLOCK => {
                 if src.len() < DELTA_WRITE_HEADER_LEN {
                     return Err(DeltaError::Truncated);
                 }
-                let (transfer_id, dst_block, want_crc, data_len) = (
-                    u32_le(src, 4),
-                    u32_le(src, 8),
-                    u32_le(src, 12),
-                    u16_le(src, 16),
-                );
+                let transfer_id = rd_u32(src, 4).ok_or(DeltaError::Truncated)?;
+                let dst_block = rd_u32(src, 8).ok_or(DeltaError::Truncated)?;
+                let want_crc = rd_u32(src, 12).ok_or(DeltaError::Truncated)?;
+                let data_len = rd_u16(src, 16).ok_or(DeltaError::Truncated)?;
                 if transfer_id == 0 || data_len == 0 || data_len > MAX_BLOCK_SIZE {
                     return Err(DeltaError::InvalidHeader);
                 }
                 let expected = DELTA_WRITE_HEADER_LEN + usize::from(data_len);
                 check_exact_len(src.len(), expected)?;
-                let data = &src[DELTA_WRITE_HEADER_LEN..expected];
+                let data =
+                    rd_slice(src, DELTA_WRITE_HEADER_LEN, expected).ok_or(DeltaError::Truncated)?;
                 if crc32c(data) != want_crc {
                     return Err(DeltaError::BadBlockCrc);
                 }
@@ -466,19 +465,19 @@ impl<'a> DeltaFrame<'a> {
                 if src.len() < DELTA_CHUNK_HEADER_LEN {
                     return Err(DeltaError::Truncated);
                 }
-                let (transfer_id, dst_block, offset_in_block, data_len) = (
-                    u32_le(src, 4),
-                    u32_le(src, 8),
-                    u16_le(src, 12),
-                    u16_le(src, 14),
-                );
-                let (block_crc32c, chunk_crc16) = (u32_le(src, 16), u16_le(src, 20));
+                let transfer_id = rd_u32(src, 4).ok_or(DeltaError::Truncated)?;
+                let dst_block = rd_u32(src, 8).ok_or(DeltaError::Truncated)?;
+                let offset_in_block = rd_u16(src, 12).ok_or(DeltaError::Truncated)?;
+                let data_len = rd_u16(src, 14).ok_or(DeltaError::Truncated)?;
+                let block_crc32c = rd_u32(src, 16).ok_or(DeltaError::Truncated)?;
+                let chunk_crc16 = rd_u16(src, 20).ok_or(DeltaError::Truncated)?;
                 if transfer_id == 0 || data_len == 0 || data_len > MAX_BLOCK_SIZE {
                     return Err(DeltaError::InvalidHeader);
                 }
                 let expected = DELTA_CHUNK_HEADER_LEN + usize::from(data_len);
                 check_exact_len(src.len(), expected)?;
-                let data = &src[DELTA_CHUNK_HEADER_LEN..expected];
+                let data =
+                    rd_slice(src, DELTA_CHUNK_HEADER_LEN, expected).ok_or(DeltaError::Truncated)?;
                 if ((crc32c(data) & 0xFFFF) as u16) != chunk_crc16 {
                     return Err(DeltaError::BadBlockCrc);
                 }
@@ -493,7 +492,8 @@ impl<'a> DeltaFrame<'a> {
             }
             op::COMMIT => {
                 check_exact_len(src.len(), DELTA_COMMIT_LEN)?;
-                let (transfer_id, expected_ops) = (u32_le(src, 4), u32_le(src, 8));
+                let transfer_id = rd_u32(src, 4).ok_or(DeltaError::Truncated)?;
+                let expected_ops = rd_u32(src, 8).ok_or(DeltaError::Truncated)?;
                 if transfer_id == 0 || expected_ops == 0 {
                     return Err(DeltaError::InvalidHeader);
                 }
@@ -556,12 +556,15 @@ impl DeltaAck {
         if dst.len() < DELTA_ACK_LEN {
             return Err(DeltaError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&OTA_DELTA_ACK_MAGIC);
-        dst[2] = OTA_DELTA_VERSION;
-        dst[3] = self.status as u8;
-        dst[4..8].copy_from_slice(&self.transfer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.detail.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.bytes_written.to_le_bytes());
+        let mut w = WireWriter::new(dst);
+        w.bytes(&OTA_DELTA_ACK_MAGIC)
+            .ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(OTA_DELTA_VERSION).ok_or(DeltaError::BufferTooSmall)?;
+        w.u8(self.status as u8).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.transfer_id).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.detail).ok_or(DeltaError::BufferTooSmall)?;
+        w.u32(self.bytes_written)
+            .ok_or(DeltaError::BufferTooSmall)?;
         Ok(DELTA_ACK_LEN)
     }
 
@@ -577,17 +580,17 @@ impl DeltaAck {
         if src.len() > DELTA_ACK_LEN {
             return Err(DeltaError::TrailingBytes);
         }
-        if src[0..2] != OTA_DELTA_ACK_MAGIC {
+        if !has_magic(src, OTA_DELTA_ACK_MAGIC) {
             return Err(DeltaError::BadMagic);
         }
-        if src[2] != OTA_DELTA_VERSION {
+        if rd_u8(src, 2) != Some(OTA_DELTA_VERSION) {
             return Err(DeltaError::UnsupportedVersion);
         }
         Ok(Self {
-            status: DeltaStatus::from_u8(src[3])?,
-            transfer_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            detail: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            bytes_written: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
+            status: DeltaStatus::from_u8(rd_u8(src, 3).ok_or(DeltaError::Truncated)?)?,
+            transfer_id: rd_u32(src, 4).ok_or(DeltaError::Truncated)?,
+            detail: rd_u32(src, 8).ok_or(DeltaError::Truncated)?,
+            bytes_written: rd_u32(src, 12).ok_or(DeltaError::Truncated)?,
         })
     }
 }

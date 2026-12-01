@@ -41,7 +41,7 @@
 //! - `[24..24+2*N]` `sectors_mm`  = `[u16; N]` LE (`RADAR_NO_RETURN_MM = 0xFFFF` = open/no return)
 //! - `[..+4]`   `crc32c`          = `u32` LE covering header + sectors
 
-use crate::crc32c;
+use crate::codec_io::{WireReader, WireWriter, has_magic, rd_u8, verify_crc32c};
 
 /// Magic bytes starting every [`FieldPoseFrame`]: `"FP"`.
 pub const FIELD_POSE_MAGIC: [u8; 2] = *b"FP";
@@ -114,40 +114,6 @@ pub enum RoboticsError {
     InvalidHeader,
     /// Trailing Castagnoli CRC-32C check failed.
     BadCrc,
-}
-
-#[inline]
-const fn u16_le(src: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([src[off], src[off + 1]])
-}
-
-#[inline]
-const fn i16_le(src: &[u8], off: usize) -> i16 {
-    i16::from_le_bytes([src[off], src[off + 1]])
-}
-
-#[inline]
-const fn u32_le(src: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-
-#[inline]
-const fn i32_le(src: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-
-#[inline]
-const fn u64_le(src: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        src[off],
-        src[off + 1],
-        src[off + 2],
-        src[off + 3],
-        src[off + 4],
-        src[off + 5],
-        src[off + 6],
-        src[off + 7],
-    ])
 }
 
 /// Fixed-point 6-DOF field pose and twist estimate (`"FP"` v1, 52 bytes on wire, zero floats).
@@ -240,29 +206,28 @@ impl FieldPoseFrame {
         if dst.len() < FIELD_POSE_LEN {
             return Err(RoboticsError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&FIELD_POSE_MAGIC);
-        dst[2] = FIELD_POSE_VERSION;
-        dst[3] = self.tags_used;
-        dst[4] = self.cams_used;
-        dst[5] = 0;
-        dst[6..8].copy_from_slice(&self.flags.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.seq.to_le_bytes());
-        dst[12..20].copy_from_slice(&self.capture_ts_us.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.x_mm.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.y_mm.to_le_bytes());
-        dst[28..32].copy_from_slice(&self.z_mm.to_le_bytes());
-        dst[32..34].copy_from_slice(&self.roll_cdeg.to_le_bytes());
-        dst[34..36].copy_from_slice(&self.pitch_cdeg.to_le_bytes());
-        dst[36..38].copy_from_slice(&self.yaw_cdeg.to_le_bytes());
-        dst[38..40].copy_from_slice(&self.vx_mm_s.to_le_bytes());
-        dst[40..42].copy_from_slice(&self.vy_mm_s.to_le_bytes());
-        dst[42..44].copy_from_slice(&self.omega_cdeg_s.to_le_bytes());
-        dst[44..46].copy_from_slice(&self.reproj_err_mpix.to_le_bytes());
-        dst[46] = 0;
-        dst[47] = 0;
-        let crc = crc32c(&dst[..48]);
-        dst[48..52].copy_from_slice(&crc.to_le_bytes());
-        Ok(FIELD_POSE_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&FIELD_POSE_MAGIC)
+            .and_then(|()| w.u8(FIELD_POSE_VERSION))
+            .and_then(|()| w.u8(self.tags_used))
+            .and_then(|()| w.u8(self.cams_used))
+            .and_then(|()| w.u8(0))
+            .and_then(|()| w.u16(self.flags))
+            .and_then(|()| w.u32(self.seq))
+            .and_then(|()| w.u64(self.capture_ts_us))
+            .and_then(|()| w.i32(self.x_mm))
+            .and_then(|()| w.i32(self.y_mm))
+            .and_then(|()| w.i32(self.z_mm))
+            .and_then(|()| w.i16(self.roll_cdeg))
+            .and_then(|()| w.i16(self.pitch_cdeg))
+            .and_then(|()| w.i16(self.yaw_cdeg))
+            .and_then(|()| w.i16(self.vx_mm_s))
+            .and_then(|()| w.i16(self.vy_mm_s))
+            .and_then(|()| w.i16(self.omega_cdeg_s))
+            .and_then(|()| w.u16(self.reproj_err_mpix))
+            .and_then(|()| w.u16(0))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(RoboticsError::BufferTooSmall)
     }
 
     /// Decodes and validates an exact 52-byte [`FieldPoseFrame`] (fail-closed).
@@ -277,34 +242,40 @@ impl FieldPoseFrame {
         if src.len() > FIELD_POSE_LEN {
             return Err(RoboticsError::TrailingBytes);
         }
-        if src[0..2] != FIELD_POSE_MAGIC {
+        if !has_magic(src, FIELD_POSE_MAGIC) {
             return Err(RoboticsError::BadMagic);
         }
-        if src[2] != FIELD_POSE_VERSION {
+        if rd_u8(src, 2) != Some(FIELD_POSE_VERSION) {
             return Err(RoboticsError::UnsupportedVersion);
         }
-        if src[5] != 0 || src[46] != 0 || src[47] != 0 {
+        if rd_u8(src, 5) != Some(0) || rd_u8(src, 46) != Some(0) || rd_u8(src, 47) != Some(0) {
             return Err(RoboticsError::InvalidHeader);
         }
-        if crc32c(&src[..48]) != u32_le(src, 48) {
+        if !verify_crc32c(src, 48) {
             return Err(RoboticsError::BadCrc);
         }
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
+        let tags_used = r.u8().ok_or(RoboticsError::Truncated)?;
+        let cams_used = r.u8().ok_or(RoboticsError::Truncated)?;
+        let _ = r.u8();
+        let flags = r.u16().ok_or(RoboticsError::Truncated)?;
         let frame = Self {
-            seq: u32_le(src, 8),
-            capture_ts_us: u64_le(src, 12),
-            x_mm: i32_le(src, 20),
-            y_mm: i32_le(src, 24),
-            z_mm: i32_le(src, 28),
-            roll_cdeg: i16_le(src, 32),
-            pitch_cdeg: i16_le(src, 34),
-            yaw_cdeg: i16_le(src, 36),
-            vx_mm_s: i16_le(src, 38),
-            vy_mm_s: i16_le(src, 40),
-            omega_cdeg_s: i16_le(src, 42),
-            reproj_err_mpix: u16_le(src, 44),
-            tags_used: src[3],
-            cams_used: src[4],
-            flags: u16_le(src, 6),
+            seq: r.u32().ok_or(RoboticsError::Truncated)?,
+            capture_ts_us: r.u64().ok_or(RoboticsError::Truncated)?,
+            x_mm: r.i32().ok_or(RoboticsError::Truncated)?,
+            y_mm: r.i32().ok_or(RoboticsError::Truncated)?,
+            z_mm: r.i32().ok_or(RoboticsError::Truncated)?,
+            roll_cdeg: r.i16().ok_or(RoboticsError::Truncated)?,
+            pitch_cdeg: r.i16().ok_or(RoboticsError::Truncated)?,
+            yaw_cdeg: r.i16().ok_or(RoboticsError::Truncated)?,
+            vx_mm_s: r.i16().ok_or(RoboticsError::Truncated)?,
+            vy_mm_s: r.i16().ok_or(RoboticsError::Truncated)?,
+            omega_cdeg_s: r.i16().ok_or(RoboticsError::Truncated)?,
+            reproj_err_mpix: r.u16().ok_or(RoboticsError::Truncated)?,
+            tags_used,
+            cams_used,
+            flags,
         };
         frame.validate()?;
         Ok(frame)
@@ -351,7 +322,9 @@ impl ObstacleRadarFrame {
             return Err(RoboticsError::InvalidHeader);
         }
         let mut buf = [RADAR_NO_RETURN_MM; RADAR_MAX_SECTORS];
-        buf[..sectors.len()].copy_from_slice(sectors);
+        if let Some(dst) = buf.get_mut(..sectors.len()) {
+            dst.copy_from_slice(sectors);
+        }
         let frame = Self {
             seq,
             capture_ts_us,
@@ -370,7 +343,7 @@ impl ObstacleRadarFrame {
     #[must_use]
     pub fn sectors(&self) -> &[u16] {
         let n = usize::from(self.sector_count).min(RADAR_MAX_SECTORS);
-        &self.sectors_mm[..n]
+        self.sectors_mm.get(..n).unwrap_or(&self.sectors_mm)
     }
 
     /// Returns `(sector_index, dist_mm)` for the closest valid obstacle return (`1..=max_range_mm`),
@@ -427,23 +400,21 @@ impl ObstacleRadarFrame {
         if dst.len() < total {
             return Err(RoboticsError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&RADAR_MAGIC);
-        dst[2] = RADAR_VERSION;
-        dst[3] = self.sector_count;
-        dst[4..6].copy_from_slice(&self.sensor_id.to_le_bytes());
-        dst[6..8].copy_from_slice(&self.fov_cdeg.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.seq.to_le_bytes());
-        dst[12..20].copy_from_slice(&self.capture_ts_us.to_le_bytes());
-        dst[20..22].copy_from_slice(&self.min_range_mm.to_le_bytes());
-        dst[22..24].copy_from_slice(&self.max_range_mm.to_le_bytes());
-        for (i, &d) in self.sectors().iter().enumerate() {
-            let off = RADAR_HEADER_LEN + i * 2;
-            dst[off..off + 2].copy_from_slice(&d.to_le_bytes());
+        let mut w = WireWriter::new(dst);
+        w.bytes(&RADAR_MAGIC)
+            .and_then(|()| w.u8(RADAR_VERSION))
+            .and_then(|()| w.u8(self.sector_count))
+            .and_then(|()| w.u16(self.sensor_id))
+            .and_then(|()| w.u16(self.fov_cdeg))
+            .and_then(|()| w.u32(self.seq))
+            .and_then(|()| w.u64(self.capture_ts_us))
+            .and_then(|()| w.u16(self.min_range_mm))
+            .and_then(|()| w.u16(self.max_range_mm))
+            .ok_or(RoboticsError::BufferTooSmall)?;
+        for &d in self.sectors() {
+            w.u16(d).ok_or(RoboticsError::BufferTooSmall)?;
         }
-        let body_end = total - RADAR_CRC_LEN;
-        let crc = crc32c(&dst[..body_end]);
-        dst[body_end..total].copy_from_slice(&crc.to_le_bytes());
-        Ok(total)
+        w.finish_crc32c().ok_or(RoboticsError::BufferTooSmall)
     }
 
     /// Decodes and validates an [`ObstacleRadarFrame`] fail-closed.
@@ -455,13 +426,13 @@ impl ObstacleRadarFrame {
         if src.len() < RADAR_HEADER_LEN + RADAR_CRC_LEN {
             return Err(RoboticsError::Truncated);
         }
-        if src[0..2] != RADAR_MAGIC {
+        if !has_magic(src, RADAR_MAGIC) {
             return Err(RoboticsError::BadMagic);
         }
-        if src[2] != RADAR_VERSION {
+        if rd_u8(src, 2) != Some(RADAR_VERSION) {
             return Err(RoboticsError::UnsupportedVersion);
         }
-        let sector_count = src[3];
+        let sector_count = rd_u8(src, 3).ok_or(RoboticsError::Truncated)?;
         if sector_count == 0 || usize::from(sector_count) > RADAR_MAX_SECTORS {
             return Err(RoboticsError::InvalidHeader);
         }
@@ -473,23 +444,30 @@ impl ObstacleRadarFrame {
             return Err(RoboticsError::TrailingBytes);
         }
         let body_end = expected - RADAR_CRC_LEN;
-        if crc32c(&src[..body_end]) != u32_le(src, body_end) {
+        if !verify_crc32c(src, body_end) {
             return Err(RoboticsError::BadCrc);
         }
+        let mut r = WireReader::new(src);
+        let _ = r.array::<4>();
+        let sensor_id = r.u16().ok_or(RoboticsError::Truncated)?;
+        let fov_cdeg = r.u16().ok_or(RoboticsError::Truncated)?;
+        let seq = r.u32().ok_or(RoboticsError::Truncated)?;
+        let capture_ts_us = r.u64().ok_or(RoboticsError::Truncated)?;
+        let min_range_mm = r.u16().ok_or(RoboticsError::Truncated)?;
+        let max_range_mm = r.u16().ok_or(RoboticsError::Truncated)?;
         let mut sectors_mm = [RADAR_NO_RETURN_MM; RADAR_MAX_SECTORS];
-        for (i, slot) in sectors_mm[..usize::from(sector_count)]
-            .iter_mut()
-            .enumerate()
-        {
-            *slot = u16_le(src, RADAR_HEADER_LEN + i * 2);
+        if let Some(active) = sectors_mm.get_mut(..usize::from(sector_count)) {
+            for slot in active {
+                *slot = r.u16().ok_or(RoboticsError::Truncated)?;
+            }
         }
         let frame = Self {
-            seq: u32_le(src, 8),
-            capture_ts_us: u64_le(src, 12),
-            sensor_id: u16_le(src, 4),
-            fov_cdeg: u16_le(src, 6),
-            min_range_mm: u16_le(src, 20),
-            max_range_mm: u16_le(src, 22),
+            seq,
+            capture_ts_us,
+            sensor_id,
+            fov_cdeg,
+            min_range_mm,
+            max_range_mm,
             sector_count,
             sectors_mm,
         };

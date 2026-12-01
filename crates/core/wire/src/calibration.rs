@@ -52,6 +52,9 @@
 //! [28..32] crc32c         = u32 LE covering [0..28]
 //! ```
 
+use crate::codec_io::{
+    WireWriter, has_magic, rd_i16, rd_i32, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c,
+};
 use crate::crc32c;
 
 /// Magic bytes starting every encoded [`CameraCalibrationFrame`]: `"CB"`.
@@ -321,36 +324,43 @@ impl CameraCalibrationFrame {
         if dst.len() < CAMERA_CALIB_LEN {
             return Err(CalibrationError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&CAMERA_CALIB_MAGIC);
-        dst[2] = CAMERA_CALIB_VERSION;
-        dst[3] = self.camera_id;
-        dst[4..8].copy_from_slice(&self.target_peer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.calib_seq.to_le_bytes());
-        dst[12..14].copy_from_slice(&self.width.to_le_bytes());
-        dst[14..16].copy_from_slice(&self.height.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.fx_upx.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.fy_upx.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.cx_upx.to_le_bytes());
-        dst[28..32].copy_from_slice(&self.cy_upx.to_le_bytes());
-        dst[32..36].copy_from_slice(&self.k1_e6.to_le_bytes());
-        dst[36..40].copy_from_slice(&self.k2_e6.to_le_bytes());
-        dst[40..44].copy_from_slice(&self.p1_e6.to_le_bytes());
-        dst[44..48].copy_from_slice(&self.p2_e6.to_le_bytes());
-        dst[48..52].copy_from_slice(&self.k3_e6.to_le_bytes());
-        dst[52..56].copy_from_slice(&self.tx_um.to_le_bytes());
-        dst[56..60].copy_from_slice(&self.ty_um.to_le_bytes());
-        dst[60..64].copy_from_slice(&self.tz_um.to_le_bytes());
-        dst[64..66].copy_from_slice(&self.qx_q15.to_le_bytes());
-        dst[66..68].copy_from_slice(&self.qy_q15.to_le_bytes());
-        dst[68..70].copy_from_slice(&self.qz_q15.to_le_bytes());
-        dst[70..72].copy_from_slice(&self.qw_q15.to_le_bytes());
-        dst[72..76].copy_from_slice(&self.reproj_err_upx.to_le_bytes());
-        dst[76..78].copy_from_slice(&self.source_flags.to_le_bytes());
-        dst[78..80].copy_from_slice(&0_u16.to_le_bytes());
-        dst[80..88].copy_from_slice(&self.timestamp_us.to_le_bytes());
-        let crc = crc32c(&dst[..88]);
-        dst[88..92].copy_from_slice(&crc.to_le_bytes());
-        Ok(CAMERA_CALIB_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&CAMERA_CALIB_MAGIC)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u8(CAMERA_CALIB_VERSION)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u8(self.camera_id)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.target_peer_id)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.calib_seq)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u16(self.width).ok_or(CalibrationError::BufferTooSmall)?;
+        w.u16(self.height).ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.fx_upx).ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.fy_upx).ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.cx_upx).ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.cy_upx).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i32(self.k1_e6).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i32(self.k2_e6).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i32(self.p1_e6).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i32(self.p2_e6).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i32(self.k3_e6).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i32(self.tx_um).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i32(self.ty_um).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i32(self.tz_um).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i16(self.qx_q15).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i16(self.qy_q15).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i16(self.qz_q15).ok_or(CalibrationError::BufferTooSmall)?;
+        w.i16(self.qw_q15).ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.reproj_err_upx)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u16(self.source_flags)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u16(0).ok_or(CalibrationError::BufferTooSmall)?;
+        w.u64(self.timestamp_us)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(CalibrationError::BufferTooSmall)
     }
 
     /// Computes the deterministic Castagnoli CRC-32C covering this calibration's canonical fields
@@ -360,31 +370,32 @@ impl CameraCalibrationFrame {
     #[must_use]
     pub fn content_crc32c(&self) -> u32 {
         let mut buf = [0_u8; 76];
-        buf[0..2].copy_from_slice(&CAMERA_CALIB_MAGIC);
-        buf[2] = CAMERA_CALIB_VERSION;
-        buf[3] = self.camera_id;
-        buf[4..8].copy_from_slice(&self.calib_seq.to_le_bytes());
-        buf[8..10].copy_from_slice(&self.width.to_le_bytes());
-        buf[10..12].copy_from_slice(&self.height.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.fx_upx.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.fy_upx.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.cx_upx.to_le_bytes());
-        buf[24..28].copy_from_slice(&self.cy_upx.to_le_bytes());
-        buf[28..32].copy_from_slice(&self.k1_e6.to_le_bytes());
-        buf[32..36].copy_from_slice(&self.k2_e6.to_le_bytes());
-        buf[36..40].copy_from_slice(&self.p1_e6.to_le_bytes());
-        buf[40..44].copy_from_slice(&self.p2_e6.to_le_bytes());
-        buf[44..48].copy_from_slice(&self.k3_e6.to_le_bytes());
-        buf[48..52].copy_from_slice(&self.tx_um.to_le_bytes());
-        buf[52..56].copy_from_slice(&self.ty_um.to_le_bytes());
-        buf[56..60].copy_from_slice(&self.tz_um.to_le_bytes());
-        buf[60..62].copy_from_slice(&self.qx_q15.to_le_bytes());
-        buf[62..64].copy_from_slice(&self.qy_q15.to_le_bytes());
-        buf[64..66].copy_from_slice(&self.qz_q15.to_le_bytes());
-        buf[66..68].copy_from_slice(&self.qw_q15.to_le_bytes());
-        buf[68..72].copy_from_slice(&self.reproj_err_upx.to_le_bytes());
-        buf[72..74].copy_from_slice(&self.source_flags.to_le_bytes());
-        buf[74..76].copy_from_slice(&0_u16.to_le_bytes());
+        let mut w = WireWriter::new(&mut buf);
+        let _ = w.bytes(&CAMERA_CALIB_MAGIC);
+        let _ = w.u8(CAMERA_CALIB_VERSION);
+        let _ = w.u8(self.camera_id);
+        let _ = w.u32(self.calib_seq);
+        let _ = w.u16(self.width);
+        let _ = w.u16(self.height);
+        let _ = w.u32(self.fx_upx);
+        let _ = w.u32(self.fy_upx);
+        let _ = w.u32(self.cx_upx);
+        let _ = w.u32(self.cy_upx);
+        let _ = w.i32(self.k1_e6);
+        let _ = w.i32(self.k2_e6);
+        let _ = w.i32(self.p1_e6);
+        let _ = w.i32(self.p2_e6);
+        let _ = w.i32(self.k3_e6);
+        let _ = w.i32(self.tx_um);
+        let _ = w.i32(self.ty_um);
+        let _ = w.i32(self.tz_um);
+        let _ = w.i16(self.qx_q15);
+        let _ = w.i16(self.qy_q15);
+        let _ = w.i16(self.qz_q15);
+        let _ = w.i16(self.qw_q15);
+        let _ = w.u32(self.reproj_err_upx);
+        let _ = w.u16(self.source_flags);
+        let _ = w.u16(0);
         crc32c(&buf)
     }
 
@@ -403,47 +414,43 @@ impl CameraCalibrationFrame {
         if src.len() > CAMERA_CALIB_LEN {
             return Err(CalibrationError::TrailingBytes);
         }
-        if src[0..2] != CAMERA_CALIB_MAGIC {
+        if !has_magic(src, CAMERA_CALIB_MAGIC) {
             return Err(CalibrationError::BadMagic);
         }
-        if src[2] != CAMERA_CALIB_VERSION {
+        if rd_u8(src, 2) != Some(CAMERA_CALIB_VERSION) {
             return Err(CalibrationError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[88], src[89], src[90], src[91]]);
-        if crc32c(&src[..88]) != want_crc {
+        if !verify_crc32c(src, 88) {
             return Err(CalibrationError::BadCrc);
         }
-        let reserved = u16::from_le_bytes([src[78], src[79]]);
-        if reserved != 0 {
+        if rd_u16(src, 78) != Some(0) {
             return Err(CalibrationError::InvalidHeader);
         }
         Ok(Self {
-            camera_id: src[3],
-            target_peer_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            calib_seq: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            width: u16::from_le_bytes([src[12], src[13]]),
-            height: u16::from_le_bytes([src[14], src[15]]),
-            fx_upx: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            fy_upx: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            cx_upx: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            cy_upx: u32::from_le_bytes([src[28], src[29], src[30], src[31]]),
-            k1_e6: i32::from_le_bytes([src[32], src[33], src[34], src[35]]),
-            k2_e6: i32::from_le_bytes([src[36], src[37], src[38], src[39]]),
-            p1_e6: i32::from_le_bytes([src[40], src[41], src[42], src[43]]),
-            p2_e6: i32::from_le_bytes([src[44], src[45], src[46], src[47]]),
-            k3_e6: i32::from_le_bytes([src[48], src[49], src[50], src[51]]),
-            tx_um: i32::from_le_bytes([src[52], src[53], src[54], src[55]]),
-            ty_um: i32::from_le_bytes([src[56], src[57], src[58], src[59]]),
-            tz_um: i32::from_le_bytes([src[60], src[61], src[62], src[63]]),
-            qx_q15: i16::from_le_bytes([src[64], src[65]]),
-            qy_q15: i16::from_le_bytes([src[66], src[67]]),
-            qz_q15: i16::from_le_bytes([src[68], src[69]]),
-            qw_q15: i16::from_le_bytes([src[70], src[71]]),
-            reproj_err_upx: u32::from_le_bytes([src[72], src[73], src[74], src[75]]),
-            source_flags: u16::from_le_bytes([src[76], src[77]]),
-            timestamp_us: u64::from_le_bytes([
-                src[80], src[81], src[82], src[83], src[84], src[85], src[86], src[87],
-            ]),
+            camera_id: rd_u8(src, 3).ok_or(CalibrationError::Truncated)?,
+            target_peer_id: rd_u32(src, 4).ok_or(CalibrationError::Truncated)?,
+            calib_seq: rd_u32(src, 8).ok_or(CalibrationError::Truncated)?,
+            width: rd_u16(src, 12).ok_or(CalibrationError::Truncated)?,
+            height: rd_u16(src, 14).ok_or(CalibrationError::Truncated)?,
+            fx_upx: rd_u32(src, 16).ok_or(CalibrationError::Truncated)?,
+            fy_upx: rd_u32(src, 20).ok_or(CalibrationError::Truncated)?,
+            cx_upx: rd_u32(src, 24).ok_or(CalibrationError::Truncated)?,
+            cy_upx: rd_u32(src, 28).ok_or(CalibrationError::Truncated)?,
+            k1_e6: rd_i32(src, 32).ok_or(CalibrationError::Truncated)?,
+            k2_e6: rd_i32(src, 36).ok_or(CalibrationError::Truncated)?,
+            p1_e6: rd_i32(src, 40).ok_or(CalibrationError::Truncated)?,
+            p2_e6: rd_i32(src, 44).ok_or(CalibrationError::Truncated)?,
+            k3_e6: rd_i32(src, 48).ok_or(CalibrationError::Truncated)?,
+            tx_um: rd_i32(src, 52).ok_or(CalibrationError::Truncated)?,
+            ty_um: rd_i32(src, 56).ok_or(CalibrationError::Truncated)?,
+            tz_um: rd_i32(src, 60).ok_or(CalibrationError::Truncated)?,
+            qx_q15: rd_i16(src, 64).ok_or(CalibrationError::Truncated)?,
+            qy_q15: rd_i16(src, 66).ok_or(CalibrationError::Truncated)?,
+            qz_q15: rd_i16(src, 68).ok_or(CalibrationError::Truncated)?,
+            qw_q15: rd_i16(src, 70).ok_or(CalibrationError::Truncated)?,
+            reproj_err_upx: rd_u32(src, 72).ok_or(CalibrationError::Truncated)?,
+            source_flags: rd_u16(src, 76).ok_or(CalibrationError::Truncated)?,
+            timestamp_us: rd_u64(src, 80).ok_or(CalibrationError::Truncated)?,
         })
     }
 
@@ -524,20 +531,29 @@ impl CalibrationAckFrame {
         if dst.len() < CAMERA_CALIB_ACK_LEN {
             return Err(CalibrationError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&CAMERA_CALIB_ACK_MAGIC);
-        dst[2] = CAMERA_CALIB_VERSION;
-        dst[3] = self.status as u8;
-        dst[4..8].copy_from_slice(&self.node_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.calib_seq.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.active_seq.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.applied_crc32c.to_le_bytes());
-        dst[20] = self.camera_id;
-        dst[21] = self.reason_code;
-        dst[22..24].copy_from_slice(&0_u16.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.echo_ts_lo_us.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(CAMERA_CALIB_ACK_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&CAMERA_CALIB_ACK_MAGIC)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u8(CAMERA_CALIB_VERSION)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u8(self.status as u8)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.node_id)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.calib_seq)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.active_seq)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.applied_crc32c)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u8(self.camera_id)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u8(self.reason_code)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.u16(0).ok_or(CalibrationError::BufferTooSmall)?;
+        w.u32(self.echo_ts_lo_us)
+            .ok_or(CalibrationError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(CalibrationError::BufferTooSmall)
     }
 
     /// Decodes and validates an exact 32-byte `"CA"` v1 [`CalibrationAckFrame`] fail-closed.
@@ -552,31 +568,31 @@ impl CalibrationAckFrame {
         if src.len() > CAMERA_CALIB_ACK_LEN {
             return Err(CalibrationError::TrailingBytes);
         }
-        if src[0..2] != CAMERA_CALIB_ACK_MAGIC {
+        if !has_magic(src, CAMERA_CALIB_ACK_MAGIC) {
             return Err(CalibrationError::BadMagic);
         }
-        if src[2] != CAMERA_CALIB_VERSION {
+        if rd_u8(src, 2) != Some(CAMERA_CALIB_VERSION) {
             return Err(CalibrationError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(CalibrationError::BadCrc);
         }
-        let status = CalibrationAckStatus::from_u8(src[3])?;
-        let node_id = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
-        let reserved = u16::from_le_bytes([src[22], src[23]]);
+        let status =
+            CalibrationAckStatus::from_u8(rd_u8(src, 3).ok_or(CalibrationError::Truncated)?)?;
+        let node_id = rd_u32(src, 4).ok_or(CalibrationError::Truncated)?;
+        let reserved = rd_u16(src, 22).ok_or(CalibrationError::Truncated)?;
         if node_id == 0 || reserved != 0 {
             return Err(CalibrationError::InvalidHeader);
         }
         Ok(Self {
             status,
             node_id,
-            calib_seq: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            active_seq: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            applied_crc32c: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            camera_id: src[20],
-            reason_code: src[21],
-            echo_ts_lo_us: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
+            calib_seq: rd_u32(src, 8).ok_or(CalibrationError::Truncated)?,
+            active_seq: rd_u32(src, 12).ok_or(CalibrationError::Truncated)?,
+            applied_crc32c: rd_u32(src, 16).ok_or(CalibrationError::Truncated)?,
+            camera_id: rd_u8(src, 20).ok_or(CalibrationError::Truncated)?,
+            reason_code: rd_u8(src, 21).ok_or(CalibrationError::Truncated)?,
+            echo_ts_lo_us: rd_u32(src, 24).ok_or(CalibrationError::Truncated)?,
         })
     }
 }

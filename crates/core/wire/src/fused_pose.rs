@@ -27,7 +27,9 @@
 //! [52..56] crc32c                = u32 LE covering [0..52]
 //! ```
 
-use crate::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_i16, rd_i32, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c,
+};
 
 /// Magic bytes starting every encoded [`FusedPoseObservationFrame`]: `"FP"`.
 pub const FUSED_POSE_MAGIC: [u8; 2] = *b"FP";
@@ -223,30 +225,30 @@ impl FusedPoseObservationFrame {
     ///
     /// [`FusedPoseError::BufferTooSmall`].
     pub fn encode_unvalidated(&self, dst: &mut [u8]) -> Result<usize, FusedPoseError> {
-        if dst.len() < FUSED_POSE_LEN {
-            return Err(FusedPoseError::BufferTooSmall);
-        }
-        dst[0..2].copy_from_slice(&FUSED_POSE_MAGIC);
-        dst[2] = FUSED_POSE_VERSION;
-        dst[3] = self.camera_id;
-        dst[4..8].copy_from_slice(&self.peer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.frame_seq.to_le_bytes());
-        dst[12..20].copy_from_slice(&self.capture_ts_us.to_le_bytes());
-        dst[20..22].copy_from_slice(&self.tag_count.to_le_bytes());
-        dst[22..24].copy_from_slice(&self.ambiguity_ratio_milli.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.avg_reproj_upx.to_le_bytes());
-        dst[28..32].copy_from_slice(&self.x_um.to_le_bytes());
-        dst[32..36].copy_from_slice(&self.y_um.to_le_bytes());
-        dst[36..40].copy_from_slice(&self.z_um.to_le_bytes());
-        dst[40..42].copy_from_slice(&self.qx_q15.to_le_bytes());
-        dst[42..44].copy_from_slice(&self.qy_q15.to_le_bytes());
-        dst[44..46].copy_from_slice(&self.qz_q15.to_le_bytes());
-        dst[46..48].copy_from_slice(&self.qw_q15.to_le_bytes());
-        dst[48..50].copy_from_slice(&self.quality_weight.to_le_bytes());
-        dst[50..52].copy_from_slice(&self.flags.to_le_bytes());
-        let crc = crc32c(&dst[..52]);
-        dst[52..56].copy_from_slice(&crc.to_le_bytes());
-        Ok(FUSED_POSE_LEN)
+        let out = dst
+            .get_mut(..FUSED_POSE_LEN)
+            .ok_or(FusedPoseError::BufferTooSmall)?;
+        let mut w = WireWriter::new(out);
+        w.bytes(&FUSED_POSE_MAGIC)
+            .and_then(|()| w.u8(FUSED_POSE_VERSION))
+            .and_then(|()| w.u8(self.camera_id))
+            .and_then(|()| w.u32(self.peer_id))
+            .and_then(|()| w.u32(self.frame_seq))
+            .and_then(|()| w.u64(self.capture_ts_us))
+            .and_then(|()| w.u16(self.tag_count))
+            .and_then(|()| w.u16(self.ambiguity_ratio_milli))
+            .and_then(|()| w.u32(self.avg_reproj_upx))
+            .and_then(|()| w.i32(self.x_um))
+            .and_then(|()| w.i32(self.y_um))
+            .and_then(|()| w.i32(self.z_um))
+            .and_then(|()| w.i16(self.qx_q15))
+            .and_then(|()| w.i16(self.qy_q15))
+            .and_then(|()| w.i16(self.qz_q15))
+            .and_then(|()| w.i16(self.qw_q15))
+            .and_then(|()| w.u16(self.quality_weight))
+            .and_then(|()| w.u16(self.flags))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(FusedPoseError::BufferTooSmall)
     }
 
     /// Decodes and validates one exact 56-byte `"FP"` v1 frame fail-closed.
@@ -261,35 +263,32 @@ impl FusedPoseObservationFrame {
         if src.len() > FUSED_POSE_LEN {
             return Err(FusedPoseError::TrailingBytes);
         }
-        if src[0..2] != FUSED_POSE_MAGIC {
+        if !has_magic(src, FUSED_POSE_MAGIC) {
             return Err(FusedPoseError::BadMagic);
         }
-        if src[2] != FUSED_POSE_VERSION {
+        if rd_u8(src, 2) != Some(FUSED_POSE_VERSION) {
             return Err(FusedPoseError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[52], src[53], src[54], src[55]]);
-        if crc32c(&src[..52]) != want_crc {
+        if !verify_crc32c(src, 52) {
             return Err(FusedPoseError::BadCrc);
         }
         let obs = Self {
-            camera_id: src[3],
-            peer_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            frame_seq: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            capture_ts_us: u64::from_le_bytes([
-                src[12], src[13], src[14], src[15], src[16], src[17], src[18], src[19],
-            ]),
-            tag_count: u16::from_le_bytes([src[20], src[21]]),
-            ambiguity_ratio_milli: u16::from_le_bytes([src[22], src[23]]),
-            avg_reproj_upx: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            x_um: i32::from_le_bytes([src[28], src[29], src[30], src[31]]),
-            y_um: i32::from_le_bytes([src[32], src[33], src[34], src[35]]),
-            z_um: i32::from_le_bytes([src[36], src[37], src[38], src[39]]),
-            qx_q15: i16::from_le_bytes([src[40], src[41]]),
-            qy_q15: i16::from_le_bytes([src[42], src[43]]),
-            qz_q15: i16::from_le_bytes([src[44], src[45]]),
-            qw_q15: i16::from_le_bytes([src[46], src[47]]),
-            quality_weight: u16::from_le_bytes([src[48], src[49]]),
-            flags: u16::from_le_bytes([src[50], src[51]]),
+            camera_id: rd_u8(src, 3).ok_or(FusedPoseError::Truncated)?,
+            peer_id: rd_u32(src, 4).ok_or(FusedPoseError::Truncated)?,
+            frame_seq: rd_u32(src, 8).ok_or(FusedPoseError::Truncated)?,
+            capture_ts_us: rd_u64(src, 12).ok_or(FusedPoseError::Truncated)?,
+            tag_count: rd_u16(src, 20).ok_or(FusedPoseError::Truncated)?,
+            ambiguity_ratio_milli: rd_u16(src, 22).ok_or(FusedPoseError::Truncated)?,
+            avg_reproj_upx: rd_u32(src, 24).ok_or(FusedPoseError::Truncated)?,
+            x_um: rd_i32(src, 28).ok_or(FusedPoseError::Truncated)?,
+            y_um: rd_i32(src, 32).ok_or(FusedPoseError::Truncated)?,
+            z_um: rd_i32(src, 36).ok_or(FusedPoseError::Truncated)?,
+            qx_q15: rd_i16(src, 40).ok_or(FusedPoseError::Truncated)?,
+            qy_q15: rd_i16(src, 42).ok_or(FusedPoseError::Truncated)?,
+            qz_q15: rd_i16(src, 44).ok_or(FusedPoseError::Truncated)?,
+            qw_q15: rd_i16(src, 46).ok_or(FusedPoseError::Truncated)?,
+            quality_weight: rd_u16(src, 48).ok_or(FusedPoseError::Truncated)?,
+            flags: rd_u16(src, 50).ok_or(FusedPoseError::Truncated)?,
         };
         validate_pose_observation(&obs)?;
         Ok(obs)

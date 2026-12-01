@@ -8,7 +8,7 @@
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division, strictly zero
 //! `min` fields.
 
-use crate::crc32c;
+use crate::codec_io::{WireWriter, has_magic, rd_u8, rd_u16, rd_u32, verify_crc32c};
 
 /// Magic bytes for `"PC"` v1 coordinator-to-node pacing commands.
 pub const PACING_CMD_MAGIC: [u8; 2] = *b"PC";
@@ -221,20 +221,25 @@ impl PacingCommandFrame {
         if dst.len() < PACING_CMD_LEN {
             return Err(PacingError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&PACING_CMD_MAGIC);
-        dst[2] = PACING_VERSION;
-        dst[3] = self.action as u8;
-        dst[4] = self.flags;
-        dst[5] = 0;
-        dst[6..8].copy_from_slice(&self.requested_slices.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.coordinator_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.target_node_id.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.cmd_seq.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.requested_vts.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.requested_period_us.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(PACING_CMD_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&PACING_CMD_MAGIC)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u8(PACING_VERSION).ok_or(PacingError::BufferTooSmall)?;
+        w.u8(self.action as u8).ok_or(PacingError::BufferTooSmall)?;
+        w.u8(self.flags).ok_or(PacingError::BufferTooSmall)?;
+        w.u8(0).ok_or(PacingError::BufferTooSmall)?;
+        w.u16(self.requested_slices)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.coordinator_id)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.target_node_id)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.cmd_seq).ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.requested_vts)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.requested_period_us)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(PacingError::BufferTooSmall)
     }
 
     /// Decodes and validates a `"PC"` v1 frame (`32 B`) from `src`.
@@ -246,28 +251,28 @@ impl PacingCommandFrame {
         if src.len() != PACING_CMD_LEN {
             return Err(PacingError::InvalidLength);
         }
-        if src[0..2] != PACING_CMD_MAGIC {
+        if !has_magic(src, PACING_CMD_MAGIC) {
             return Err(PacingError::BadMagic);
         }
-        if src[2] != PACING_VERSION {
-            return Err(PacingError::UnsupportedVersion(src[2]));
+        let version = rd_u8(src, 2).ok_or(PacingError::InvalidLength)?;
+        if version != PACING_VERSION {
+            return Err(PacingError::UnsupportedVersion(version));
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(PacingError::BadCrc);
         }
-        if src[5] != 0 {
+        if rd_u8(src, 5) != Some(0) {
             return Err(PacingError::NonZeroReserved);
         }
         let frame = Self {
-            coordinator_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            target_node_id: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            cmd_seq: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            action: PacingAction::from_u8(src[3])?,
-            requested_vts: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            requested_period_us: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            requested_slices: u16::from_le_bytes([src[6], src[7]]),
-            flags: src[4],
+            coordinator_id: rd_u32(src, 8).ok_or(PacingError::InvalidLength)?,
+            target_node_id: rd_u32(src, 12).ok_or(PacingError::InvalidLength)?,
+            cmd_seq: rd_u32(src, 16).ok_or(PacingError::InvalidLength)?,
+            action: PacingAction::from_u8(rd_u8(src, 3).ok_or(PacingError::InvalidLength)?)?,
+            requested_vts: rd_u32(src, 20).ok_or(PacingError::InvalidLength)?,
+            requested_period_us: rd_u32(src, 24).ok_or(PacingError::InvalidLength)?,
+            requested_slices: rd_u16(src, 6).ok_or(PacingError::InvalidLength)?,
+            flags: rd_u8(src, 4).ok_or(PacingError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -334,19 +339,23 @@ impl PacingAckFrame {
         if dst.len() < PACING_ACK_LEN {
             return Err(PacingError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&PACING_ACK_MAGIC);
-        dst[2] = PACING_VERSION;
-        dst[3] = self.status as u8;
-        dst[4..8].copy_from_slice(&self.node_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.coordinator_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.acked_cmd_seq.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.applied_vts.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.applied_period_us.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.applied_exposure_us.to_le_bytes());
-        dst[28..32].copy_from_slice(&self.headroom_us.to_le_bytes());
-        let crc = crc32c(&dst[..32]);
-        dst[32..36].copy_from_slice(&crc.to_le_bytes());
-        Ok(PACING_ACK_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&PACING_ACK_MAGIC)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u8(PACING_VERSION).ok_or(PacingError::BufferTooSmall)?;
+        w.u8(self.status as u8).ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.node_id).ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.coordinator_id)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.acked_cmd_seq)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.applied_vts).ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.applied_period_us)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.applied_exposure_us)
+            .ok_or(PacingError::BufferTooSmall)?;
+        w.u32(self.headroom_us).ok_or(PacingError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(PacingError::BufferTooSmall)
     }
 
     /// Decodes and validates a `"PA"` v1 frame (`36 B`) from `src`.
@@ -358,25 +367,25 @@ impl PacingAckFrame {
         if src.len() != PACING_ACK_LEN {
             return Err(PacingError::InvalidLength);
         }
-        if src[0..2] != PACING_ACK_MAGIC {
+        if !has_magic(src, PACING_ACK_MAGIC) {
             return Err(PacingError::BadMagic);
         }
-        if src[2] != PACING_VERSION {
-            return Err(PacingError::UnsupportedVersion(src[2]));
+        let version = rd_u8(src, 2).ok_or(PacingError::InvalidLength)?;
+        if version != PACING_VERSION {
+            return Err(PacingError::UnsupportedVersion(version));
         }
-        let want_crc = u32::from_le_bytes([src[32], src[33], src[34], src[35]]);
-        if crc32c(&src[..32]) != want_crc {
+        if !verify_crc32c(src, 32) {
             return Err(PacingError::BadCrc);
         }
         let frame = Self {
-            node_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            coordinator_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            acked_cmd_seq: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            status: PacingAckStatus::from_u8(src[3])?,
-            applied_vts: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            applied_period_us: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            applied_exposure_us: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            headroom_us: u32::from_le_bytes([src[28], src[29], src[30], src[31]]),
+            node_id: rd_u32(src, 4).ok_or(PacingError::InvalidLength)?,
+            coordinator_id: rd_u32(src, 8).ok_or(PacingError::InvalidLength)?,
+            acked_cmd_seq: rd_u32(src, 12).ok_or(PacingError::InvalidLength)?,
+            status: PacingAckStatus::from_u8(rd_u8(src, 3).ok_or(PacingError::InvalidLength)?)?,
+            applied_vts: rd_u32(src, 16).ok_or(PacingError::InvalidLength)?,
+            applied_period_us: rd_u32(src, 20).ok_or(PacingError::InvalidLength)?,
+            applied_exposure_us: rd_u32(src, 24).ok_or(PacingError::InvalidLength)?,
+            headroom_us: rd_u32(src, 28).ok_or(PacingError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -386,6 +395,7 @@ impl PacingAckFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc32c;
 
     #[test]
     fn pacing_command_and_ack_round_trip_and_reject_tamper_and_bad_bounds() {

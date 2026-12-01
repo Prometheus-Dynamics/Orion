@@ -32,7 +32,9 @@
 //! **Trailer ([`VISION_CRC_LEN`] = 4 bytes):**
 //! - Castagnoli CRC-32C (`u32` LE) covering `[0..28 + tag_count * 44]`.
 
-use crate::crc32c;
+use crate::codec_io::{
+    WireReader, WireWriter, has_magic, rd_u8, verify_crc32c, wr_u8, write_crc32c,
+};
 
 /// Magic bytes starting every encoded vision frame: `"VF"`.
 pub const VISION_MAGIC: [u8; 2] = *b"VF";
@@ -253,24 +255,22 @@ impl TagObservation {
         if dst.len() < TAG_OBS_LEN {
             return Err(VisionError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&self.tag_id.to_le_bytes());
-        dst[2] = self.hamming;
-        dst[3] = self.decision_margin;
-        for (i, &c) in self.corners_q4.iter().enumerate() {
-            let off = 4 + i * 2;
-            dst[off..off + 2].copy_from_slice(&c.to_le_bytes());
+        let mut w = WireWriter::new(dst);
+        w.u16(self.tag_id)
+            .and_then(|()| w.u8(self.hamming))
+            .and_then(|()| w.u8(self.decision_margin))
+            .ok_or(VisionError::BufferTooSmall)?;
+        for &c in &self.corners_q4 {
+            w.i16(c).ok_or(VisionError::BufferTooSmall)?;
         }
-        dst[20] = u8::from(self.pose_valid);
-        dst[21] = 0;
-        dst[22] = 0;
-        dst[23] = 0;
-        for (i, &t) in self.translation_q12_mm.iter().enumerate() {
-            let off = 24 + i * 4;
-            dst[off..off + 4].copy_from_slice(&t.to_le_bytes());
+        w.u8(u8::from(self.pose_valid))
+            .and_then(|()| w.bytes(&[0, 0, 0]))
+            .ok_or(VisionError::BufferTooSmall)?;
+        for &t in &self.translation_q12_mm {
+            w.i32(t).ok_or(VisionError::BufferTooSmall)?;
         }
-        for (i, &q) in self.quat_q14.iter().enumerate() {
-            let off = 36 + i * 2;
-            dst[off..off + 2].copy_from_slice(&q.to_le_bytes());
+        for &q in &self.quat_q14 {
+            w.i16(q).ok_or(VisionError::BufferTooSmall)?;
         }
         Ok(TAG_OBS_LEN)
     }
@@ -284,29 +284,31 @@ impl TagObservation {
         if src.len() < TAG_OBS_LEN {
             return Err(VisionError::Truncated);
         }
-        let pose_byte = src[20];
-        if pose_byte > 1 || src[21] != 0 || src[22] != 0 || src[23] != 0 {
+        let mut r = WireReader::new(src);
+        let tag_id = r.u16().ok_or(VisionError::Truncated)?;
+        let hamming = r.u8().ok_or(VisionError::Truncated)?;
+        let decision_margin = r.u8().ok_or(VisionError::Truncated)?;
+        let mut corners_q4 = [0_i16; 8];
+        for slot in &mut corners_q4 {
+            *slot = r.i16().ok_or(VisionError::Truncated)?;
+        }
+        let pose_byte = r.u8().ok_or(VisionError::Truncated)?;
+        let reserved = r.array::<3>().ok_or(VisionError::Truncated)?;
+        if pose_byte > 1 || reserved != [0, 0, 0] {
             return Err(VisionError::InvalidTag);
         }
-        let mut corners_q4 = [0_i16; 8];
-        for (i, slot) in corners_q4.iter_mut().enumerate() {
-            let off = 4 + i * 2;
-            *slot = i16::from_le_bytes([src[off], src[off + 1]]);
-        }
         let mut translation_q12_mm = [0_i32; 3];
-        for (i, slot) in translation_q12_mm.iter_mut().enumerate() {
-            let off = 24 + i * 4;
-            *slot = i32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+        for slot in &mut translation_q12_mm {
+            *slot = r.i32().ok_or(VisionError::Truncated)?;
         }
         let mut quat_q14 = [0_i16; 4];
-        for (i, slot) in quat_q14.iter_mut().enumerate() {
-            let off = 36 + i * 2;
-            *slot = i16::from_le_bytes([src[off], src[off + 1]]);
+        for slot in &mut quat_q14 {
+            *slot = r.i16().ok_or(VisionError::Truncated)?;
         }
         let obs = Self {
-            tag_id: u16::from_le_bytes([src[0], src[1]]),
-            hamming: src[2],
-            decision_margin: src[3],
+            tag_id,
+            hamming,
+            decision_margin,
             corners_q4,
             pose_valid: pose_byte == 1,
             translation_q12_mm,
@@ -338,17 +340,19 @@ impl<'a> VisionFrameWriter<'a> {
         if buf.len() < VISION_HEADER_LEN + VISION_CRC_LEN {
             return Err(VisionError::BufferTooSmall);
         }
-        buf[0..2].copy_from_slice(&VISION_MAGIC);
-        buf[2] = VISION_VERSION;
-        buf[3] = hdr.flags;
-        buf[4..6].copy_from_slice(&hdr.sensor_id.to_le_bytes());
-        buf[6] = 0;
-        buf[7] = 0;
-        buf[8..12].copy_from_slice(&hdr.seq.to_le_bytes());
-        buf[12..20].copy_from_slice(&hdr.capture_ts_us.to_le_bytes());
-        buf[20..24].copy_from_slice(&hdr.detect_us.to_le_bytes());
-        buf[24..26].copy_from_slice(&hdr.frame_w.to_le_bytes());
-        buf[26..28].copy_from_slice(&hdr.frame_h.to_le_bytes());
+        let mut w = WireWriter::new(buf);
+        w.bytes(&VISION_MAGIC)
+            .and_then(|()| w.u8(VISION_VERSION))
+            .and_then(|()| w.u8(hdr.flags))
+            .and_then(|()| w.u16(hdr.sensor_id))
+            .and_then(|()| w.u8(0))
+            .and_then(|()| w.u8(0))
+            .and_then(|()| w.u32(hdr.seq))
+            .and_then(|()| w.u64(hdr.capture_ts_us))
+            .and_then(|()| w.u32(hdr.detect_us))
+            .and_then(|()| w.u16(hdr.frame_w))
+            .and_then(|()| w.u16(hdr.frame_h))
+            .ok_or(VisionError::BufferTooSmall)?;
         Ok(Self {
             buf,
             count: 0,
@@ -369,13 +373,17 @@ impl<'a> VisionFrameWriter<'a> {
             .pos
             .checked_add(TAG_OBS_LEN)
             .ok_or(VisionError::BufferTooSmall)?;
-        if end + VISION_CRC_LEN > self.buf.len() {
+        if end.saturating_add(VISION_CRC_LEN) > self.buf.len() {
             return Err(VisionError::BufferTooSmall);
         }
-        obs.encode(&mut self.buf[self.pos..end])?;
+        let dst = self
+            .buf
+            .get_mut(self.pos..end)
+            .ok_or(VisionError::BufferTooSmall)?;
+        obs.encode(dst)?;
         self.pos = end;
         self.count += 1;
-        self.buf[6] = self.count;
+        let _ = wr_u8(self.buf, 6, self.count);
         Ok(())
     }
 
@@ -388,10 +396,9 @@ impl<'a> VisionFrameWriter<'a> {
     /// Writes the trailing Castagnoli CRC-32C and returns the exact encoded frame slice.
     #[must_use]
     pub fn finish(self) -> &'a [u8] {
-        let crc = crc32c(&self.buf[..self.pos]);
-        let end = self.pos + VISION_CRC_LEN;
-        self.buf[self.pos..end].copy_from_slice(&crc.to_le_bytes());
-        &self.buf[..end]
+        let _ = write_crc32c(self.buf, self.pos);
+        let end = self.pos.saturating_add(VISION_CRC_LEN);
+        self.buf.get(..end).unwrap_or(self.buf)
     }
 }
 
@@ -413,27 +420,29 @@ impl<'a> VisionFrameView<'a> {
         if bytes.len() < VISION_HEADER_LEN + VISION_CRC_LEN {
             return Err(VisionError::Truncated);
         }
-        if bytes[0..2] != VISION_MAGIC {
+        if !has_magic(bytes, VISION_MAGIC) {
             return Err(VisionError::BadMagic);
         }
-        if bytes[2] != VISION_VERSION {
+        if rd_u8(bytes, 2) != Some(VISION_VERSION) {
             return Err(VisionError::UnsupportedVersion);
         }
-        if bytes[7] != 0 {
+        let mut r = WireReader::new(bytes);
+        let _ = r.array::<3>();
+        let flags = r.u8().ok_or(VisionError::Truncated)?;
+        let sensor_id = r.u16().ok_or(VisionError::Truncated)?;
+        let tag_count = r.u8().ok_or(VisionError::Truncated)?;
+        if r.u8().ok_or(VisionError::Truncated)? != 0 {
             return Err(VisionError::InvalidHeader);
         }
         let header = VisionFrameHeader {
-            sensor_id: u16::from_le_bytes([bytes[4], bytes[5]]),
-            seq: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            capture_ts_us: u64::from_le_bytes([
-                bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18],
-                bytes[19],
-            ]),
-            detect_us: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
-            frame_w: u16::from_le_bytes([bytes[24], bytes[25]]),
-            frame_h: u16::from_le_bytes([bytes[26], bytes[27]]),
-            flags: bytes[3],
-            tag_count: bytes[6],
+            sensor_id,
+            seq: r.u32().ok_or(VisionError::Truncated)?,
+            capture_ts_us: r.u64().ok_or(VisionError::Truncated)?,
+            detect_us: r.u32().ok_or(VisionError::Truncated)?,
+            frame_w: r.u16().ok_or(VisionError::Truncated)?,
+            frame_h: r.u16().ok_or(VisionError::Truncated)?,
+            flags,
+            tag_count,
         };
         header.validate()?;
 
@@ -446,20 +455,19 @@ impl<'a> VisionFrameView<'a> {
         }
 
         let body_end = expected - VISION_CRC_LEN;
-        let want_crc = u32::from_le_bytes([
-            bytes[body_end],
-            bytes[body_end + 1],
-            bytes[body_end + 2],
-            bytes[body_end + 3],
-        ]);
-        if crc32c(&bytes[..body_end]) != want_crc {
+        if !verify_crc32c(bytes, body_end) {
             return Err(VisionError::BadCrc);
         }
 
-        let tags_bytes = &bytes[VISION_HEADER_LEN..body_end];
+        let tags_bytes = bytes
+            .get(VISION_HEADER_LEN..body_end)
+            .ok_or(VisionError::Truncated)?;
         let mut at = 0_usize;
         while at < tags_bytes.len() {
-            let _ = TagObservation::decode_prefix(&tags_bytes[at..at + TAG_OBS_LEN])?;
+            let chunk = tags_bytes
+                .get(at..at + TAG_OBS_LEN)
+                .ok_or(VisionError::Truncated)?;
+            let _ = TagObservation::decode_prefix(chunk)?;
             at += TAG_OBS_LEN;
         }
         Ok(Self { header, tags_bytes })
@@ -482,10 +490,8 @@ impl<'a> VisionFrameView<'a> {
     pub fn tag(&self, index: usize) -> Option<TagObservation> {
         let start = index.checked_mul(TAG_OBS_LEN)?;
         let end = start.checked_add(TAG_OBS_LEN)?;
-        if end > self.tags_bytes.len() {
-            return None;
-        }
-        TagObservation::decode_prefix(&self.tags_bytes[start..end]).ok()
+        let slice = self.tags_bytes.get(start..end)?;
+        TagObservation::decode_prefix(slice).ok()
     }
 
     /// Zero-alloc iterator over all decoded [`TagObservation`]s in this frame.
@@ -509,11 +515,9 @@ impl Iterator for TagObservationIter<'_> {
     type Item = TagObservation;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let end = self.offset + TAG_OBS_LEN;
-        if end > self.tags_bytes.len() {
-            return None;
-        }
-        let obs = TagObservation::decode_prefix(&self.tags_bytes[self.offset..end]).ok()?;
+        let end = self.offset.checked_add(TAG_OBS_LEN)?;
+        let slice = self.tags_bytes.get(self.offset..end)?;
+        let obs = TagObservation::decode_prefix(slice).ok()?;
         self.offset = end;
         Some(obs)
     }

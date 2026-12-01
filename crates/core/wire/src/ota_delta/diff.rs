@@ -80,13 +80,15 @@ where
 
     while off < target.len() {
         let end = (off + bs).min(target.len());
-        let dst_slice = &target[off..end];
+        let Some(dst_slice) = target.get(off..end) else {
+            break;
+        };
         let mut matched: Option<u32> = None;
 
         // Fast path: check same index first.
         if (dst_block as usize) < base_blocks {
             let b_end = (off + bs).min(base.len());
-            if &base[off..b_end] == dst_slice {
+            if base.get(off..b_end) == Some(dst_slice) {
                 matched = Some(dst_block);
             }
         }
@@ -96,7 +98,7 @@ where
             let mut b_off = 0_usize;
             while sb < base_blocks {
                 let b_end = (b_off + bs).min(base.len());
-                if &base[b_off..b_end] == dst_slice {
+                if base.get(b_off..b_end) == Some(dst_slice) {
                     matched = Some(sb as u32);
                     break;
                 }

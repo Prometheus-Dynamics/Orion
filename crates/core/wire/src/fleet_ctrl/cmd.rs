@@ -35,7 +35,7 @@
 //! [28..32] crc32c           = u32 LE covering [0..28]
 //! ```
 
-use crate::crc32c;
+use crate::codec_io::{WireWriter, has_magic, rd_u8, rd_u16, rd_u32, verify_crc32c};
 
 use super::FleetCtrlError;
 
@@ -315,30 +315,30 @@ impl FleetControlCmd {
     /// [`FleetCtrlError::InvalidFields`] or [`FleetCtrlError::BufferTooSmall`].
     pub fn encode(&self, dst: &mut [u8]) -> Result<usize, FleetCtrlError> {
         self.validate()?;
-        if dst.len() < FLEET_CTRL_CMD_LEN {
-            return Err(FleetCtrlError::BufferTooSmall);
-        }
+        let out = dst
+            .get_mut(..FLEET_CTRL_CMD_LEN)
+            .ok_or(FleetCtrlError::BufferTooSmall)?;
         let bool_bits = (if self.ae_enable { BOOL_BIT_AE } else { 0 })
             | (if self.pipeline_enabled {
                 BOOL_BIT_PIPELINE
             } else {
                 0
             });
-        dst[0..2].copy_from_slice(&FLEET_CTRL_CMD_MAGIC);
-        dst[2] = FLEET_CTRL_CMD_VERSION;
-        dst[3] = self.flags;
-        dst[4..8].copy_from_slice(&self.target_node_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.cmd_seq.to_le_bytes());
-        dst[12..14].copy_from_slice(&self.apply_mask.to_le_bytes());
-        dst[14..16].copy_from_slice(&self.gain_q8.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.exposure_us.to_le_bytes());
-        dst[20..22].copy_from_slice(&self.tag_size_mm.to_le_bytes());
-        dst[22] = self.dictionary as u8;
-        dst[23] = bool_bits;
-        dst[24..28].copy_from_slice(&self.issued_ts_us.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(FLEET_CTRL_CMD_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&FLEET_CTRL_CMD_MAGIC)
+            .and_then(|()| w.u8(FLEET_CTRL_CMD_VERSION))
+            .and_then(|()| w.u8(self.flags))
+            .and_then(|()| w.u32(self.target_node_id))
+            .and_then(|()| w.u32(self.cmd_seq))
+            .and_then(|()| w.u16(self.apply_mask))
+            .and_then(|()| w.u16(self.gain_q8))
+            .and_then(|()| w.u32(self.exposure_us))
+            .and_then(|()| w.u16(self.tag_size_mm))
+            .and_then(|()| w.u8(self.dictionary as u8))
+            .and_then(|()| w.u8(bool_bits))
+            .and_then(|()| w.u32(self.issued_ts_us))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(FleetCtrlError::BufferTooSmall)
     }
 
     /// Decodes and validates a 32-byte [`FleetControlCmd`] (fail-closed).
@@ -353,33 +353,32 @@ impl FleetControlCmd {
         if src.len() > FLEET_CTRL_CMD_LEN {
             return Err(FleetCtrlError::TrailingBytes);
         }
-        if src[0..2] != FLEET_CTRL_CMD_MAGIC {
+        if !has_magic(src, FLEET_CTRL_CMD_MAGIC) {
             return Err(FleetCtrlError::BadMagic);
         }
-        if src[2] != FLEET_CTRL_CMD_VERSION {
+        if rd_u8(src, 2) != Some(FLEET_CTRL_CMD_VERSION) {
             return Err(FleetCtrlError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(FleetCtrlError::BadCrc);
         }
-        let bool_bits = src[23];
+        let bool_bits = rd_u8(src, 23).ok_or(FleetCtrlError::Truncated)?;
         if (bool_bits & !BOOL_BITS_MASK) != 0 {
             return Err(FleetCtrlError::InvalidFields);
         }
-        let dictionary = FiducialDict::from_u8(src[22])?;
+        let dictionary = FiducialDict::from_u8(rd_u8(src, 22).ok_or(FleetCtrlError::Truncated)?)?;
         let cmd = Self {
-            target_node_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            cmd_seq: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            apply_mask: u16::from_le_bytes([src[12], src[13]]),
-            exposure_us: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            gain_q8: u16::from_le_bytes([src[14], src[15]]),
+            target_node_id: rd_u32(src, 4).ok_or(FleetCtrlError::Truncated)?,
+            cmd_seq: rd_u32(src, 8).ok_or(FleetCtrlError::Truncated)?,
+            apply_mask: rd_u16(src, 12).ok_or(FleetCtrlError::Truncated)?,
+            exposure_us: rd_u32(src, 16).ok_or(FleetCtrlError::Truncated)?,
+            gain_q8: rd_u16(src, 14).ok_or(FleetCtrlError::Truncated)?,
             ae_enable: (bool_bits & BOOL_BIT_AE) != 0,
             dictionary,
-            tag_size_mm: u16::from_le_bytes([src[20], src[21]]),
+            tag_size_mm: rd_u16(src, 20).ok_or(FleetCtrlError::Truncated)?,
             pipeline_enabled: (bool_bits & BOOL_BIT_PIPELINE) != 0,
-            flags: src[3],
-            issued_ts_us: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
+            flags: rd_u8(src, 3).ok_or(FleetCtrlError::Truncated)?,
+            issued_ts_us: rd_u32(src, 24).ok_or(FleetCtrlError::Truncated)?,
         };
         cmd.validate()?;
         Ok(cmd)
@@ -464,25 +463,24 @@ impl FleetControlAck {
     /// [`FleetCtrlError::InvalidFields`] or [`FleetCtrlError::BufferTooSmall`].
     pub fn encode(&self, dst: &mut [u8]) -> Result<usize, FleetCtrlError> {
         self.validate()?;
-        if dst.len() < FLEET_CTRL_ACK_LEN {
-            return Err(FleetCtrlError::BufferTooSmall);
-        }
-        dst[0..2].copy_from_slice(&FLEET_CTRL_ACK_MAGIC);
-        dst[2] = FLEET_CTRL_ACK_VERSION;
-        dst[3] = self.status as u8;
-        dst[4..8].copy_from_slice(&self.node_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.cmd_seq.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.applied_seq.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.active.exposure_us.to_le_bytes());
-        dst[20..22].copy_from_slice(&self.active.gain_q8.to_le_bytes());
-        dst[22..24].copy_from_slice(&self.active.tag_size_mm.to_le_bytes());
-        dst[24] = self.active.dictionary as u8;
-        dst[25] = self.active.bool_bits();
-        dst[26] = 0;
-        dst[27] = 0;
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(FLEET_CTRL_ACK_LEN)
+        let out = dst
+            .get_mut(..FLEET_CTRL_ACK_LEN)
+            .ok_or(FleetCtrlError::BufferTooSmall)?;
+        let mut w = WireWriter::new(out);
+        w.bytes(&FLEET_CTRL_ACK_MAGIC)
+            .and_then(|()| w.u8(FLEET_CTRL_ACK_VERSION))
+            .and_then(|()| w.u8(self.status as u8))
+            .and_then(|()| w.u32(self.node_id))
+            .and_then(|()| w.u32(self.cmd_seq))
+            .and_then(|()| w.u32(self.applied_seq))
+            .and_then(|()| w.u32(self.active.exposure_us))
+            .and_then(|()| w.u16(self.active.gain_q8))
+            .and_then(|()| w.u16(self.active.tag_size_mm))
+            .and_then(|()| w.u8(self.active.dictionary as u8))
+            .and_then(|()| w.u8(self.active.bool_bits()))
+            .and_then(|()| w.bytes(&[0, 0]))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(FleetCtrlError::BufferTooSmall)
     }
 
     /// Decodes and validates a 32-byte [`FleetControlAck`] (fail-closed).
@@ -497,36 +495,35 @@ impl FleetControlAck {
         if src.len() > FLEET_CTRL_ACK_LEN {
             return Err(FleetCtrlError::TrailingBytes);
         }
-        if src[0..2] != FLEET_CTRL_ACK_MAGIC {
+        if !has_magic(src, FLEET_CTRL_ACK_MAGIC) {
             return Err(FleetCtrlError::BadMagic);
         }
-        if src[2] != FLEET_CTRL_ACK_VERSION {
+        if rd_u8(src, 2) != Some(FLEET_CTRL_ACK_VERSION) {
             return Err(FleetCtrlError::UnsupportedVersion);
         }
-        if src[26] != 0 || src[27] != 0 {
+        if rd_u8(src, 26) != Some(0) || rd_u8(src, 27) != Some(0) {
             return Err(FleetCtrlError::InvalidFields);
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(FleetCtrlError::BadCrc);
         }
-        let bool_bits = src[25];
+        let bool_bits = rd_u8(src, 25).ok_or(FleetCtrlError::Truncated)?;
         if (bool_bits & !BOOL_BITS_MASK) != 0 {
             return Err(FleetCtrlError::InvalidFields);
         }
-        let status = FleetControlStatus::from_u8(src[3])?;
-        let dictionary = FiducialDict::from_u8(src[24])?;
+        let status = FleetControlStatus::from_u8(rd_u8(src, 3).ok_or(FleetCtrlError::Truncated)?)?;
+        let dictionary = FiducialDict::from_u8(rd_u8(src, 24).ok_or(FleetCtrlError::Truncated)?)?;
         let ack = Self {
-            node_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            cmd_seq: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            applied_seq: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
+            node_id: rd_u32(src, 4).ok_or(FleetCtrlError::Truncated)?,
+            cmd_seq: rd_u32(src, 8).ok_or(FleetCtrlError::Truncated)?,
+            applied_seq: rd_u32(src, 12).ok_or(FleetCtrlError::Truncated)?,
             status,
             active: CameraPipelineConfig {
-                exposure_us: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-                gain_q8: u16::from_le_bytes([src[20], src[21]]),
+                exposure_us: rd_u32(src, 16).ok_or(FleetCtrlError::Truncated)?,
+                gain_q8: rd_u16(src, 20).ok_or(FleetCtrlError::Truncated)?,
                 ae_enable: (bool_bits & BOOL_BIT_AE) != 0,
                 dictionary,
-                tag_size_mm: u16::from_le_bytes([src[22], src[23]]),
+                tag_size_mm: rd_u16(src, 22).ok_or(FleetCtrlError::Truncated)?,
                 pipeline_enabled: (bool_bits & BOOL_BIT_PIPELINE) != 0,
             },
         };

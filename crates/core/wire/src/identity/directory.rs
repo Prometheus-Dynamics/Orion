@@ -166,12 +166,10 @@ impl<const N: usize> FleetDirectory<N> {
     #[must_use]
     pub fn len(&self) -> usize {
         let mut n = 0;
-        let mut i = 0;
-        while i < N {
-            if self.slots[i].is_some() {
+        for slot in &self.slots {
+            if slot.is_some() {
                 n += 1;
             }
-            i += 1;
         }
         n
     }
@@ -194,14 +192,12 @@ impl<const N: usize> FleetDirectory<N> {
         let Ok(probe) = NodeDescriptor::from_serial(family_code, 0, serial) else {
             return None;
         };
-        let mut i = 0;
-        while i < N {
-            if let Some(entry) = &self.slots[i]
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(entry) = slot
                 && entry.descriptor.same_identity(&probe)
             {
                 return Some(i);
             }
-            i += 1;
         }
         None
     }
@@ -210,14 +206,10 @@ impl<const N: usize> FleetDirectory<N> {
     #[must_use]
     pub fn count_online(&self) -> usize {
         let mut n = 0;
-        let mut i = 0;
-        while i < N {
-            if let Some(entry) = &self.slots[i]
-                && entry.state == FleetNodeState::Online
-            {
+        for entry in self.slots.iter().flatten() {
+            if entry.state == FleetNodeState::Online {
                 n += 1;
             }
-            i += 1;
         }
         n
     }
@@ -226,15 +218,10 @@ impl<const N: usize> FleetDirectory<N> {
     #[must_use]
     pub fn count_with_cap(&self, cap_mask: u32) -> usize {
         let mut n = 0;
-        let mut i = 0;
-        while i < N {
-            if let Some(entry) = &self.slots[i]
-                && entry.state == FleetNodeState::Online
-                && entry.descriptor.has_cap(cap_mask)
-            {
+        for entry in self.slots.iter().flatten() {
+            if entry.state == FleetNodeState::Online && entry.descriptor.has_cap(cap_mask) {
                 n += 1;
             }
-            i += 1;
         }
         n
     }
@@ -255,9 +242,8 @@ impl<const N: usize> FleetDirectory<N> {
     ) -> Result<FleetEvent, DescriptorError> {
         desc.validate()?;
         let mut free_slot = None;
-        let mut i = 0;
-        while i < N {
-            match &mut self.slots[i] {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            match slot {
                 Some(entry) if entry.descriptor.same_identity(&desc) => {
                     let prev_desc = entry.descriptor;
                     let prev_state = entry.state;
@@ -292,13 +278,15 @@ impl<const N: usize> FleetDirectory<N> {
                 None if free_slot.is_none() => free_slot = Some(i),
                 _ => {}
             }
-            i += 1;
         }
 
         let Some(slot) = free_slot else {
             return Err(DescriptorError::DirectoryFull);
         };
-        self.slots[slot] = Some(FleetEntry {
+        let Some(target) = self.slots.get_mut(slot) else {
+            return Err(DescriptorError::DirectoryFull);
+        };
+        *target = Some(FleetEntry {
             descriptor: desc,
             state: FleetNodeState::Online,
             last_seen_ms: now_ms,
@@ -406,14 +394,12 @@ impl<const N: usize> FleetDirectory<N> {
         } else {
             self.cfg.dead_ms
         };
-        let mut slot = 0;
-        while slot < N {
-            if let Some(entry) = &mut self.slots[slot] {
+        for (slot, slot_entry) in self.slots.iter_mut().enumerate() {
+            let mut evict = None;
+            if let Some(entry) = slot_entry {
                 let age = now_ms.wrapping_sub(entry.last_seen_ms);
                 if self.cfg.evict_dead_ms > 0 && age >= self.cfg.evict_dead_ms {
-                    let descriptor = entry.descriptor;
-                    self.slots[slot] = None;
-                    on_event(FleetEvent::Removed { slot, descriptor });
+                    evict = Some(entry.descriptor);
                 } else {
                     let next = if age >= dead_ms {
                         FleetNodeState::Dead
@@ -433,7 +419,10 @@ impl<const N: usize> FleetDirectory<N> {
                     }
                 }
             }
-            slot += 1;
+            if let Some(descriptor) = evict {
+                *slot_entry = None;
+                on_event(FleetEvent::Removed { slot, descriptor });
+            }
         }
     }
 }

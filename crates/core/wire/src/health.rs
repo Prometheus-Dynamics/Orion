@@ -23,6 +23,8 @@
 //! [20..24] active_drops = u32 LE
 //! ```
 
+use crate::codec_io::{WireWriter, has_magic, rd_i16, rd_u8, rd_u16, rd_u32};
+
 /// Magic bytes starting every encoded [`HealthBeacon`]: `"OH"`.
 pub const HEALTH_MAGIC: [u8; 2] = *b"OH";
 
@@ -131,19 +133,19 @@ impl HealthBeacon {
             return None;
         }
         let dst = out.get_mut(..HEALTH_BEACON_LEN)?;
-        dst[0] = HEALTH_MAGIC[0];
-        dst[1] = HEALTH_MAGIC[1];
-        dst[2] = HEALTH_VERSION;
-        dst[3] = self.flags;
-        put_u32_le(dst, 4, self.uptime_ms)?;
-        dst[8] = self.reset_reason;
-        dst[9] = 0;
-        put_u16_le(dst, 10, self.boot_count)?;
-        put_u16_le(dst, 12, self.free_ram_kb)?;
-        put_u16_le(dst, 14, self.cpu_permille)?;
-        put_u16_le(dst, 16, self.temp_cdeg.cast_unsigned())?;
-        put_u16_le(dst, 18, 0)?;
-        put_u32_le(dst, 20, self.active_drops)?;
+        let mut w = WireWriter::new(dst);
+        w.bytes(&HEALTH_MAGIC)?;
+        w.u8(HEALTH_VERSION)?;
+        w.u8(self.flags)?;
+        w.u32(self.uptime_ms)?;
+        w.u8(self.reset_reason)?;
+        w.u8(0)?;
+        w.u16(self.boot_count)?;
+        w.u16(self.free_ram_kb)?;
+        w.u16(self.cpu_permille)?;
+        w.i16(self.temp_cdeg)?;
+        w.u16(0)?;
+        w.u32(self.active_drops)?;
         Some(HEALTH_BEACON_LEN)
     }
 
@@ -157,25 +159,22 @@ impl HealthBeacon {
         if input.len() != HEALTH_BEACON_LEN {
             return Err(HealthError::Malformed);
         }
-        if input[0] != HEALTH_MAGIC[0]
-            || input[1] != HEALTH_MAGIC[1]
-            || input[2] != HEALTH_VERSION
-            || input[9] != 0
-            || get_u16_le(input, 18) != Some(0)
+        if !has_magic(input, HEALTH_MAGIC)
+            || rd_u8(input, 2) != Some(HEALTH_VERSION)
+            || rd_u8(input, 9) != Some(0)
+            || rd_u16(input, 18) != Some(0)
         {
             return Err(HealthError::Malformed);
         }
         let beacon = Self {
-            uptime_ms: get_u32_le(input, 4).ok_or(HealthError::Malformed)?,
-            reset_reason: input[8],
-            boot_count: get_u16_le(input, 10).ok_or(HealthError::Malformed)?,
-            free_ram_kb: get_u16_le(input, 12).ok_or(HealthError::Malformed)?,
-            cpu_permille: get_u16_le(input, 14).ok_or(HealthError::Malformed)?,
-            temp_cdeg: get_u16_le(input, 16)
-                .ok_or(HealthError::Malformed)?
-                .cast_signed(),
-            active_drops: get_u32_le(input, 20).ok_or(HealthError::Malformed)?,
-            flags: input[3],
+            uptime_ms: rd_u32(input, 4).ok_or(HealthError::Malformed)?,
+            reset_reason: rd_u8(input, 8).ok_or(HealthError::Malformed)?,
+            boot_count: rd_u16(input, 10).ok_or(HealthError::Malformed)?,
+            free_ram_kb: rd_u16(input, 12).ok_or(HealthError::Malformed)?,
+            cpu_permille: rd_u16(input, 14).ok_or(HealthError::Malformed)?,
+            temp_cdeg: rd_i16(input, 16).ok_or(HealthError::Malformed)?,
+            active_drops: rd_u32(input, 20).ok_or(HealthError::Malformed)?,
+            flags: rd_u8(input, 3).ok_or(HealthError::Malformed)?,
         };
         beacon.validate()?;
         Ok(beacon)
@@ -479,47 +478,13 @@ impl<const N: usize> PeerHealthMonitor<N> {
     #[must_use]
     pub fn count_in_state(&self, target: PeerHealthState) -> usize {
         let mut count = 0;
-        let mut i = 0;
-        while i < N {
-            if self.slots[i].state == target {
+        for slot in &self.slots {
+            if slot.state == target {
                 count += 1;
             }
-            i += 1;
         }
         count
     }
-}
-
-#[inline]
-fn put_u16_le(dst: &mut [u8], at: usize, v: u16) -> Option<()> {
-    let [b0, b1] = v.to_le_bytes();
-    let s = dst.get_mut(at..at + 2)?;
-    s[0] = b0;
-    s[1] = b1;
-    Some(())
-}
-
-#[inline]
-fn put_u32_le(dst: &mut [u8], at: usize, v: u32) -> Option<()> {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    let s = dst.get_mut(at..at + 4)?;
-    s[0] = b0;
-    s[1] = b1;
-    s[2] = b2;
-    s[3] = b3;
-    Some(())
-}
-
-#[inline]
-fn get_u16_le(src: &[u8], at: usize) -> Option<u16> {
-    let s = src.get(at..at + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[inline]
-fn get_u32_le(src: &[u8], at: usize) -> Option<u32> {
-    let s = src.get(at..at + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 #[cfg(test)]

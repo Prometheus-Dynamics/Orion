@@ -19,6 +19,7 @@ pub mod body;
 pub mod calib;
 pub mod calibration;
 pub mod clock;
+mod codec_io;
 mod crc;
 pub mod diag_alert;
 pub mod diag_snapshot;

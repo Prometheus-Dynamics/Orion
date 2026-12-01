@@ -1,6 +1,7 @@
 //! Zero-alloc `#![no_std]` [`OtaDeltaReceiver`] state machine with per-sector Castagnoli CRC-32C,
 //! selective-ACK bitmask tracking, and whole-target atomic commit gate.
 
+use crate::codec_io::{has_magic, rd_u8, rd_u16, rd_u32};
 use crate::{Crc32c, crc32c};
 
 use super::{
@@ -412,7 +413,7 @@ impl<const MAX_SECTORS: usize> OtaDeltaReceiver<MAX_SECTORS> {
 
         let sec_idx = usize::from(h.sector_idx);
         let sess = self.session.expect("session initialized");
-        if self.sector_done[sec_idx] {
+        if self.sector_done.get(sec_idx).copied().unwrap_or(false) {
             self.stats.dup_chunks = self.stats.dup_chunks.wrapping_add(1);
             self.pending_ack = Some(OtaDeltaAck {
                 status: OtaDeltaAckStatus::SectorComplete,
@@ -552,8 +553,11 @@ impl<const MAX_SECTORS: usize> OtaDeltaReceiver<MAX_SECTORS> {
         }
 
         let start = usize::from(h.chunk_offset);
-        let end = start + frame.payload.len();
-        self.sector_buf[start..end].copy_from_slice(frame.payload);
+        let end = start.saturating_add(frame.payload.len());
+        let Some(dst) = self.sector_buf.get_mut(start..end) else {
+            return Err(OtaDeltaError::InvalidHeader);
+        };
+        dst.copy_from_slice(frame.payload);
         act.rx_mask |= bit;
         act.bytes_written += frame.payload.len();
         let rx_mask = act.rx_mask;
@@ -615,7 +619,9 @@ impl<const MAX_SECTORS: usize> OtaDeltaReceiver<MAX_SECTORS> {
         backend: &mut impl SectorFlashBackend,
     ) -> Result<OtaDeltaEvent, OtaDeltaError> {
         backend.write_target_sector(sector_idx, &self.sector_buf)?;
-        self.sector_done[usize::from(sector_idx)] = true;
+        if let Some(done) = self.sector_done.get_mut(usize::from(sector_idx)) {
+            *done = true;
+        }
 
         let sess = self.session.as_mut().expect("session active");
         sess.sectors_done += 1;
@@ -728,20 +734,18 @@ impl<const MAX_SECTORS: usize> OtaDeltaReceiver<MAX_SECTORS> {
             None => {
                 // Best-effort hint from unverified header if header bytes are intact and match
                 // active session; only used as a NACK hint, never trusted for state mutation.
-                if raw.len() >= 28 && raw[0..2] == *b"OD" {
-                    let hint_sec = u16::from_le_bytes([raw[18], raw[19]]);
-                    let hint_cnt = raw[27].clamp(1, 16);
+                if has_magic(raw, *b"OD")
+                    && let Some(hint_sec) = rd_u16(raw, 18)
+                    && let Some(raw_cnt) = rd_u8(raw, 27)
+                {
+                    let hint_cnt = raw_cnt.clamp(1, 16);
                     (hint_sec, 0, ota_full_chunk_mask(hint_cnt))
                 } else {
                     (0, 0, 1)
                 }
             }
         };
-        let last_tx_seq = if raw.len() >= 32 {
-            u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]])
-        } else {
-            0
-        };
+        let last_tx_seq = rd_u32(raw, 28).unwrap_or(0);
         self.pending_ack = Some(OtaDeltaAck {
             status: OtaDeltaAckStatus::NackChunk,
             node_id: self.node_id,

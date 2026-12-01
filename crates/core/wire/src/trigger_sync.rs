@@ -31,7 +31,7 @@
 //! [28..32] crc32c               = u32 LE covering [0..28]
 //! ```
 
-use crate::crc32c;
+use crate::codec_io::{WireReader, WireWriter, has_magic, rd_u8, verify_crc32c};
 
 /// Magic bytes starting every encoded [`TriggerSyncFrame`]: `"TS"`.
 pub const TRIGGER_SYNC_MAGIC: [u8; 2] = *b"TS";
@@ -147,19 +147,19 @@ impl TriggerSyncFrame {
         if dst.len() < TRIGGER_SYNC_LEN {
             return Err(TriggerSyncError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&TRIGGER_SYNC_MAGIC);
-        dst[2] = TRIGGER_SYNC_VERSION;
-        dst[3] = 0;
-        dst[4..8].copy_from_slice(&self.coordinator_peer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.term.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.trigger_seq.to_le_bytes());
-        dst[16..24].copy_from_slice(&self.target_capture_ts_us.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.exposure_us.to_le_bytes());
-        dst[28..30].copy_from_slice(&self.gain_q8.to_le_bytes());
-        dst[30..32].copy_from_slice(&self.flags.to_le_bytes());
-        let crc = crc32c(&dst[..32]);
-        dst[32..36].copy_from_slice(&crc.to_le_bytes());
-        Ok(TRIGGER_SYNC_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&TRIGGER_SYNC_MAGIC)
+            .and_then(|()| w.u8(TRIGGER_SYNC_VERSION))
+            .and_then(|()| w.u8(0))
+            .and_then(|()| w.u32(self.coordinator_peer_id))
+            .and_then(|()| w.u32(self.term))
+            .and_then(|()| w.u32(self.trigger_seq))
+            .and_then(|()| w.u64(self.target_capture_ts_us))
+            .and_then(|()| w.u32(self.exposure_us))
+            .and_then(|()| w.u16(self.gain_q8))
+            .and_then(|()| w.u16(self.flags))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(TriggerSyncError::BufferTooSmall)
     }
 
     /// Decodes and validates an exact 36-byte `"TS"` v1 frame fail-closed.
@@ -174,29 +174,28 @@ impl TriggerSyncFrame {
         if src.len() > TRIGGER_SYNC_LEN {
             return Err(TriggerSyncError::TrailingBytes);
         }
-        if src[0..2] != TRIGGER_SYNC_MAGIC {
+        if !has_magic(src, TRIGGER_SYNC_MAGIC) {
             return Err(TriggerSyncError::BadMagic);
         }
-        if src[2] != TRIGGER_SYNC_VERSION {
+        if rd_u8(src, 2) != Some(TRIGGER_SYNC_VERSION) {
             return Err(TriggerSyncError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[32], src[33], src[34], src[35]]);
-        if crc32c(&src[..32]) != want_crc {
+        if !verify_crc32c(src, 32) {
             return Err(TriggerSyncError::BadCrc);
         }
-        if src[3] != 0 {
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
+        if r.u8().ok_or(TriggerSyncError::Truncated)? != 0 {
             return Err(TriggerSyncError::InvalidHeader);
         }
         let frame = Self {
-            coordinator_peer_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            term: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            trigger_seq: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            target_capture_ts_us: u64::from_le_bytes([
-                src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
-            ]),
-            exposure_us: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            gain_q8: u16::from_le_bytes([src[28], src[29]]),
-            flags: u16::from_le_bytes([src[30], src[31]]),
+            coordinator_peer_id: r.u32().ok_or(TriggerSyncError::Truncated)?,
+            term: r.u32().ok_or(TriggerSyncError::Truncated)?,
+            trigger_seq: r.u32().ok_or(TriggerSyncError::Truncated)?,
+            target_capture_ts_us: r.u64().ok_or(TriggerSyncError::Truncated)?,
+            exposure_us: r.u32().ok_or(TriggerSyncError::Truncated)?,
+            gain_q8: r.u16().ok_or(TriggerSyncError::Truncated)?,
+            flags: r.u16().ok_or(TriggerSyncError::Truncated)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -274,17 +273,17 @@ impl TriggerAckFrame {
         if dst.len() < TRIGGER_ACK_LEN {
             return Err(TriggerSyncError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&TRIGGER_ACK_MAGIC);
-        dst[2] = TRIGGER_SYNC_VERSION;
-        dst[3] = self.status as u8;
-        dst[4..8].copy_from_slice(&self.peer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.trigger_seq.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.term.to_le_bytes());
-        dst[16..24].copy_from_slice(&self.actual_capture_ts_us.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.skew_us.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(TRIGGER_ACK_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&TRIGGER_ACK_MAGIC)
+            .and_then(|()| w.u8(TRIGGER_SYNC_VERSION))
+            .and_then(|()| w.u8(self.status as u8))
+            .and_then(|()| w.u32(self.peer_id))
+            .and_then(|()| w.u32(self.trigger_seq))
+            .and_then(|()| w.u32(self.term))
+            .and_then(|()| w.u64(self.actual_capture_ts_us))
+            .and_then(|()| w.i32(self.skew_us))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(TriggerSyncError::BufferTooSmall)
     }
 
     /// Decodes and validates an exact 32-byte `"TA"` v1 ACK fail-closed.
@@ -299,25 +298,24 @@ impl TriggerAckFrame {
         if src.len() > TRIGGER_ACK_LEN {
             return Err(TriggerSyncError::TrailingBytes);
         }
-        if src[0..2] != TRIGGER_ACK_MAGIC {
+        if !has_magic(src, TRIGGER_ACK_MAGIC) {
             return Err(TriggerSyncError::BadMagic);
         }
-        if src[2] != TRIGGER_SYNC_VERSION {
+        if rd_u8(src, 2) != Some(TRIGGER_SYNC_VERSION) {
             return Err(TriggerSyncError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(TriggerSyncError::BadCrc);
         }
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
         let frame = Self {
-            status: TriggerAckStatus::from_u8(src[3])?,
-            peer_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            trigger_seq: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            term: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            actual_capture_ts_us: u64::from_le_bytes([
-                src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
-            ]),
-            skew_us: i32::from_le_bytes([src[24], src[25], src[26], src[27]]),
+            status: TriggerAckStatus::from_u8(r.u8().ok_or(TriggerSyncError::Truncated)?)?,
+            peer_id: r.u32().ok_or(TriggerSyncError::Truncated)?,
+            trigger_seq: r.u32().ok_or(TriggerSyncError::Truncated)?,
+            term: r.u32().ok_or(TriggerSyncError::Truncated)?,
+            actual_capture_ts_us: r.u64().ok_or(TriggerSyncError::Truncated)?,
+            skew_us: r.i32().ok_or(TriggerSyncError::Truncated)?,
         };
         frame.validate()?;
         Ok(frame)

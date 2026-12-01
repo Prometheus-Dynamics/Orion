@@ -11,8 +11,6 @@ use super::{
     CAP_TOUCH, CAP_VISION, CAP_WEB, FleetDirectory, FleetEntry, FleetNodeState, chip_arch,
 };
 
-const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
-
 const CAP_NAMES: [(u32, &str); 10] = [
     (CAP_CAMERA, "camera"),
     (CAP_VISION, "vision"),
@@ -25,6 +23,12 @@ const CAP_NAMES: [(u32, &str); 10] = [
     (CAP_TELEMETRY, "telemetry"),
     (CAP_HEALTH, "health"),
 ];
+
+#[inline]
+const fn hex_nibble(nibble: u8) -> u8 {
+    let v = nibble & 0x0F;
+    if v < 10 { b'0' + v } else { b'a' + (v - 10) }
+}
 
 const fn state_name(state: FleetNodeState) -> &'static str {
     match state {
@@ -50,8 +54,8 @@ const fn chip_arch_name(code: u8) -> &'static str {
 
 fn write_hex_bytes<W: Write>(out: &mut W, bytes: &[u8]) -> fmt::Result {
     for &b in bytes {
-        out.write_char(char::from(HEX_LOWER[usize::from(b >> 4)]))?;
-        out.write_char(char::from(HEX_LOWER[usize::from(b & 0x0F)]))?;
+        out.write_char(char::from(hex_nibble(b >> 4)))?;
+        out.write_char(char::from(hex_nibble(b)))?;
     }
     Ok(())
 }
@@ -69,8 +73,8 @@ fn write_json_ascii_bytes<W: Write>(out: &mut W, bytes: &[u8]) -> fmt::Result {
             0x20..=0x7E => out.write_char(char::from(b))?,
             other => {
                 out.write_str("\\u00")?;
-                out.write_char(char::from(HEX_LOWER[usize::from(other >> 4)]))?;
-                out.write_char(char::from(HEX_LOWER[usize::from(other & 0x0F)]))?;
+                out.write_char(char::from(hex_nibble(other >> 4)))?;
+                out.write_char(char::from(hex_nibble(other)))?;
             }
         }
     }

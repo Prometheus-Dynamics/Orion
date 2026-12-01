@@ -26,6 +26,7 @@
 //! [44..48] reserved2        = 0 (u32 LE)
 //! ```
 
+use crate::codec_io::{WireWriter, has_magic, rd_array, rd_u8, rd_u16, rd_u32};
 use crate::health::HealthError;
 
 mod directory;
@@ -151,10 +152,12 @@ impl NodeDescriptor {
             return Err(DescriptorError::SerialTooLong);
         }
         let mut serial_bytes = [0_u8; SERIAL_MAX_LEN];
-        let mut i = 0;
-        while i < serial.len() {
-            serial_bytes[i] = serial[i];
-            i += 1;
+        let mut src = serial;
+        let mut dst: &mut [u8] = &mut serial_bytes;
+        while let ([b, rest_src @ ..], [slot, rest_dst @ ..]) = (src, dst) {
+            *slot = *b;
+            src = rest_src;
+            dst = rest_dst;
         }
         Ok(Self {
             family_code,
@@ -226,12 +229,15 @@ impl NodeDescriptor {
         if len > SERIAL_MAX_LEN {
             return Err(DescriptorError::Malformed);
         }
-        let mut i = len;
-        while i < SERIAL_MAX_LEN {
-            if self.serial_bytes[i] != 0 {
+        let mut rem: &[u8] = &self.serial_bytes;
+        let mut skip = len;
+        while let [b, rest @ ..] = rem {
+            if skip > 0 {
+                skip -= 1;
+            } else if *b != 0 {
                 return Err(DescriptorError::Malformed);
             }
-            i += 1;
+            rem = rest;
         }
         Ok(())
     }
@@ -243,28 +249,21 @@ impl NodeDescriptor {
             return None;
         }
         let dst = out.get_mut(..DESCRIPTOR_LEN)?;
-        dst[0] = DESCRIPTOR_MAGIC[0];
-        dst[1] = DESCRIPTOR_MAGIC[1];
-        dst[2] = DESCRIPTOR_VERSION;
-        dst[3] = self.chip_arch;
-        put_u16_le(dst, 4, self.family_code)?;
-        dst[6] = self.serial_len;
-        dst[7] = 0;
-        if let Some(s) = dst.get_mut(8..24) {
-            for (to, from) in s.iter_mut().zip(self.serial_bytes) {
-                *to = from;
-            }
-        }
-        put_u32_le(dst, 24, self.firmware_version)?;
-        put_u32_le(dst, 28, self.ofw1_hash)?;
-        put_u32_le(dst, 32, self.cap_bits)?;
-        put_u16_le(dst, 36, self.stream_w)?;
-        put_u16_le(dst, 38, self.stream_h)?;
-        dst[40] = self.fourcc[0];
-        dst[41] = self.fourcc[1];
-        dst[42] = self.fourcc[2];
-        dst[43] = self.fourcc[3];
-        put_u32_le(dst, 44, 0)?;
+        let mut w = WireWriter::new(dst);
+        w.bytes(&DESCRIPTOR_MAGIC)?;
+        w.u8(DESCRIPTOR_VERSION)?;
+        w.u8(self.chip_arch)?;
+        w.u16(self.family_code)?;
+        w.u8(self.serial_len)?;
+        w.u8(0)?;
+        w.bytes(&self.serial_bytes)?;
+        w.u32(self.firmware_version)?;
+        w.u32(self.ofw1_hash)?;
+        w.u32(self.cap_bits)?;
+        w.u16(self.stream_w)?;
+        w.u16(self.stream_h)?;
+        w.bytes(&self.fourcc)?;
+        w.u32(0)?;
         Some(DESCRIPTOR_LEN)
     }
 
@@ -278,65 +277,26 @@ impl NodeDescriptor {
         if input.len() != DESCRIPTOR_LEN {
             return Err(DescriptorError::Malformed);
         }
-        if input[0] != DESCRIPTOR_MAGIC[0]
-            || input[1] != DESCRIPTOR_MAGIC[1]
-            || input[2] != DESCRIPTOR_VERSION
-            || input[7] != 0
-            || get_u32_le(input, 44) != Some(0)
+        if !has_magic(input, DESCRIPTOR_MAGIC)
+            || rd_u8(input, 2) != Some(DESCRIPTOR_VERSION)
+            || rd_u8(input, 7) != Some(0)
+            || rd_u32(input, 44) != Some(0)
         {
             return Err(DescriptorError::Malformed);
         }
-        let mut serial_bytes = [0_u8; SERIAL_MAX_LEN];
-        if let Some(src) = input.get(8..24) {
-            for (to, &from) in serial_bytes.iter_mut().zip(src) {
-                *to = from;
-            }
-        }
         let desc = Self {
-            family_code: get_u16_le(input, 4).ok_or(DescriptorError::Malformed)?,
-            serial_bytes,
-            serial_len: input[6],
-            chip_arch: input[3],
-            firmware_version: get_u32_le(input, 24).ok_or(DescriptorError::Malformed)?,
-            ofw1_hash: get_u32_le(input, 28).ok_or(DescriptorError::Malformed)?,
-            cap_bits: get_u32_le(input, 32).ok_or(DescriptorError::Malformed)?,
-            stream_w: get_u16_le(input, 36).ok_or(DescriptorError::Malformed)?,
-            stream_h: get_u16_le(input, 38).ok_or(DescriptorError::Malformed)?,
-            fourcc: [input[40], input[41], input[42], input[43]],
+            family_code: rd_u16(input, 4).ok_or(DescriptorError::Malformed)?,
+            serial_bytes: rd_array::<SERIAL_MAX_LEN>(input, 8).ok_or(DescriptorError::Malformed)?,
+            serial_len: rd_u8(input, 6).ok_or(DescriptorError::Malformed)?,
+            chip_arch: rd_u8(input, 3).ok_or(DescriptorError::Malformed)?,
+            firmware_version: rd_u32(input, 24).ok_or(DescriptorError::Malformed)?,
+            ofw1_hash: rd_u32(input, 28).ok_or(DescriptorError::Malformed)?,
+            cap_bits: rd_u32(input, 32).ok_or(DescriptorError::Malformed)?,
+            stream_w: rd_u16(input, 36).ok_or(DescriptorError::Malformed)?,
+            stream_h: rd_u16(input, 38).ok_or(DescriptorError::Malformed)?,
+            fourcc: rd_array::<4>(input, 40).ok_or(DescriptorError::Malformed)?,
         };
         desc.validate()?;
         Ok(desc)
     }
-}
-
-#[inline]
-fn put_u16_le(dst: &mut [u8], at: usize, v: u16) -> Option<()> {
-    let [b0, b1] = v.to_le_bytes();
-    let s = dst.get_mut(at..at + 2)?;
-    s[0] = b0;
-    s[1] = b1;
-    Some(())
-}
-
-#[inline]
-fn put_u32_le(dst: &mut [u8], at: usize, v: u32) -> Option<()> {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    let s = dst.get_mut(at..at + 4)?;
-    s[0] = b0;
-    s[1] = b1;
-    s[2] = b2;
-    s[3] = b3;
-    Some(())
-}
-
-#[inline]
-fn get_u16_le(src: &[u8], at: usize) -> Option<u16> {
-    let s = src.get(at..at + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[inline]
-fn get_u32_le(src: &[u8], at: usize) -> Option<u32> {
-    let s = src.get(at..at + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }

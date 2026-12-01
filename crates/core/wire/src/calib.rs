@@ -10,7 +10,10 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
-use crate::crc::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_i16, rd_i32, rd_slice, rd_u8, rd_u16, rd_u32, verify_crc32c,
+    wr_bytes, wr_i16, wr_i32, wr_u8, wr_u16, wr_u32, write_crc32c,
+};
 
 /// Wire magic bytes for [`SensorCalibRecord`].
 pub const SENSOR_CALIB_MAGIC: [u8; 2] = *b"SC";
@@ -241,10 +244,11 @@ impl CalibPayload {
                 Ok(())
             }
             Self::CameraExtrinsics(e) => {
-                let q0 = e.quat_q14[0] as i64;
-                let q1 = e.quat_q14[1] as i64;
-                let q2 = e.quat_q14[2] as i64;
-                let q3 = e.quat_q14[3] as i64;
+                let [q0, q1, q2, q3] = e.quat_q14;
+                let q0 = q0 as i64;
+                let q1 = q1 as i64;
+                let q2 = q2 as i64;
+                let q3 = q3 as i64;
                 let norm_sq = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
                 let diff = if norm_sq >= QUAT_NORM_SQ_TARGET {
                     norm_sq - QUAT_NORM_SQ_TARGET
@@ -257,18 +261,14 @@ impl CalibPayload {
                 Ok(())
             }
             Self::ImuBias(b) => {
-                let mut i = 0;
-                while i < 3 {
-                    if b.accel_bias_mg[i] < -CALIB_ACCEL_BIAS_MAX_MG
-                        || b.accel_bias_mg[i] > CALIB_ACCEL_BIAS_MAX_MG
-                        || b.gyro_bias_mdps[i] < -CALIB_GYRO_BIAS_MAX_MDPS
-                        || b.gyro_bias_mdps[i] > CALIB_GYRO_BIAS_MAX_MDPS
-                        || b.accel_scale_q14[i] < CALIB_IMU_SCALE_MIN_Q14
-                        || b.accel_scale_q14[i] > CALIB_IMU_SCALE_MAX_Q14
-                    {
-                        return Err(CalibError::InvalidBounds);
-                    }
-                    i += 1;
+                let [ax, ay, az] = b.accel_bias_mg;
+                let [gx, gy, gz] = b.gyro_bias_mdps;
+                let [sx, sy, sz] = b.accel_scale_q14;
+                if !imu_axis_valid(ax, gx, sx)
+                    || !imu_axis_valid(ay, gy, sy)
+                    || !imu_axis_valid(az, gz, sz)
+                {
+                    return Err(CalibError::InvalidBounds);
                 }
                 if b.temp_ref_cdeg < -4_000 || b.temp_ref_cdeg > 12_500 {
                     return Err(CalibError::InvalidBounds);
@@ -280,36 +280,13 @@ impl CalibPayload {
 }
 
 #[inline]
-fn put_u16(dst: &mut [u8], off: usize, v: u16) {
-    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_i16(dst: &mut [u8], off: usize, v: i16) {
-    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u32(dst: &mut [u8], off: usize, v: u32) {
-    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_i32(dst: &mut [u8], off: usize, v: i32) {
-    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn get_u16(src: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([src[off], src[off + 1]])
-}
-#[inline]
-fn get_i16(src: &[u8], off: usize) -> i16 {
-    i16::from_le_bytes([src[off], src[off + 1]])
-}
-#[inline]
-fn get_u32(src: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-#[inline]
-fn get_i32(src: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+const fn imu_axis_valid(accel: i16, gyro: i32, scale: u16) -> bool {
+    accel >= -CALIB_ACCEL_BIAS_MAX_MG
+        && accel <= CALIB_ACCEL_BIAS_MAX_MG
+        && gyro >= -CALIB_GYRO_BIAS_MAX_MDPS
+        && gyro <= CALIB_GYRO_BIAS_MAX_MDPS
+        && scale >= CALIB_IMU_SCALE_MIN_Q14
+        && scale <= CALIB_IMU_SCALE_MAX_Q14
 }
 
 /// Exact 64-byte fixed-point sensor calibration record (`"SC"` v1, LE + trailing CRC-32C).
@@ -349,55 +326,54 @@ impl SensorCalibRecord {
     /// [`CalibError::BufferTooSmall`], [`CalibError::InvalidHeader`], or [`CalibError::InvalidBounds`].
     pub fn encode(&self, dst: &mut [u8]) -> Result<usize, CalibError> {
         self.validate()?;
-        if dst.len() < SENSOR_CALIB_LEN {
-            return Err(CalibError::BufferTooSmall);
-        }
-        dst[..SENSOR_CALIB_LEN].fill(0);
-        dst[0..2].copy_from_slice(&SENSOR_CALIB_MAGIC);
-        dst[2] = SENSOR_CALIB_VERSION;
-        dst[3] = self.payload.kind().as_u8();
-        put_u16(dst, 4, self.target_node_id);
-        put_u16(dst, 6, self.sensor_index);
-        put_u32(dst, 8, self.calib_rev);
-        put_u32(dst, 12, self.seq);
-        put_u16(dst, 16, self.flags);
-        put_u16(dst, 18, 0);
+        let frame = dst
+            .get_mut(..SENSOR_CALIB_LEN)
+            .ok_or(CalibError::BufferTooSmall)?;
+        frame.fill(0);
+        wr_bytes(frame, 0, &SENSOR_CALIB_MAGIC).ok_or(CalibError::BufferTooSmall)?;
+        wr_u8(frame, 2, SENSOR_CALIB_VERSION).ok_or(CalibError::BufferTooSmall)?;
+        wr_u8(frame, 3, self.payload.kind().as_u8()).ok_or(CalibError::BufferTooSmall)?;
+        wr_u16(frame, 4, self.target_node_id).ok_or(CalibError::BufferTooSmall)?;
+        wr_u16(frame, 6, self.sensor_index).ok_or(CalibError::BufferTooSmall)?;
+        wr_u32(frame, 8, self.calib_rev).ok_or(CalibError::BufferTooSmall)?;
+        wr_u32(frame, 12, self.seq).ok_or(CalibError::BufferTooSmall)?;
+        wr_u16(frame, 16, self.flags).ok_or(CalibError::BufferTooSmall)?;
+        wr_u16(frame, 18, 0).ok_or(CalibError::BufferTooSmall)?;
         match self.payload {
             CalibPayload::CameraIntrinsics(c) => {
-                put_u32(dst, 20, c.fx_q16);
-                put_u32(dst, 24, c.fy_q16);
-                put_u32(dst, 28, c.cx_q16);
-                put_u32(dst, 32, c.cy_q16);
-                for i in 0..5 {
-                    put_i32(dst, 36 + i * 4, c.dist_q16[i]);
+                wr_u32(frame, 20, c.fx_q16).ok_or(CalibError::BufferTooSmall)?;
+                wr_u32(frame, 24, c.fy_q16).ok_or(CalibError::BufferTooSmall)?;
+                wr_u32(frame, 28, c.cx_q16).ok_or(CalibError::BufferTooSmall)?;
+                wr_u32(frame, 32, c.cy_q16).ok_or(CalibError::BufferTooSmall)?;
+                for (i, &d) in c.dist_q16.iter().enumerate() {
+                    wr_i32(frame, 36 + i * 4, d).ok_or(CalibError::BufferTooSmall)?;
                 }
-                put_u16(dst, 56, c.frame_w);
-                put_u16(dst, 58, c.frame_h);
+                wr_u16(frame, 56, c.frame_w).ok_or(CalibError::BufferTooSmall)?;
+                wr_u16(frame, 58, c.frame_h).ok_or(CalibError::BufferTooSmall)?;
             }
             CalibPayload::CameraExtrinsics(e) => {
-                for i in 0..3 {
-                    put_i32(dst, 20 + i * 4, e.translation_q12_mm[i]);
+                for (i, &t) in e.translation_q12_mm.iter().enumerate() {
+                    wr_i32(frame, 20 + i * 4, t).ok_or(CalibError::BufferTooSmall)?;
                 }
-                for i in 0..4 {
-                    put_i16(dst, 32 + i * 2, e.quat_q14[i]);
+                for (i, &q) in e.quat_q14.iter().enumerate() {
+                    wr_i16(frame, 32 + i * 2, q).ok_or(CalibError::BufferTooSmall)?;
                 }
-                put_u16(dst, 40, e.reproj_rms_mpix);
+                wr_u16(frame, 40, e.reproj_rms_mpix).ok_or(CalibError::BufferTooSmall)?;
             }
             CalibPayload::ImuBias(b) => {
-                for i in 0..3 {
-                    put_i16(dst, 20 + i * 2, b.accel_bias_mg[i]);
+                for (i, &a) in b.accel_bias_mg.iter().enumerate() {
+                    wr_i16(frame, 20 + i * 2, a).ok_or(CalibError::BufferTooSmall)?;
                 }
-                for i in 0..3 {
-                    put_i32(dst, 26 + i * 4, b.gyro_bias_mdps[i]);
+                for (i, &g) in b.gyro_bias_mdps.iter().enumerate() {
+                    wr_i32(frame, 26 + i * 4, g).ok_or(CalibError::BufferTooSmall)?;
                 }
-                for i in 0..3 {
-                    put_u16(dst, 38 + i * 2, b.accel_scale_q14[i]);
+                for (i, &s) in b.accel_scale_q14.iter().enumerate() {
+                    wr_u16(frame, 38 + i * 2, s).ok_or(CalibError::BufferTooSmall)?;
                 }
-                put_i16(dst, 44, b.temp_ref_cdeg);
+                wr_i16(frame, 44, b.temp_ref_cdeg).ok_or(CalibError::BufferTooSmall)?;
             }
         }
-        let crc = crc32c(&dst[..60]);
-        put_u32(dst, 60, crc);
+        write_crc32c(frame, 60).ok_or(CalibError::BufferTooSmall)?;
         Ok(SENSOR_CALIB_LEN)
     }
 
@@ -413,70 +389,96 @@ impl SensorCalibRecord {
         if src.len() > SENSOR_CALIB_LEN {
             return Err(CalibError::TrailingBytes);
         }
-        if src[0..2] != SENSOR_CALIB_MAGIC {
+        if !has_magic(src, SENSOR_CALIB_MAGIC) {
             return Err(CalibError::BadMagic);
         }
-        if src[2] != SENSOR_CALIB_VERSION {
+        if rd_u8(src, 2) != Some(SENSOR_CALIB_VERSION) {
             return Err(CalibError::UnsupportedVersion);
         }
-        if crc32c(&src[..60]) != get_u32(src, 60) {
+        if !verify_crc32c(src, 60) {
             return Err(CalibError::BadCrc);
         }
-        let kind = CalibSensorKind::from_u8(src[3]).ok_or(CalibError::InvalidHeader)?;
-        if get_u16(src, 18) != 0 {
+        let kind = rd_u8(src, 3)
+            .and_then(CalibSensorKind::from_u8)
+            .ok_or(CalibError::InvalidHeader)?;
+        if rd_u16(src, 18) != Some(0) {
             return Err(CalibError::InvalidHeader);
         }
         let payload = match kind {
             CalibSensorKind::CameraIntrinsics => {
                 CalibPayload::CameraIntrinsics(CameraIntrinsicsCalib {
-                    fx_q16: get_u32(src, 20),
-                    fy_q16: get_u32(src, 24),
-                    cx_q16: get_u32(src, 28),
-                    cy_q16: get_u32(src, 32),
+                    fx_q16: rd_u32(src, 20).ok_or(CalibError::Truncated)?,
+                    fy_q16: rd_u32(src, 24).ok_or(CalibError::Truncated)?,
+                    cx_q16: rd_u32(src, 28).ok_or(CalibError::Truncated)?,
+                    cy_q16: rd_u32(src, 32).ok_or(CalibError::Truncated)?,
                     dist_q16: [
-                        get_i32(src, 36),
-                        get_i32(src, 40),
-                        get_i32(src, 44),
-                        get_i32(src, 48),
-                        get_i32(src, 52),
+                        rd_i32(src, 36).ok_or(CalibError::Truncated)?,
+                        rd_i32(src, 40).ok_or(CalibError::Truncated)?,
+                        rd_i32(src, 44).ok_or(CalibError::Truncated)?,
+                        rd_i32(src, 48).ok_or(CalibError::Truncated)?,
+                        rd_i32(src, 52).ok_or(CalibError::Truncated)?,
                     ],
-                    frame_w: get_u16(src, 56),
-                    frame_h: get_u16(src, 58),
+                    frame_w: rd_u16(src, 56).ok_or(CalibError::Truncated)?,
+                    frame_h: rd_u16(src, 58).ok_or(CalibError::Truncated)?,
                 })
             }
             CalibSensorKind::CameraExtrinsics => {
-                if src[42..60].iter().any(|&b| b != 0) {
+                if rd_slice(src, 42, 60)
+                    .ok_or(CalibError::Truncated)?
+                    .iter()
+                    .any(|&b| b != 0)
+                {
                     return Err(CalibError::InvalidHeader);
                 }
                 CalibPayload::CameraExtrinsics(CameraExtrinsicsCalib {
-                    translation_q12_mm: [get_i32(src, 20), get_i32(src, 24), get_i32(src, 28)],
-                    quat_q14: [
-                        get_i16(src, 32),
-                        get_i16(src, 34),
-                        get_i16(src, 36),
-                        get_i16(src, 38),
+                    translation_q12_mm: [
+                        rd_i32(src, 20).ok_or(CalibError::Truncated)?,
+                        rd_i32(src, 24).ok_or(CalibError::Truncated)?,
+                        rd_i32(src, 28).ok_or(CalibError::Truncated)?,
                     ],
-                    reproj_rms_mpix: get_u16(src, 40),
+                    quat_q14: [
+                        rd_i16(src, 32).ok_or(CalibError::Truncated)?,
+                        rd_i16(src, 34).ok_or(CalibError::Truncated)?,
+                        rd_i16(src, 36).ok_or(CalibError::Truncated)?,
+                        rd_i16(src, 38).ok_or(CalibError::Truncated)?,
+                    ],
+                    reproj_rms_mpix: rd_u16(src, 40).ok_or(CalibError::Truncated)?,
                 })
             }
             CalibSensorKind::ImuBias => {
-                if src[46..60].iter().any(|&b| b != 0) {
+                if rd_slice(src, 46, 60)
+                    .ok_or(CalibError::Truncated)?
+                    .iter()
+                    .any(|&b| b != 0)
+                {
                     return Err(CalibError::InvalidHeader);
                 }
                 CalibPayload::ImuBias(ImuBiasCalib {
-                    accel_bias_mg: [get_i16(src, 20), get_i16(src, 22), get_i16(src, 24)],
-                    gyro_bias_mdps: [get_i32(src, 26), get_i32(src, 30), get_i32(src, 34)],
-                    accel_scale_q14: [get_u16(src, 38), get_u16(src, 40), get_u16(src, 42)],
-                    temp_ref_cdeg: get_i16(src, 44),
+                    accel_bias_mg: [
+                        rd_i16(src, 20).ok_or(CalibError::Truncated)?,
+                        rd_i16(src, 22).ok_or(CalibError::Truncated)?,
+                        rd_i16(src, 24).ok_or(CalibError::Truncated)?,
+                    ],
+                    gyro_bias_mdps: [
+                        rd_i32(src, 26).ok_or(CalibError::Truncated)?,
+                        rd_i32(src, 30).ok_or(CalibError::Truncated)?,
+                        rd_i32(src, 34).ok_or(CalibError::Truncated)?,
+                    ],
+                    accel_scale_q14: [
+                        rd_u16(src, 38).ok_or(CalibError::Truncated)?,
+                        rd_u16(src, 40).ok_or(CalibError::Truncated)?,
+                        rd_u16(src, 42).ok_or(CalibError::Truncated)?,
+                    ],
+                    temp_ref_cdeg: rd_i16(src, 44).ok_or(CalibError::Truncated)?,
                 })
             }
         };
         let rec = Self {
-            target_node_id: get_u16(src, 4),
-            sensor_index: get_u16(src, 6),
-            calib_rev: get_u32(src, 8),
-            seq: get_u32(src, 12),
-            flags: get_u16(src, 16),
+            target_node_id: rd_u16(src, 4).ok_or(CalibError::Truncated)?,
+            sensor_index: rd_u16(src, 6).ok_or(CalibError::Truncated)?,
+            calib_rev: rd_u32(src, 8).ok_or(CalibError::Truncated)?,
+            seq: rd_u32(src, 12).ok_or(CalibError::Truncated)?,
+            flags: rd_u16(src, 16).ok_or(CalibError::Truncated)?,
             payload,
         };
         rec.validate()?;
@@ -528,19 +530,20 @@ impl CalibAck {
         if dst.len() < CALIB_ACK_LEN {
             return Err(CalibError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&CALIB_ACK_MAGIC);
-        dst[2] = CALIB_ACK_VERSION;
-        dst[3] = self.status.as_u8();
-        put_u16(dst, 4, self.node_id);
-        put_u16(dst, 6, self.sensor_index);
-        dst[8] = self.sensor_kind;
-        dst[9] = 0;
-        put_u16(dst, 10, self.flags);
-        put_u32(dst, 12, self.active_rev);
-        put_u32(dst, 16, self.acked_seq);
-        let crc = crc32c(&dst[..20]);
-        put_u32(dst, 20, crc);
-        Ok(CALIB_ACK_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&CALIB_ACK_MAGIC)
+            .ok_or(CalibError::BufferTooSmall)?;
+        w.u8(CALIB_ACK_VERSION).ok_or(CalibError::BufferTooSmall)?;
+        w.u8(self.status.as_u8())
+            .ok_or(CalibError::BufferTooSmall)?;
+        w.u16(self.node_id).ok_or(CalibError::BufferTooSmall)?;
+        w.u16(self.sensor_index).ok_or(CalibError::BufferTooSmall)?;
+        w.u8(self.sensor_kind).ok_or(CalibError::BufferTooSmall)?;
+        w.u8(0).ok_or(CalibError::BufferTooSmall)?;
+        w.u16(self.flags).ok_or(CalibError::BufferTooSmall)?;
+        w.u32(self.active_rev).ok_or(CalibError::BufferTooSmall)?;
+        w.u32(self.acked_seq).ok_or(CalibError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(CalibError::BufferTooSmall)
     }
 
     /// Decodes and validates a 24-byte [`CalibAck`], verifying trailing Castagnoli CRC-32C.
@@ -555,27 +558,29 @@ impl CalibAck {
         if src.len() > CALIB_ACK_LEN {
             return Err(CalibError::TrailingBytes);
         }
-        if src[0..2] != CALIB_ACK_MAGIC {
+        if !has_magic(src, CALIB_ACK_MAGIC) {
             return Err(CalibError::BadMagic);
         }
-        if src[2] != CALIB_ACK_VERSION {
+        if rd_u8(src, 2) != Some(CALIB_ACK_VERSION) {
             return Err(CalibError::UnsupportedVersion);
         }
-        if src[9] != 0 {
+        if rd_u8(src, 9) != Some(0) {
             return Err(CalibError::InvalidHeader);
         }
-        if crc32c(&src[..20]) != get_u32(src, 20) {
+        if !verify_crc32c(src, 20) {
             return Err(CalibError::BadCrc);
         }
-        let status = CalibAckStatus::from_u8(src[3]).ok_or(CalibError::InvalidHeader)?;
+        let status = rd_u8(src, 3)
+            .and_then(CalibAckStatus::from_u8)
+            .ok_or(CalibError::InvalidHeader)?;
         let ack = Self {
-            node_id: get_u16(src, 4),
-            sensor_index: get_u16(src, 6),
-            sensor_kind: src[8],
+            node_id: rd_u16(src, 4).ok_or(CalibError::Truncated)?,
+            sensor_index: rd_u16(src, 6).ok_or(CalibError::Truncated)?,
+            sensor_kind: rd_u8(src, 8).ok_or(CalibError::Truncated)?,
             status,
-            flags: get_u16(src, 10),
-            active_rev: get_u32(src, 12),
-            acked_seq: get_u32(src, 16),
+            flags: rd_u16(src, 10).ok_or(CalibError::Truncated)?,
+            active_rev: rd_u32(src, 12).ok_or(CalibError::Truncated)?,
+            acked_seq: rd_u32(src, 16).ok_or(CalibError::Truncated)?,
         };
         ack.validate()?;
         Ok(ack)

@@ -29,6 +29,8 @@
 //!   [14..16] applied_count    = u16 LE
 //! ```
 
+use crate::codec_io::{WireWriter, has_magic, rd_u8, rd_u16, rd_u32, wr_u8, wr_u16, wr_u32};
+
 /// Magic bytes starting every encoded `ParamSet`: `"OP"`.
 pub const PARAM_SET_MAGIC: [u8; 2] = *b"OP";
 
@@ -210,14 +212,14 @@ impl ParamAck {
     /// Encodes this acknowledgement into `out`, returning [`PARAM_ACK_LEN`] or `None` if too small.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         let dst = out.get_mut(..PARAM_ACK_LEN)?;
-        dst[0] = PARAM_ACK_MAGIC[0];
-        dst[1] = PARAM_ACK_MAGIC[1];
-        dst[2] = PARAM_VERSION;
-        dst[3] = self.status as u8;
-        put_u32_le(dst, 4, self.request_revision)?;
-        put_u32_le(dst, 8, self.current_revision)?;
-        put_u16_le(dst, 12, self.rejected_id)?;
-        put_u16_le(dst, 14, self.applied_count)?;
+        let mut w = WireWriter::new(dst);
+        w.bytes(&PARAM_ACK_MAGIC)?;
+        w.u8(PARAM_VERSION)?;
+        w.u8(self.status as u8)?;
+        w.u32(self.request_revision)?;
+        w.u32(self.current_revision)?;
+        w.u16(self.rejected_id)?;
+        w.u16(self.applied_count)?;
         Some(PARAM_ACK_LEN)
     }
 
@@ -230,64 +232,31 @@ impl ParamAck {
         if input.len() != PARAM_ACK_LEN {
             return Err(ParamError::Malformed);
         }
-        if input[0] != PARAM_ACK_MAGIC[0]
-            || input[1] != PARAM_ACK_MAGIC[1]
-            || input[2] != PARAM_VERSION
-        {
+        if !has_magic(input, PARAM_ACK_MAGIC) || rd_u8(input, 2) != Some(PARAM_VERSION) {
             return Err(ParamError::Malformed);
         }
-        let status = ParamStatus::from_u8(input[3]).ok_or(ParamError::Malformed)?;
+        let status = rd_u8(input, 3)
+            .and_then(ParamStatus::from_u8)
+            .ok_or(ParamError::Malformed)?;
         Ok(Self {
             status,
-            request_revision: get_u32_le(input, 4).ok_or(ParamError::Malformed)?,
-            current_revision: get_u32_le(input, 8).ok_or(ParamError::Malformed)?,
-            rejected_id: get_u16_le(input, 12).ok_or(ParamError::Malformed)?,
-            applied_count: get_u16_le(input, 14).ok_or(ParamError::Malformed)?,
+            request_revision: rd_u32(input, 4).ok_or(ParamError::Malformed)?,
+            current_revision: rd_u32(input, 8).ok_or(ParamError::Malformed)?,
+            rejected_id: rd_u16(input, 12).ok_or(ParamError::Malformed)?,
+            applied_count: rd_u16(input, 14).ok_or(ParamError::Malformed)?,
         })
     }
 }
 
 #[inline]
-fn put_u16_le(dst: &mut [u8], at: usize, v: u16) -> Option<()> {
-    let [b0, b1] = v.to_le_bytes();
-    let s = dst.get_mut(at..at + 2)?;
-    s[0] = b0;
-    s[1] = b1;
-    Some(())
-}
-
-#[inline]
-fn put_u32_le(dst: &mut [u8], at: usize, v: u32) -> Option<()> {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    let s = dst.get_mut(at..at + 4)?;
-    s[0] = b0;
-    s[1] = b1;
-    s[2] = b2;
-    s[3] = b3;
-    Some(())
-}
-
-#[inline]
-fn get_u16_le(src: &[u8], at: usize) -> Option<u16> {
-    let s = src.get(at..at + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[inline]
-fn get_u32_le(src: &[u8], at: usize) -> Option<u32> {
-    let s = src.get(at..at + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[inline]
 fn write_set_header(buf: &mut [u8], flags: u8, revision: u32, count: u16) -> Option<()> {
     let hdr = buf.get_mut(..PARAM_HEADER_LEN)?;
-    hdr[0] = PARAM_SET_MAGIC[0];
-    hdr[1] = PARAM_SET_MAGIC[1];
-    hdr[2] = PARAM_VERSION;
-    hdr[3] = flags;
-    put_u32_le(hdr, 4, revision)?;
-    put_u16_le(hdr, 8, count)?;
+    let mut w = WireWriter::new(hdr);
+    w.bytes(&PARAM_SET_MAGIC)?;
+    w.u8(PARAM_VERSION)?;
+    w.u8(flags)?;
+    w.u32(revision)?;
+    w.u16(count)?;
     Some(())
 }
 
@@ -367,17 +336,17 @@ impl<'a> ParamSetWriter<'a> {
             .buf
             .get_mut(self.len..end)
             .ok_or(ParamError::BufferTooSmall)?;
-        put_u16_le(slot, 0, id).ok_or(ParamError::BufferTooSmall)?;
-        slot[2] = value.ty() as u8;
+        wr_u16(slot, 0, id).ok_or(ParamError::BufferTooSmall)?;
+        wr_u8(slot, 2, value.ty() as u8).ok_or(ParamError::BufferTooSmall)?;
         match value {
             ParamValue::I32(v) => {
-                put_u32_le(slot, 3, v.cast_unsigned()).ok_or(ParamError::BufferTooSmall)?;
+                wr_u32(slot, 3, v.cast_unsigned()).ok_or(ParamError::BufferTooSmall)?;
             }
             ParamValue::U32(v) => {
-                put_u32_le(slot, 3, v).ok_or(ParamError::BufferTooSmall)?;
+                wr_u32(slot, 3, v).ok_or(ParamError::BufferTooSmall)?;
             }
             ParamValue::Bool(v) => {
-                slot[3] = u8::from(v);
+                wr_u8(slot, 3, u8::from(v)).ok_or(ParamError::BufferTooSmall)?;
             }
         }
         self.len = end;
@@ -446,16 +415,15 @@ impl<'a> ParamSetReader<'a> {
     /// an empty set (`count == 0`) carries trailing bytes.
     pub fn new(bytes: &'a [u8]) -> Result<Self, ParamError> {
         let hdr = bytes.get(..PARAM_HEADER_LEN).ok_or(ParamError::Malformed)?;
-        if hdr[0] != PARAM_SET_MAGIC[0]
-            || hdr[1] != PARAM_SET_MAGIC[1]
-            || hdr[2] != PARAM_VERSION
-            || (hdr[3] & !PARAM_FLAGS_MASK) != 0
+        let flags = rd_u8(hdr, 3).ok_or(ParamError::Malformed)?;
+        if !has_magic(hdr, PARAM_SET_MAGIC)
+            || rd_u8(hdr, 2) != Some(PARAM_VERSION)
+            || (flags & !PARAM_FLAGS_MASK) != 0
         {
             return Err(ParamError::Malformed);
         }
-        let flags = hdr[3];
-        let revision = get_u32_le(hdr, 4).ok_or(ParamError::Malformed)?;
-        let total = get_u16_le(hdr, 8).ok_or(ParamError::Malformed)?;
+        let revision = rd_u32(hdr, 4).ok_or(ParamError::Malformed)?;
+        let total = rd_u16(hdr, 8).ok_or(ParamError::Malformed)?;
         let rest = bytes.get(PARAM_HEADER_LEN..).ok_or(ParamError::Malformed)?;
         if total == 0 && !rest.is_empty() {
             return Err(ParamError::Malformed);
@@ -508,11 +476,11 @@ impl Iterator for ParamSetReader<'_> {
         if self.failed || self.remaining == 0 {
             return None;
         }
-        let Some(id) = get_u16_le(self.rest, 0) else {
+        let Some(id) = rd_u16(self.rest, 0) else {
             self.failed = true;
             return Some(Err(ParamError::Malformed));
         };
-        let Some(&raw_ty) = self.rest.get(2) else {
+        let Some(raw_ty) = rd_u8(self.rest, 2) else {
             self.failed = true;
             return Some(Err(ParamError::Malformed));
         };
@@ -522,21 +490,21 @@ impl Iterator for ParamSetReader<'_> {
         };
         let (value, used) = match ty {
             ParamType::I32 => {
-                let Some(raw) = get_u32_le(self.rest, 3) else {
+                let Some(raw) = rd_u32(self.rest, 3) else {
                     self.failed = true;
                     return Some(Err(ParamError::Malformed));
                 };
                 (ParamValue::I32(raw.cast_signed()), 7_usize)
             }
             ParamType::U32 => {
-                let Some(raw) = get_u32_le(self.rest, 3) else {
+                let Some(raw) = rd_u32(self.rest, 3) else {
                     self.failed = true;
                     return Some(Err(ParamError::Malformed));
                 };
                 (ParamValue::U32(raw), 7_usize)
             }
             ParamType::Bool => {
-                let Some(&b) = self.rest.get(3) else {
+                let Some(b) = rd_u8(self.rest, 3) else {
                     self.failed = true;
                     return Some(Err(ParamError::Malformed));
                 };

@@ -8,7 +8,7 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
-use crate::crc32c;
+use crate::codec_io::{WireWriter, has_magic, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c};
 
 /// Magic bytes for `"OR"` v1 coordinator OTA rollout directive frames.
 pub const OTA_ROLLOUT_MAGIC: [u8; 2] = *b"OR";
@@ -218,19 +218,27 @@ impl OtaRolloutDirectiveFrame {
         if out.len() < OTA_ROLLOUT_LEN {
             return Err(OtaRolloutError::BufferTooSmall);
         }
-        out[0..2].copy_from_slice(&OTA_ROLLOUT_MAGIC);
-        out[2] = OTA_ROLLOUT_VERSION;
-        out[3] = self.phase as u8;
-        out[4..8].copy_from_slice(&self.coordinator_peer_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.epoch.to_le_bytes());
-        out[12..16].copy_from_slice(&self.rollout_id.to_le_bytes());
-        out[16..24].copy_from_slice(&self.target_release_hash_lo64.to_le_bytes());
-        out[24..26].copy_from_slice(&self.target_peer_mask.to_le_bytes());
-        out[26..28].copy_from_slice(&self.required_healthy_ticks.to_le_bytes());
-        out[28..32].copy_from_slice(&self.deadline_ms.to_le_bytes());
-        let crc = crc32c(&out[..32]);
-        out[32..36].copy_from_slice(&crc.to_le_bytes());
-        Ok(OTA_ROLLOUT_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&OTA_ROLLOUT_MAGIC)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u8(OTA_ROLLOUT_VERSION)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u8(self.phase as u8)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u32(self.coordinator_peer_id)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u32(self.epoch).ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u32(self.rollout_id)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u64(self.target_release_hash_lo64)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u16(self.target_peer_mask)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u16(self.required_healthy_ticks)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u32(self.deadline_ms)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(OtaRolloutError::BufferTooSmall)
     }
 
     /// Decodes a `36`-byte `"OR"` v1 frame fail-closed.
@@ -242,29 +250,27 @@ impl OtaRolloutDirectiveFrame {
         if bytes.len() != OTA_ROLLOUT_LEN {
             return Err(OtaRolloutError::InvalidLength);
         }
-        if bytes[0..2] != OTA_ROLLOUT_MAGIC {
+        if !has_magic(bytes, OTA_ROLLOUT_MAGIC) {
             return Err(OtaRolloutError::BadMagic);
         }
-        if bytes[2] != OTA_ROLLOUT_VERSION {
-            return Err(OtaRolloutError::UnsupportedVersion(bytes[2]));
+        let version = rd_u8(bytes, 2).ok_or(OtaRolloutError::InvalidLength)?;
+        if version != OTA_ROLLOUT_VERSION {
+            return Err(OtaRolloutError::UnsupportedVersion(version));
         }
-        let expected = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-        if crc32c(&bytes[..32]) != expected {
+        if !verify_crc32c(bytes, 32) {
             return Err(OtaRolloutError::BadCrc);
         }
-        let phase = OtaRolloutPhase::from_u8(bytes[3])?;
+        let phase =
+            OtaRolloutPhase::from_u8(rd_u8(bytes, 3).ok_or(OtaRolloutError::InvalidLength)?)?;
         let frame = Self {
-            coordinator_peer_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            epoch: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            rollout_id: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            target_release_hash_lo64: u64::from_le_bytes([
-                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
-                bytes[23],
-            ]),
+            coordinator_peer_id: rd_u32(bytes, 4).ok_or(OtaRolloutError::InvalidLength)?,
+            epoch: rd_u32(bytes, 8).ok_or(OtaRolloutError::InvalidLength)?,
+            rollout_id: rd_u32(bytes, 12).ok_or(OtaRolloutError::InvalidLength)?,
+            target_release_hash_lo64: rd_u64(bytes, 16).ok_or(OtaRolloutError::InvalidLength)?,
             phase,
-            target_peer_mask: u16::from_le_bytes([bytes[24], bytes[25]]),
-            required_healthy_ticks: u16::from_le_bytes([bytes[26], bytes[27]]),
-            deadline_ms: u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
+            target_peer_mask: rd_u16(bytes, 24).ok_or(OtaRolloutError::InvalidLength)?,
+            required_healthy_ticks: rd_u16(bytes, 26).ok_or(OtaRolloutError::InvalidLength)?,
+            deadline_ms: rd_u32(bytes, 28).ok_or(OtaRolloutError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -327,19 +333,25 @@ impl OtaRolloutAckFrame {
         if out.len() < OTA_ROLLOUT_ACK_LEN {
             return Err(OtaRolloutError::BufferTooSmall);
         }
-        out[0..2].copy_from_slice(&OTA_ROLLOUT_ACK_MAGIC);
-        out[2] = OTA_ROLLOUT_VERSION;
-        out[3] = self.slot_state as u8;
-        out[4..8].copy_from_slice(&self.peer_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.epoch.to_le_bytes());
-        out[12..16].copy_from_slice(&self.rollout_id.to_le_bytes());
-        out[16..18].copy_from_slice(&self.healthy_ticks.to_le_bytes());
-        out[18..20].copy_from_slice(&self.fault_mask.to_le_bytes());
-        out[20..22].copy_from_slice(&self.boot_attempt.to_le_bytes());
-        out[22..24].copy_from_slice(&0_u16.to_le_bytes());
-        let crc = crc32c(&out[..24]);
-        out[24..28].copy_from_slice(&crc.to_le_bytes());
-        Ok(OTA_ROLLOUT_ACK_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&OTA_ROLLOUT_ACK_MAGIC)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u8(OTA_ROLLOUT_VERSION)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u8(self.slot_state as u8)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u32(self.peer_id).ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u32(self.epoch).ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u32(self.rollout_id)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u16(self.healthy_ticks)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u16(self.fault_mask)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u16(self.boot_attempt)
+            .ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.u16(0).ok_or(OtaRolloutError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(OtaRolloutError::BufferTooSmall)
     }
 
     /// Decodes a `28`-byte `"OA"` v1 frame fail-closed.
@@ -351,29 +363,30 @@ impl OtaRolloutAckFrame {
         if bytes.len() != OTA_ROLLOUT_ACK_LEN {
             return Err(OtaRolloutError::InvalidLength);
         }
-        if bytes[0..2] != OTA_ROLLOUT_ACK_MAGIC {
+        if !has_magic(bytes, OTA_ROLLOUT_ACK_MAGIC) {
             return Err(OtaRolloutError::BadMagic);
         }
-        if bytes[2] != OTA_ROLLOUT_VERSION {
-            return Err(OtaRolloutError::UnsupportedVersion(bytes[2]));
+        let version = rd_u8(bytes, 2).ok_or(OtaRolloutError::InvalidLength)?;
+        if version != OTA_ROLLOUT_VERSION {
+            return Err(OtaRolloutError::UnsupportedVersion(version));
         }
-        let expected = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-        if crc32c(&bytes[..24]) != expected {
+        if !verify_crc32c(bytes, 24) {
             return Err(OtaRolloutError::BadCrc);
         }
-        let reserved = u16::from_le_bytes([bytes[22], bytes[23]]);
+        let reserved = rd_u16(bytes, 22).ok_or(OtaRolloutError::InvalidLength)?;
         if reserved != 0 {
             return Err(OtaRolloutError::NonZeroReserved(reserved));
         }
-        let slot_state = OtaSlotState::from_u8(bytes[3])?;
+        let slot_state =
+            OtaSlotState::from_u8(rd_u8(bytes, 3).ok_or(OtaRolloutError::InvalidLength)?)?;
         let frame = Self {
-            peer_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            epoch: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            rollout_id: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            peer_id: rd_u32(bytes, 4).ok_or(OtaRolloutError::InvalidLength)?,
+            epoch: rd_u32(bytes, 8).ok_or(OtaRolloutError::InvalidLength)?,
+            rollout_id: rd_u32(bytes, 12).ok_or(OtaRolloutError::InvalidLength)?,
             slot_state,
-            healthy_ticks: u16::from_le_bytes([bytes[16], bytes[17]]),
-            fault_mask: u16::from_le_bytes([bytes[18], bytes[19]]),
-            boot_attempt: u16::from_le_bytes([bytes[20], bytes[21]]),
+            healthy_ticks: rd_u16(bytes, 16).ok_or(OtaRolloutError::InvalidLength)?,
+            fault_mask: rd_u16(bytes, 18).ok_or(OtaRolloutError::InvalidLength)?,
+            boot_attempt: rd_u16(bytes, 20).ok_or(OtaRolloutError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -383,6 +396,7 @@ impl OtaRolloutAckFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc32c;
 
     #[test]
     fn ota_rollout_directive_and_ack_round_trip_and_reject_tamper_and_bad_bounds() {

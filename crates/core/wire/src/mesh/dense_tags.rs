@@ -46,7 +46,10 @@
 //! **Trailer ([`MESH_CRC_LEN`] = 4 bytes):**
 //! Castagnoli CRC-32C (`u32` LE) covering `[0 .. end - 4]`.
 
-use crate::crc32c;
+use crate::codec_io::{
+    WireReader, WireWriter, has_magic, rd_slice, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c,
+    write_crc32c,
+};
 use crate::vision::MAX_TAG_HAMMING;
 
 use super::{MESH_CRC_LEN, MeshError};
@@ -175,20 +178,22 @@ impl DenseTagBatchHeader {
         Ok(())
     }
 
-    fn write_into(&self, dst: &mut [u8]) {
-        dst[0..2].copy_from_slice(&DENSE_TAG_BATCH_MAGIC);
-        dst[2] = DENSE_TAG_BATCH_VERSION;
-        dst[3] = self.flags;
-        dst[4..8].copy_from_slice(&self.source_node_id.to_le_bytes());
-        dst[8..10].copy_from_slice(&self.sensor_id.to_le_bytes());
-        dst[10] = self.tag_count;
-        dst[11] = self.pose_count;
-        dst[12..16].copy_from_slice(&self.seq.to_le_bytes());
-        dst[16..24].copy_from_slice(&self.capture_ts_us.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.detect_us.to_le_bytes());
-        dst[28..30].copy_from_slice(&self.frame_w.to_le_bytes());
-        dst[30..32].copy_from_slice(&self.frame_h.to_le_bytes());
-        dst[32..40].copy_from_slice(&self.pose_mask.to_le_bytes());
+    fn write_into(&self, dst: &mut [u8]) -> Option<()> {
+        let mut w = WireWriter::new(dst);
+        w.bytes(&DENSE_TAG_BATCH_MAGIC)?;
+        w.u8(DENSE_TAG_BATCH_VERSION)?;
+        w.u8(self.flags)?;
+        w.u32(self.source_node_id)?;
+        w.u16(self.sensor_id)?;
+        w.u8(self.tag_count)?;
+        w.u8(self.pose_count)?;
+        w.u32(self.seq)?;
+        w.u64(self.capture_ts_us)?;
+        w.u32(self.detect_us)?;
+        w.u16(self.frame_w)?;
+        w.u16(self.frame_h)?;
+        w.u64(self.pose_mask)?;
+        Some(())
     }
 }
 
@@ -239,15 +244,15 @@ impl DenseTag2d {
         if dst.len() < DENSE_TAG_2D_LEN {
             return Err(MeshError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&self.tag_id.to_le_bytes());
-        dst[2] = self.family_id;
-        dst[3] = self.hamming;
-        dst[4..6].copy_from_slice(&self.decision_margin_q4.to_le_bytes());
-        dst[6] = 0;
-        dst[7] = 0;
-        for (i, &c) in self.corners_q4.iter().enumerate() {
-            let off = 8 + i * 2;
-            dst[off..off + 2].copy_from_slice(&c.to_le_bytes());
+        let mut w = WireWriter::new(dst);
+        w.u16(self.tag_id).ok_or(MeshError::BufferTooSmall)?;
+        w.u8(self.family_id).ok_or(MeshError::BufferTooSmall)?;
+        w.u8(self.hamming).ok_or(MeshError::BufferTooSmall)?;
+        w.u16(self.decision_margin_q4)
+            .ok_or(MeshError::BufferTooSmall)?;
+        w.u16(0).ok_or(MeshError::BufferTooSmall)?;
+        for &c in &self.corners_q4 {
+            w.i16(c).ok_or(MeshError::BufferTooSmall)?;
         }
         Ok(DENSE_TAG_2D_LEN)
     }
@@ -261,19 +266,23 @@ impl DenseTag2d {
         if src.len() < DENSE_TAG_2D_LEN {
             return Err(MeshError::Truncated);
         }
-        if src[6] != 0 || src[7] != 0 {
+        let mut r = WireReader::new(src);
+        let tag_id = r.u16().ok_or(MeshError::Truncated)?;
+        let family_id = r.u8().ok_or(MeshError::Truncated)?;
+        let hamming = r.u8().ok_or(MeshError::Truncated)?;
+        let decision_margin_q4 = r.u16().ok_or(MeshError::Truncated)?;
+        if r.u16().ok_or(MeshError::Truncated)? != 0 {
             return Err(MeshError::InvalidTag);
         }
         let mut corners_q4 = [0_i16; 8];
-        for (i, slot) in corners_q4.iter_mut().enumerate() {
-            let off = 8 + i * 2;
-            *slot = i16::from_le_bytes([src[off], src[off + 1]]);
+        for slot in &mut corners_q4 {
+            *slot = r.i16().ok_or(MeshError::Truncated)?;
         }
         let tag = Self {
-            tag_id: u16::from_le_bytes([src[0], src[1]]),
-            family_id: src[2],
-            hamming: src[3],
-            decision_margin_q4: u16::from_le_bytes([src[4], src[5]]),
+            tag_id,
+            family_id,
+            hamming,
+            decision_margin_q4,
             corners_q4,
         };
         tag.validate()?;
@@ -306,10 +315,8 @@ impl DenseTagPose {
     ///
     /// [`MeshError::InvalidPose`].
     pub const fn validate(&self) -> Result<(), MeshError> {
-        let w = self.quat_q14[0] as i64;
-        let x = self.quat_q14[1] as i64;
-        let y = self.quat_q14[2] as i64;
-        let z = self.quat_q14[3] as i64;
+        let [w, x, y, z] = self.quat_q14;
+        let (w, x, y, z) = (w as i64, x as i64, y as i64, z as i64);
         let norm_sq = w * w + x * x + y * y + z * z;
         if norm_sq < QUAT_NORM_SQ_MIN || norm_sq > QUAT_NORM_SQ_MAX {
             return Err(MeshError::InvalidPose);
@@ -327,17 +334,15 @@ impl DenseTagPose {
         if dst.len() < DENSE_TAG_POSE_LEN {
             return Err(MeshError::BufferTooSmall);
         }
-        for (i, &t) in self.translation_q12_mm.iter().enumerate() {
-            let off = i * 4;
-            dst[off..off + 4].copy_from_slice(&t.to_le_bytes());
+        let mut w = WireWriter::new(dst);
+        for &t in &self.translation_q12_mm {
+            w.i32(t).ok_or(MeshError::BufferTooSmall)?;
         }
-        for (i, &q) in self.quat_q14.iter().enumerate() {
-            let off = 12 + i * 2;
-            dst[off..off + 2].copy_from_slice(&q.to_le_bytes());
+        for &q in &self.quat_q14 {
+            w.i16(q).ok_or(MeshError::BufferTooSmall)?;
         }
-        dst[20..22].copy_from_slice(&self.reproj_err_q8.to_le_bytes());
-        dst[22] = 0;
-        dst[23] = 0;
+        w.u16(self.reproj_err_q8).ok_or(MeshError::BufferTooSmall)?;
+        w.u16(0).ok_or(MeshError::BufferTooSmall)?;
         Ok(DENSE_TAG_POSE_LEN)
     }
 
@@ -350,23 +355,23 @@ impl DenseTagPose {
         if src.len() < DENSE_TAG_POSE_LEN {
             return Err(MeshError::Truncated);
         }
-        if src[22] != 0 || src[23] != 0 {
-            return Err(MeshError::InvalidPose);
-        }
+        let mut r = WireReader::new(src);
         let mut translation_q12_mm = [0_i32; 3];
-        for (i, slot) in translation_q12_mm.iter_mut().enumerate() {
-            let off = i * 4;
-            *slot = i32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+        for slot in &mut translation_q12_mm {
+            *slot = r.i32().ok_or(MeshError::Truncated)?;
         }
         let mut quat_q14 = [0_i16; 4];
-        for (i, slot) in quat_q14.iter_mut().enumerate() {
-            let off = 12 + i * 2;
-            *slot = i16::from_le_bytes([src[off], src[off + 1]]);
+        for slot in &mut quat_q14 {
+            *slot = r.i16().ok_or(MeshError::Truncated)?;
+        }
+        let reproj_err_q8 = r.u16().ok_or(MeshError::Truncated)?;
+        if r.u16().ok_or(MeshError::Truncated)? != 0 {
+            return Err(MeshError::InvalidPose);
         }
         let pose = Self {
             translation_q12_mm,
             quat_q14,
-            reproj_err_q8: u16::from_le_bytes([src[20], src[21]]),
+            reproj_err_q8,
         };
         pose.validate()?;
         Ok(pose)
@@ -418,13 +423,17 @@ impl DenseTagBatchFrame {
     /// Active slice of pushed 2D detections (`0..=64`).
     #[must_use]
     pub fn tags(&self) -> &[DenseTag2d] {
-        &self.tags[..usize::from(self.header.tag_count)]
+        self.tags
+            .get(..usize::from(self.header.tag_count))
+            .unwrap_or(&[])
     }
 
     /// Active slice of packed 6-DOF poses (`0..=64`, in ascending `pose_mask` bit order).
     #[must_use]
     pub fn poses(&self) -> &[DenseTagPose] {
-        &self.poses[..usize::from(self.header.pose_count)]
+        self.poses
+            .get(..usize::from(self.header.pose_count))
+            .unwrap_or(&[])
     }
 
     /// Exact wire length in bytes required to encode this frame.
@@ -454,10 +463,10 @@ impl DenseTagBatchFrame {
         if let Some(p) = pose {
             p.validate()?;
         }
-        self.tags[idx] = tag;
+        *self.tags.get_mut(idx).ok_or(MeshError::TooManyTags)? = tag;
         if let Some(p) = pose {
             let pidx = usize::from(self.header.pose_count);
-            self.poses[pidx] = p;
+            *self.poses.get_mut(pidx).ok_or(MeshError::TooManyTags)? = p;
             self.header.pose_mask |= 1_u64 << idx;
             self.header.pose_count += 1;
         }
@@ -511,21 +520,26 @@ impl DenseTagBatchFrame {
         if dst.len() < total {
             return Err(MeshError::BufferTooSmall);
         }
-        header.write_into(&mut dst[..DENSE_TAG_HEADER_LEN]);
+        header.write_into(dst).ok_or(MeshError::BufferTooSmall)?;
 
         let mut pos = DENSE_TAG_HEADER_LEN;
         for entry in entries {
-            entry.tag.encode(&mut dst[pos..pos + DENSE_TAG_2D_LEN])?;
+            let slot = dst
+                .get_mut(pos..pos + DENSE_TAG_2D_LEN)
+                .ok_or(MeshError::BufferTooSmall)?;
+            entry.tag.encode(slot)?;
             pos += DENSE_TAG_2D_LEN;
         }
         for entry in entries {
             if let Some(pose) = entry.pose {
-                pose.encode(&mut dst[pos..pos + DENSE_TAG_POSE_LEN])?;
+                let slot = dst
+                    .get_mut(pos..pos + DENSE_TAG_POSE_LEN)
+                    .ok_or(MeshError::BufferTooSmall)?;
+                pose.encode(slot)?;
                 pos += DENSE_TAG_POSE_LEN;
             }
         }
-        let crc = crc32c(&dst[..pos]);
-        dst[pos..pos + MESH_CRC_LEN].copy_from_slice(&crc.to_le_bytes());
+        write_crc32c(dst, pos).ok_or(MeshError::BufferTooSmall)?;
         Ok(total)
     }
 
@@ -556,19 +570,24 @@ impl DenseTagBatchFrame {
         if dst.len() < total {
             return Err(MeshError::BufferTooSmall);
         }
-        header.write_into(&mut dst[..DENSE_TAG_HEADER_LEN]);
+        header.write_into(dst).ok_or(MeshError::BufferTooSmall)?;
 
         let mut pos = DENSE_TAG_HEADER_LEN;
         for tag in tags {
-            tag.encode(&mut dst[pos..pos + DENSE_TAG_2D_LEN])?;
+            let slot = dst
+                .get_mut(pos..pos + DENSE_TAG_2D_LEN)
+                .ok_or(MeshError::BufferTooSmall)?;
+            tag.encode(slot)?;
             pos += DENSE_TAG_2D_LEN;
         }
         for pose in poses {
-            pose.encode(&mut dst[pos..pos + DENSE_TAG_POSE_LEN])?;
+            let slot = dst
+                .get_mut(pos..pos + DENSE_TAG_POSE_LEN)
+                .ok_or(MeshError::BufferTooSmall)?;
+            pose.encode(slot)?;
             pos += DENSE_TAG_POSE_LEN;
         }
-        let crc = crc32c(&dst[..pos]);
-        dst[pos..pos + MESH_CRC_LEN].copy_from_slice(&crc.to_le_bytes());
+        write_crc32c(dst, pos).ok_or(MeshError::BufferTooSmall)?;
         Ok(total)
     }
 
@@ -615,30 +634,24 @@ impl<'a> DenseTagBatchView<'a> {
         if bytes.len() < DENSE_TAG_HEADER_LEN + MESH_CRC_LEN {
             return Err(MeshError::Truncated);
         }
-        if bytes[0..2] != DENSE_TAG_BATCH_MAGIC {
+        if !has_magic(bytes, DENSE_TAG_BATCH_MAGIC) {
             return Err(MeshError::BadMagic);
         }
-        if bytes[2] != DENSE_TAG_BATCH_VERSION {
+        if rd_u8(bytes, 2) != Some(DENSE_TAG_BATCH_VERSION) {
             return Err(MeshError::UnsupportedVersion);
         }
         let header = DenseTagBatchHeader {
-            source_node_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            sensor_id: u16::from_le_bytes([bytes[8], bytes[9]]),
-            seq: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            capture_ts_us: u64::from_le_bytes([
-                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
-                bytes[23],
-            ]),
-            detect_us: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
-            frame_w: u16::from_le_bytes([bytes[28], bytes[29]]),
-            frame_h: u16::from_le_bytes([bytes[30], bytes[31]]),
-            flags: bytes[3],
-            tag_count: bytes[10],
-            pose_count: bytes[11],
-            pose_mask: u64::from_le_bytes([
-                bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38],
-                bytes[39],
-            ]),
+            source_node_id: rd_u32(bytes, 4).ok_or(MeshError::Truncated)?,
+            sensor_id: rd_u16(bytes, 8).ok_or(MeshError::Truncated)?,
+            seq: rd_u32(bytes, 12).ok_or(MeshError::Truncated)?,
+            capture_ts_us: rd_u64(bytes, 16).ok_or(MeshError::Truncated)?,
+            detect_us: rd_u32(bytes, 24).ok_or(MeshError::Truncated)?,
+            frame_w: rd_u16(bytes, 28).ok_or(MeshError::Truncated)?,
+            frame_h: rd_u16(bytes, 30).ok_or(MeshError::Truncated)?,
+            flags: rd_u8(bytes, 3).ok_or(MeshError::Truncated)?,
+            tag_count: rd_u8(bytes, 10).ok_or(MeshError::Truncated)?,
+            pose_count: rd_u8(bytes, 11).ok_or(MeshError::Truncated)?,
+            pose_mask: rd_u64(bytes, 32).ok_or(MeshError::Truncated)?,
         };
         header.validate()?;
 
@@ -654,29 +667,20 @@ impl<'a> DenseTagBatchView<'a> {
         }
 
         let body_end = expected - MESH_CRC_LEN;
-        let want_crc = u32::from_le_bytes([
-            bytes[body_end],
-            bytes[body_end + 1],
-            bytes[body_end + 2],
-            bytes[body_end + 3],
-        ]);
-        if crc32c(&bytes[..body_end]) != want_crc {
+        if !verify_crc32c(bytes, body_end) {
             return Err(MeshError::BadCrc);
         }
 
         let tags_end = DENSE_TAG_HEADER_LEN + usize::from(header.tag_count) * DENSE_TAG_2D_LEN;
-        let tags_bytes = &bytes[DENSE_TAG_HEADER_LEN..tags_end];
-        let poses_bytes = &bytes[tags_end..body_end];
+        let tags_bytes =
+            rd_slice(bytes, DENSE_TAG_HEADER_LEN, tags_end).ok_or(MeshError::Truncated)?;
+        let poses_bytes = rd_slice(bytes, tags_end, body_end).ok_or(MeshError::Truncated)?;
 
-        let mut at = 0_usize;
-        while at < tags_bytes.len() {
-            let _ = DenseTag2d::decode_prefix(&tags_bytes[at..at + DENSE_TAG_2D_LEN])?;
-            at += DENSE_TAG_2D_LEN;
+        for chunk in tags_bytes.as_chunks::<DENSE_TAG_2D_LEN>().0 {
+            let _ = DenseTag2d::decode_prefix(chunk)?;
         }
-        let mut pat = 0_usize;
-        while pat < poses_bytes.len() {
-            let _ = DenseTagPose::decode_prefix(&poses_bytes[pat..pat + DENSE_TAG_POSE_LEN])?;
-            pat += DENSE_TAG_POSE_LEN;
+        for chunk in poses_bytes.as_chunks::<DENSE_TAG_POSE_LEN>().0 {
+            let _ = DenseTagPose::decode_prefix(chunk)?;
         }
 
         Ok(Self {
@@ -710,8 +714,9 @@ impl<'a> DenseTagBatchView<'a> {
         if index >= self.tag_count() {
             return None;
         }
-        let start = index * DENSE_TAG_2D_LEN;
-        DenseTag2d::decode_prefix(&self.tags_bytes[start..start + DENSE_TAG_2D_LEN]).ok()
+        let start = index.checked_mul(DENSE_TAG_2D_LEN)?;
+        let slice = rd_slice(self.tags_bytes, start, start.checked_add(DENSE_TAG_2D_LEN)?)?;
+        DenseTag2d::decode_prefix(slice).ok()
     }
 
     /// O(1) lookup of the optional 6-DOF pose attached to detection `index` via `pose_mask`.
@@ -725,8 +730,13 @@ impl<'a> DenseTagBatchView<'a> {
             return None;
         }
         let pose_idx = (self.header.pose_mask & (bit - 1)).count_ones() as usize;
-        let start = pose_idx * DENSE_TAG_POSE_LEN;
-        DenseTagPose::decode_prefix(&self.poses_bytes[start..start + DENSE_TAG_POSE_LEN]).ok()
+        let start = pose_idx.checked_mul(DENSE_TAG_POSE_LEN)?;
+        let slice = rd_slice(
+            self.poses_bytes,
+            start,
+            start.checked_add(DENSE_TAG_POSE_LEN)?,
+        )?;
+        DenseTagPose::decode_prefix(slice).ok()
     }
 
     /// Combined `(DenseTag2d, Option<DenseTagPose>)` at `index`.
@@ -769,8 +779,10 @@ impl Iterator for DenseTagIter<'_> {
         let pose = if (self.view.header.pose_mask & (1_u64 << idx)) != 0 {
             let start = self.pose_offset;
             self.pose_offset += DENSE_TAG_POSE_LEN;
-            DenseTagPose::decode_prefix(&self.view.poses_bytes[start..start + DENSE_TAG_POSE_LEN])
-                .ok()
+            start
+                .checked_add(DENSE_TAG_POSE_LEN)
+                .and_then(|end| rd_slice(self.view.poses_bytes, start, end))
+                .and_then(|s| DenseTagPose::decode_prefix(s).ok())
         } else {
             None
         };

@@ -7,6 +7,8 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
+use crate::codec_io::{WireReader, WireWriter, has_magic, rd_u8, verify_crc32c};
+#[cfg(test)]
 use crate::crc32c;
 
 /// Magic bytes for `"VS"` v1 peer vision telemetry announcements.
@@ -165,30 +167,31 @@ impl VisionSyncAnnounceFrame {
         if out.len() < VISION_SYNC_LEN {
             return Err(VisionSyncError::BufferTooSmall);
         }
-        out[0..2].copy_from_slice(&VISION_SYNC_MAGIC);
-        out[2] = VISION_SYNC_VERSION;
-        out[3] = if self.board_pose_valid {
+        let flags = if self.board_pose_valid {
             VISION_SYNC_FLAG_POSE_VALID
         } else {
             0
         };
-        out[4..8].copy_from_slice(&self.node_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.epoch.to_le_bytes());
-        out[12..16].copy_from_slice(&self.seq.to_le_bytes());
-        out[16..24].copy_from_slice(&self.uptime_ms.to_le_bytes());
-        out[24..28].copy_from_slice(&self.det_avg_us.to_le_bytes());
-        out[28..32].copy_from_slice(&self.det_p99_us.to_le_bytes());
-        out[32..36].copy_from_slice(&self.det_max_us.to_le_bytes());
-        out[36..40].copy_from_slice(&self.loop_avg_us.to_le_bytes());
-        out[40..44].copy_from_slice(&self.loop_p99_us.to_le_bytes());
-        out[44..48].copy_from_slice(&self.loop_max_us.to_le_bytes());
-        out[48..52].copy_from_slice(&self.detected_tag_mask.to_le_bytes());
-        out[52..54].copy_from_slice(&self.fps_x10.to_le_bytes());
-        out[54..56].copy_from_slice(&self.reproj_err_x100_px.to_le_bytes());
-        out[56..60].copy_from_slice(&[0_u8; 4]);
-        let crc = crc32c(&out[..60]);
-        out[60..64].copy_from_slice(&crc.to_le_bytes());
-        Ok(VISION_SYNC_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&VISION_SYNC_MAGIC)
+            .and_then(|()| w.u8(VISION_SYNC_VERSION))
+            .and_then(|()| w.u8(flags))
+            .and_then(|()| w.u32(self.node_id))
+            .and_then(|()| w.u32(self.epoch))
+            .and_then(|()| w.u32(self.seq))
+            .and_then(|()| w.u64(self.uptime_ms))
+            .and_then(|()| w.u32(self.det_avg_us))
+            .and_then(|()| w.u32(self.det_p99_us))
+            .and_then(|()| w.u32(self.det_max_us))
+            .and_then(|()| w.u32(self.loop_avg_us))
+            .and_then(|()| w.u32(self.loop_p99_us))
+            .and_then(|()| w.u32(self.loop_max_us))
+            .and_then(|()| w.u32(self.detected_tag_mask))
+            .and_then(|()| w.u16(self.fps_x10))
+            .and_then(|()| w.u16(self.reproj_err_x100_px))
+            .and_then(|()| w.bytes(&[0_u8; 4]))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(VisionSyncError::BufferTooSmall)
     }
 
     /// Decodes a `64`-byte `"VS"` v1 frame fail-closed.
@@ -200,40 +203,53 @@ impl VisionSyncAnnounceFrame {
         if bytes.len() != VISION_SYNC_LEN {
             return Err(VisionSyncError::InvalidLength);
         }
-        if bytes[0..2] != VISION_SYNC_MAGIC {
+        if !has_magic(bytes, VISION_SYNC_MAGIC) {
             return Err(VisionSyncError::BadMagic);
         }
-        if bytes[2] != VISION_SYNC_VERSION {
-            return Err(VisionSyncError::UnsupportedVersion(bytes[2]));
+        let ver = rd_u8(bytes, 2).ok_or(VisionSyncError::InvalidLength)?;
+        if ver != VISION_SYNC_VERSION {
+            return Err(VisionSyncError::UnsupportedVersion(ver));
         }
-        let expected = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
-        if crc32c(&bytes[..60]) != expected {
+        if !verify_crc32c(bytes, 60) {
             return Err(VisionSyncError::BadCrc);
         }
-        if (bytes[3] & !VISION_SYNC_FLAGS_MASK) != 0 {
-            return Err(VisionSyncError::UnknownFlags(bytes[3]));
+        let mut r = WireReader::new(bytes);
+        let _ = r.array::<3>();
+        let flags = r.u8().ok_or(VisionSyncError::InvalidLength)?;
+        if (flags & !VISION_SYNC_FLAGS_MASK) != 0 {
+            return Err(VisionSyncError::UnknownFlags(flags));
         }
-        if bytes[56..60] != [0, 0, 0, 0] {
+        let node_id = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let epoch = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let seq = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let uptime_ms = r.u64().ok_or(VisionSyncError::InvalidLength)?;
+        let det_avg_us = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let det_p99_us = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let det_max_us = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let loop_avg_us = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let loop_p99_us = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let loop_max_us = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let detected_tag_mask = r.u32().ok_or(VisionSyncError::InvalidLength)?;
+        let fps_x10 = r.u16().ok_or(VisionSyncError::InvalidLength)?;
+        let reproj_err_x100_px = r.u16().ok_or(VisionSyncError::InvalidLength)?;
+        if r.array::<4>().ok_or(VisionSyncError::InvalidLength)? != [0, 0, 0, 0] {
             return Err(VisionSyncError::NonZeroReserved);
         }
         let frame = Self {
-            node_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            epoch: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            seq: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            uptime_ms: u64::from_le_bytes([
-                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
-                bytes[23],
-            ]),
-            det_avg_us: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
-            det_p99_us: u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
-            det_max_us: u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]),
-            loop_avg_us: u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
-            loop_p99_us: u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
-            loop_max_us: u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
-            detected_tag_mask: u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]),
-            fps_x10: u16::from_le_bytes([bytes[52], bytes[53]]),
-            reproj_err_x100_px: u16::from_le_bytes([bytes[54], bytes[55]]),
-            board_pose_valid: (bytes[3] & VISION_SYNC_FLAG_POSE_VALID) != 0,
+            node_id,
+            epoch,
+            seq,
+            uptime_ms,
+            det_avg_us,
+            det_p99_us,
+            det_max_us,
+            loop_avg_us,
+            loop_p99_us,
+            loop_max_us,
+            detected_tag_mask,
+            fps_x10,
+            reproj_err_x100_px,
+            board_pose_valid: (flags & VISION_SYNC_FLAG_POSE_VALID) != 0,
         };
         frame.validate()?;
         Ok(frame)
@@ -298,20 +314,20 @@ impl VisionSyncAckFrame {
         if out.len() < VISION_SYNC_ACK_LEN {
             return Err(VisionSyncError::BufferTooSmall);
         }
-        out[0..2].copy_from_slice(&VISION_SYNC_ACK_MAGIC);
-        out[2] = VISION_SYNC_VERSION;
-        out[3] = self.status as u8;
-        out[4..8].copy_from_slice(&self.coordinator_peer_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.target_node_id.to_le_bytes());
-        out[12..16].copy_from_slice(&self.epoch.to_le_bytes());
-        out[16..20].copy_from_slice(&self.ack_seq.to_le_bytes());
-        out[20..24].copy_from_slice(&self.worst_loop_max_us.to_le_bytes());
-        out[24..28].copy_from_slice(&self.worst_det_max_us.to_le_bytes());
-        out[28..30].copy_from_slice(&self.active_nodes.to_le_bytes());
-        out[30..32].copy_from_slice(&self.pose_valid_nodes.to_le_bytes());
-        let crc = crc32c(&out[..32]);
-        out[32..36].copy_from_slice(&crc.to_le_bytes());
-        Ok(VISION_SYNC_ACK_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&VISION_SYNC_ACK_MAGIC)
+            .and_then(|()| w.u8(VISION_SYNC_VERSION))
+            .and_then(|()| w.u8(self.status as u8))
+            .and_then(|()| w.u32(self.coordinator_peer_id))
+            .and_then(|()| w.u32(self.target_node_id))
+            .and_then(|()| w.u32(self.epoch))
+            .and_then(|()| w.u32(self.ack_seq))
+            .and_then(|()| w.u32(self.worst_loop_max_us))
+            .and_then(|()| w.u32(self.worst_det_max_us))
+            .and_then(|()| w.u16(self.active_nodes))
+            .and_then(|()| w.u16(self.pose_valid_nodes))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(VisionSyncError::BufferTooSmall)
     }
 
     /// Decodes a `36`-byte `"VA"` v1 frame fail-closed.
@@ -323,27 +339,29 @@ impl VisionSyncAckFrame {
         if bytes.len() != VISION_SYNC_ACK_LEN {
             return Err(VisionSyncError::InvalidLength);
         }
-        if bytes[0..2] != VISION_SYNC_ACK_MAGIC {
+        if !has_magic(bytes, VISION_SYNC_ACK_MAGIC) {
             return Err(VisionSyncError::BadMagic);
         }
-        if bytes[2] != VISION_SYNC_VERSION {
-            return Err(VisionSyncError::UnsupportedVersion(bytes[2]));
+        let ver = rd_u8(bytes, 2).ok_or(VisionSyncError::InvalidLength)?;
+        if ver != VISION_SYNC_VERSION {
+            return Err(VisionSyncError::UnsupportedVersion(ver));
         }
-        let expected = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-        if crc32c(&bytes[..32]) != expected {
+        if !verify_crc32c(bytes, 32) {
             return Err(VisionSyncError::BadCrc);
         }
-        let status = VisionSyncAckStatus::from_u8(bytes[3])?;
+        let mut r = WireReader::new(bytes);
+        let _ = r.array::<3>();
+        let status = VisionSyncAckStatus::from_u8(r.u8().ok_or(VisionSyncError::InvalidLength)?)?;
         let frame = Self {
-            coordinator_peer_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            target_node_id: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            epoch: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            ack_seq: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            coordinator_peer_id: r.u32().ok_or(VisionSyncError::InvalidLength)?,
+            target_node_id: r.u32().ok_or(VisionSyncError::InvalidLength)?,
+            epoch: r.u32().ok_or(VisionSyncError::InvalidLength)?,
+            ack_seq: r.u32().ok_or(VisionSyncError::InvalidLength)?,
             status,
-            worst_loop_max_us: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
-            worst_det_max_us: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
-            active_nodes: u16::from_le_bytes([bytes[28], bytes[29]]),
-            pose_valid_nodes: u16::from_le_bytes([bytes[30], bytes[31]]),
+            worst_loop_max_us: r.u32().ok_or(VisionSyncError::InvalidLength)?,
+            worst_det_max_us: r.u32().ok_or(VisionSyncError::InvalidLength)?,
+            active_nodes: r.u16().ok_or(VisionSyncError::InvalidLength)?,
+            pose_valid_nodes: r.u16().ok_or(VisionSyncError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)

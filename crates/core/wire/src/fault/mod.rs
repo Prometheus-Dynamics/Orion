@@ -20,7 +20,9 @@
 //! [60..64] crc32c            = u32 LE covering [0..60]
 //! ```
 
-use crate::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_array, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c,
+};
 
 mod aggregator;
 
@@ -189,16 +191,9 @@ impl McuFaultFrame {
     ) -> Self {
         let mut detail = [0_u8; MCU_FAULT_DETAIL_LEN];
         let raw = detail_str.as_bytes();
-        let len = if raw.len() > MCU_FAULT_DETAIL_LEN {
-            MCU_FAULT_DETAIL_LEN
-        } else {
-            raw.len()
-        };
-        let mut i = 0;
-        while i < len {
-            let b = raw[i];
-            detail[i] = if (0x20..=0x7E).contains(&b) { b } else { b'?' };
-            i += 1;
+        let len = raw.len().min(MCU_FAULT_DETAIL_LEN);
+        for (dst_b, &b) in detail.iter_mut().zip(raw.iter()) {
+            *dst_b = if (0x20..=0x7E).contains(&b) { b } else { b'?' };
         }
         Self {
             node_id,
@@ -242,7 +237,7 @@ impl McuFaultFrame {
     #[must_use]
     pub fn detail_str(&self) -> &str {
         let n = usize::from(self.detail_len).min(MCU_FAULT_DETAIL_LEN);
-        core::str::from_utf8(&self.detail[..n]).unwrap_or("")
+        core::str::from_utf8(self.detail.get(..n).unwrap_or(&self.detail)).unwrap_or("")
     }
 
     /// Returns `true` if this frame warrants immediate primary camera-host failover.
@@ -273,18 +268,18 @@ impl McuFaultFrame {
             }
         }
         let len = self.detail_len as usize;
+        let mut rest: &[u8] = &self.detail;
         let mut i = 0;
-        while i < len {
-            let b = self.detail[i];
-            if b < 0x20 || b > 0x7E {
+        while let [b, tail @ ..] = rest {
+            let b = *b;
+            if i < len {
+                if b < 0x20 || b > 0x7E {
+                    return Err(FaultError::InvalidFrame);
+                }
+            } else if b != 0 {
                 return Err(FaultError::InvalidFrame);
             }
-            i += 1;
-        }
-        while i < MCU_FAULT_DETAIL_LEN {
-            if self.detail[i] != 0 {
-                return Err(FaultError::InvalidFrame);
-            }
+            rest = tail;
             i += 1;
         }
         Ok(())
@@ -300,20 +295,24 @@ impl McuFaultFrame {
         if dst.len() < MCU_FAULT_LEN {
             return Err(FaultError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&MCU_FAULT_MAGIC);
-        dst[2] = MCU_FAULT_VERSION;
-        dst[3] = self.fault_code as u8;
-        dst[4] = self.severity as u8;
-        dst[5] = self.detail_len;
-        dst[6..8].copy_from_slice(&self.consecutive_count.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.node_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.hw_status_reg.to_le_bytes());
-        dst[16..24].copy_from_slice(&self.timestamp_us.to_le_bytes());
-        dst[24..56].copy_from_slice(&self.detail);
-        dst[56..60].copy_from_slice(&self.seq.to_le_bytes());
-        let crc = crc32c(&dst[..60]);
-        dst[60..64].copy_from_slice(&crc.to_le_bytes());
-        Ok(MCU_FAULT_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&MCU_FAULT_MAGIC)
+            .ok_or(FaultError::BufferTooSmall)?;
+        w.u8(MCU_FAULT_VERSION).ok_or(FaultError::BufferTooSmall)?;
+        w.u8(self.fault_code as u8)
+            .ok_or(FaultError::BufferTooSmall)?;
+        w.u8(self.severity as u8)
+            .ok_or(FaultError::BufferTooSmall)?;
+        w.u8(self.detail_len).ok_or(FaultError::BufferTooSmall)?;
+        w.u16(self.consecutive_count)
+            .ok_or(FaultError::BufferTooSmall)?;
+        w.u32(self.node_id).ok_or(FaultError::BufferTooSmall)?;
+        w.u32(self.hw_status_reg)
+            .ok_or(FaultError::BufferTooSmall)?;
+        w.u64(self.timestamp_us).ok_or(FaultError::BufferTooSmall)?;
+        w.bytes(&self.detail).ok_or(FaultError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(FaultError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(FaultError::BufferTooSmall)
     }
 
     /// Decodes and validates a 64-byte [`McuFaultFrame`] (fail-closed).
@@ -328,32 +327,28 @@ impl McuFaultFrame {
         if src.len() > MCU_FAULT_LEN {
             return Err(FaultError::TrailingBytes);
         }
-        if src[0..2] != MCU_FAULT_MAGIC {
+        if !has_magic(src, MCU_FAULT_MAGIC) {
             return Err(FaultError::BadMagic);
         }
-        if src[2] != MCU_FAULT_VERSION {
+        if rd_u8(src, 2) != Some(MCU_FAULT_VERSION) {
             return Err(FaultError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[60], src[61], src[62], src[63]]);
-        if crc32c(&src[..60]) != want_crc {
+        if !verify_crc32c(src, 60) {
             return Err(FaultError::BadCrc);
         }
-        let fault_code = McuFaultCode::from_u8(src[3])?;
-        let severity = FaultSeverity::from_u8(src[4])?;
-        let mut detail = [0_u8; MCU_FAULT_DETAIL_LEN];
-        detail.copy_from_slice(&src[24..56]);
+        let fault_code = McuFaultCode::from_u8(rd_u8(src, 3).ok_or(FaultError::Truncated)?)?;
+        let severity = FaultSeverity::from_u8(rd_u8(src, 4).ok_or(FaultError::Truncated)?)?;
+        let detail = rd_array::<MCU_FAULT_DETAIL_LEN>(src, 24).ok_or(FaultError::Truncated)?;
         let frame = Self {
-            node_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
+            node_id: rd_u32(src, 8).ok_or(FaultError::Truncated)?,
             fault_code,
             severity,
-            hw_status_reg: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            consecutive_count: u16::from_le_bytes([src[6], src[7]]),
-            timestamp_us: u64::from_le_bytes([
-                src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
-            ]),
+            hw_status_reg: rd_u32(src, 12).ok_or(FaultError::Truncated)?,
+            consecutive_count: rd_u16(src, 6).ok_or(FaultError::Truncated)?,
+            timestamp_us: rd_u64(src, 16).ok_or(FaultError::Truncated)?,
             detail,
-            detail_len: src[5],
-            seq: u32::from_le_bytes([src[56], src[57], src[58], src[59]]),
+            detail_len: rd_u8(src, 5).ok_or(FaultError::Truncated)?,
+            seq: rd_u32(src, 56).ok_or(FaultError::Truncated)?,
         };
         frame.validate()?;
         Ok(frame)

@@ -9,7 +9,10 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
-use crate::crc::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_i16, rd_slice, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c, wr_u8,
+    write_crc32c,
+};
 
 /// Wire magic bytes for [`ColorBlobHeader`] frames.
 pub const COLOR_BLOB_MAGIC: [u8; 2] = *b"CB";
@@ -87,48 +90,6 @@ pub enum PerceptionError {
     TooManyBlobs,
     /// Trailing Castagnoli CRC-32C check failed.
     BadCrc,
-}
-
-#[inline]
-fn put_u16(dst: &mut [u8], off: usize, v: u16) {
-    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_i16(dst: &mut [u8], off: usize, v: i16) {
-    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u32(dst: &mut [u8], off: usize, v: u32) {
-    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u64(dst: &mut [u8], off: usize, v: u64) {
-    dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn get_u16(src: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([src[off], src[off + 1]])
-}
-#[inline]
-fn get_i16(src: &[u8], off: usize) -> i16 {
-    i16::from_le_bytes([src[off], src[off + 1]])
-}
-#[inline]
-fn get_u32(src: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-#[inline]
-fn get_u64(src: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        src[off],
-        src[off + 1],
-        src[off + 2],
-        src[off + 3],
-        src[off + 4],
-        src[off + 5],
-        src[off + 6],
-        src[off + 7],
-    ])
 }
 
 #[inline]
@@ -212,29 +173,31 @@ impl BlobObservation {
         Ok(())
     }
 
-    fn write_to(&self, dst: &mut [u8]) {
-        put_u16(dst, 0, self.cx_q4);
-        put_u16(dst, 2, self.cy_q4);
-        put_u16(dst, 4, self.bbox_x);
-        put_u16(dst, 6, self.bbox_y);
-        put_u16(dst, 8, self.bbox_w);
-        put_u16(dst, 10, self.bbox_h);
-        put_u32(dst, 12, self.area_px);
-        put_i16(dst, 16, self.angle_cdeg);
-        put_u16(dst, 18, self.elongation_q8);
+    fn write_to(&self, dst: &mut [u8]) -> Option<()> {
+        let mut w = WireWriter::new(dst);
+        w.u16(self.cx_q4)?;
+        w.u16(self.cy_q4)?;
+        w.u16(self.bbox_x)?;
+        w.u16(self.bbox_y)?;
+        w.u16(self.bbox_w)?;
+        w.u16(self.bbox_h)?;
+        w.u32(self.area_px)?;
+        w.i16(self.angle_cdeg)?;
+        w.u16(self.elongation_q8)?;
+        Some(())
     }
 
     fn read_from(src: &[u8]) -> Result<Self, PerceptionError> {
         let obs = Self {
-            cx_q4: get_u16(src, 0),
-            cy_q4: get_u16(src, 2),
-            bbox_x: get_u16(src, 4),
-            bbox_y: get_u16(src, 6),
-            bbox_w: get_u16(src, 8),
-            bbox_h: get_u16(src, 10),
-            area_px: get_u32(src, 12),
-            angle_cdeg: get_i16(src, 16),
-            elongation_q8: get_u16(src, 18),
+            cx_q4: rd_u16(src, 0).ok_or(PerceptionError::Truncated)?,
+            cy_q4: rd_u16(src, 2).ok_or(PerceptionError::Truncated)?,
+            bbox_x: rd_u16(src, 4).ok_or(PerceptionError::Truncated)?,
+            bbox_y: rd_u16(src, 6).ok_or(PerceptionError::Truncated)?,
+            bbox_w: rd_u16(src, 8).ok_or(PerceptionError::Truncated)?,
+            bbox_h: rd_u16(src, 10).ok_or(PerceptionError::Truncated)?,
+            area_px: rd_u32(src, 12).ok_or(PerceptionError::Truncated)?,
+            angle_cdeg: rd_i16(src, 16).ok_or(PerceptionError::Truncated)?,
+            elongation_q8: rd_u16(src, 18).ok_or(PerceptionError::Truncated)?,
         };
         obs.validate()?;
         Ok(obs)
@@ -259,17 +222,24 @@ impl<'a> ColorBlobWriter<'a> {
         if dst.len() < color_blob_frame_len(0) {
             return Err(PerceptionError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&COLOR_BLOB_MAGIC);
-        dst[2] = COLOR_BLOB_VERSION;
-        dst[3] = 0;
-        put_u16(dst, 4, hdr.sensor_id);
-        put_u16(dst, 6, hdr.gate_id);
-        put_u32(dst, 8, hdr.seq);
-        put_u64(dst, 12, hdr.capture_ts_us);
-        put_u16(dst, 20, hdr.frame_w);
-        put_u16(dst, 22, hdr.frame_h);
-        put_u16(dst, 24, hdr.flags);
-        put_u16(dst, 26, 0);
+        {
+            let mut w = WireWriter::new(dst);
+            w.bytes(&COLOR_BLOB_MAGIC)
+                .ok_or(PerceptionError::BufferTooSmall)?;
+            w.u8(COLOR_BLOB_VERSION)
+                .ok_or(PerceptionError::BufferTooSmall)?;
+            w.u8(0).ok_or(PerceptionError::BufferTooSmall)?;
+            w.u16(hdr.sensor_id)
+                .ok_or(PerceptionError::BufferTooSmall)?;
+            w.u16(hdr.gate_id).ok_or(PerceptionError::BufferTooSmall)?;
+            w.u32(hdr.seq).ok_or(PerceptionError::BufferTooSmall)?;
+            w.u64(hdr.capture_ts_us)
+                .ok_or(PerceptionError::BufferTooSmall)?;
+            w.u16(hdr.frame_w).ok_or(PerceptionError::BufferTooSmall)?;
+            w.u16(hdr.frame_h).ok_or(PerceptionError::BufferTooSmall)?;
+            w.u16(hdr.flags).ok_or(PerceptionError::BufferTooSmall)?;
+            w.u16(0).ok_or(PerceptionError::BufferTooSmall)?;
+        }
         Ok(Self { dst, count: 0 })
     }
 
@@ -289,7 +259,11 @@ impl<'a> ColorBlobWriter<'a> {
             return Err(PerceptionError::BufferTooSmall);
         }
         let off = COLOR_BLOB_HEADER_LEN + self.count * BLOB_OBS_LEN;
-        obs.write_to(&mut self.dst[off..off + BLOB_OBS_LEN]);
+        let slot = self
+            .dst
+            .get_mut(off..off + BLOB_OBS_LEN)
+            .ok_or(PerceptionError::BufferTooSmall)?;
+        obs.write_to(slot).ok_or(PerceptionError::BufferTooSmall)?;
         self.count = next;
         Ok(())
     }
@@ -297,11 +271,10 @@ impl<'a> ColorBlobWriter<'a> {
     /// Finalizes `blob_count`, appends Castagnoli CRC-32C, and returns the exact encoded slice.
     #[must_use]
     pub fn finish(self) -> &'a [u8] {
-        self.dst[3] = self.count as u8;
+        let _ = wr_u8(self.dst, 3, self.count as u8);
         let body_len = COLOR_BLOB_HEADER_LEN + self.count * BLOB_OBS_LEN;
-        let crc = crc32c(&self.dst[..body_len]);
-        put_u32(self.dst, body_len, crc);
-        &self.dst[..body_len + PERCEPTION_CRC_LEN]
+        let _ = write_crc32c(self.dst, body_len);
+        self.dst.get(..body_len + PERCEPTION_CRC_LEN).unwrap_or(&[])
     }
 }
 
@@ -322,13 +295,14 @@ impl<'a> ColorBlobView<'a> {
         if src.len() < color_blob_frame_len(0) {
             return Err(PerceptionError::Truncated);
         }
-        if src[0..2] != COLOR_BLOB_MAGIC {
+        if !has_magic(src, COLOR_BLOB_MAGIC) {
             return Err(PerceptionError::BadMagic);
         }
-        if src[2] != COLOR_BLOB_VERSION {
+        if rd_u8(src, 2) != Some(COLOR_BLOB_VERSION) {
             return Err(PerceptionError::UnsupportedVersion);
         }
-        let count = src[3] as usize;
+        let count_u8 = rd_u8(src, 3).ok_or(PerceptionError::Truncated)?;
+        let count = usize::from(count_u8);
         if count > COLOR_BLOB_MAX_BLOBS {
             return Err(PerceptionError::InvalidField);
         }
@@ -340,27 +314,27 @@ impl<'a> ColorBlobView<'a> {
             return Err(PerceptionError::TrailingBytes);
         }
         let body_len = want - PERCEPTION_CRC_LEN;
-        if crc32c(&src[..body_len]) != get_u32(src, body_len) {
+        if !verify_crc32c(src, body_len) {
             return Err(PerceptionError::BadCrc);
         }
-        if get_u16(src, 26) != 0 {
+        if rd_u16(src, 26) != Some(0) {
             return Err(PerceptionError::InvalidField);
         }
         let header = ColorBlobHeader {
-            seq: get_u32(src, 8),
-            capture_ts_us: get_u64(src, 12),
-            sensor_id: get_u16(src, 4),
-            gate_id: get_u16(src, 6),
-            frame_w: get_u16(src, 20),
-            frame_h: get_u16(src, 22),
-            blob_count: src[3],
-            flags: get_u16(src, 24),
+            seq: rd_u32(src, 8).ok_or(PerceptionError::Truncated)?,
+            capture_ts_us: rd_u64(src, 12).ok_or(PerceptionError::Truncated)?,
+            sensor_id: rd_u16(src, 4).ok_or(PerceptionError::Truncated)?,
+            gate_id: rd_u16(src, 6).ok_or(PerceptionError::Truncated)?,
+            frame_w: rd_u16(src, 20).ok_or(PerceptionError::Truncated)?,
+            frame_h: rd_u16(src, 22).ok_or(PerceptionError::Truncated)?,
+            blob_count: count_u8,
+            flags: rd_u16(src, 24).ok_or(PerceptionError::Truncated)?,
         };
         header.validate()?;
-        let blobs_raw = &src[COLOR_BLOB_HEADER_LEN..body_len];
-        for i in 0..count {
-            let off = i * BLOB_OBS_LEN;
-            let _ = BlobObservation::read_from(&blobs_raw[off..off + BLOB_OBS_LEN])?;
+        let blobs_raw =
+            rd_slice(src, COLOR_BLOB_HEADER_LEN, body_len).ok_or(PerceptionError::Truncated)?;
+        for chunk in blobs_raw.as_chunks::<BLOB_OBS_LEN>().0 {
+            let _ = BlobObservation::read_from(chunk)?;
         }
         Ok(Self { header, blobs_raw })
     }
@@ -389,8 +363,9 @@ impl<'a> ColorBlobView<'a> {
         if index >= self.len() {
             return None;
         }
-        let off = index * BLOB_OBS_LEN;
-        BlobObservation::read_from(&self.blobs_raw[off..off + BLOB_OBS_LEN]).ok()
+        let off = index.checked_mul(BLOB_OBS_LEN)?;
+        let slice = rd_slice(self.blobs_raw, off, off.checked_add(BLOB_OBS_LEN)?)?;
+        BlobObservation::read_from(slice).ok()
     }
 
     /// Zero-alloc iterator over all [`BlobObservation`] entries in this frame.
@@ -419,9 +394,10 @@ impl Iterator for BlobObservationIter<'_> {
         if self.index >= self.len {
             return None;
         }
-        let off = self.index * BLOB_OBS_LEN;
+        let off = self.index.checked_mul(BLOB_OBS_LEN)?;
         self.index += 1;
-        BlobObservation::read_from(&self.raw[off..off + BLOB_OBS_LEN]).ok()
+        let slice = rd_slice(self.raw, off, off.checked_add(BLOB_OBS_LEN)?)?;
+        BlobObservation::read_from(slice).ok()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -492,23 +468,28 @@ impl VisualOdometryFrame {
         if dst.len() < VISUAL_ODOM_LEN {
             return Err(PerceptionError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&VISUAL_ODOM_MAGIC);
-        dst[2] = VISUAL_ODOM_VERSION;
-        dst[3] = 0;
-        put_u16(dst, 4, self.sensor_id);
-        put_u16(dst, 6, self.flags);
-        put_u32(dst, 8, self.seq);
-        put_u64(dst, 12, self.capture_ts_us);
-        put_u32(dst, 20, self.vo_us);
-        put_u16(dst, 24, self.matches);
-        put_u16(dst, 26, self.inliers);
-        put_i16(dst, 28, self.dx_q4);
-        put_i16(dst, 30, self.dy_q4);
-        put_i16(dst, 32, self.yaw_cdeg);
-        put_u16(dst, 34, self.scale_q12);
-        let crc = crc32c(&dst[..36]);
-        put_u32(dst, 36, crc);
-        Ok(VISUAL_ODOM_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&VISUAL_ODOM_MAGIC)
+            .ok_or(PerceptionError::BufferTooSmall)?;
+        w.u8(VISUAL_ODOM_VERSION)
+            .ok_or(PerceptionError::BufferTooSmall)?;
+        w.u8(0).ok_or(PerceptionError::BufferTooSmall)?;
+        w.u16(self.sensor_id)
+            .ok_or(PerceptionError::BufferTooSmall)?;
+        w.u16(self.flags).ok_or(PerceptionError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(PerceptionError::BufferTooSmall)?;
+        w.u64(self.capture_ts_us)
+            .ok_or(PerceptionError::BufferTooSmall)?;
+        w.u32(self.vo_us).ok_or(PerceptionError::BufferTooSmall)?;
+        w.u16(self.matches).ok_or(PerceptionError::BufferTooSmall)?;
+        w.u16(self.inliers).ok_or(PerceptionError::BufferTooSmall)?;
+        w.i16(self.dx_q4).ok_or(PerceptionError::BufferTooSmall)?;
+        w.i16(self.dy_q4).ok_or(PerceptionError::BufferTooSmall)?;
+        w.i16(self.yaw_cdeg)
+            .ok_or(PerceptionError::BufferTooSmall)?;
+        w.u16(self.scale_q12)
+            .ok_or(PerceptionError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(PerceptionError::BufferTooSmall)
     }
 
     /// Decodes and validates a [`VisualOdometryFrame`] from `src`, verifying trailing CRC-32C.
@@ -523,30 +504,30 @@ impl VisualOdometryFrame {
         if src.len() > VISUAL_ODOM_LEN {
             return Err(PerceptionError::TrailingBytes);
         }
-        if src[0..2] != VISUAL_ODOM_MAGIC {
+        if !has_magic(src, VISUAL_ODOM_MAGIC) {
             return Err(PerceptionError::BadMagic);
         }
-        if src[2] != VISUAL_ODOM_VERSION {
+        if rd_u8(src, 2) != Some(VISUAL_ODOM_VERSION) {
             return Err(PerceptionError::UnsupportedVersion);
         }
-        if src[3] != 0 {
+        if rd_u8(src, 3) != Some(0) {
             return Err(PerceptionError::InvalidField);
         }
-        if crc32c(&src[..36]) != get_u32(src, 36) {
+        if !verify_crc32c(src, 36) {
             return Err(PerceptionError::BadCrc);
         }
         let frame = Self {
-            seq: get_u32(src, 8),
-            capture_ts_us: get_u64(src, 12),
-            sensor_id: get_u16(src, 4),
-            vo_us: get_u32(src, 20),
-            matches: get_u16(src, 24),
-            inliers: get_u16(src, 26),
-            dx_q4: get_i16(src, 28),
-            dy_q4: get_i16(src, 30),
-            yaw_cdeg: get_i16(src, 32),
-            scale_q12: get_u16(src, 34),
-            flags: get_u16(src, 6),
+            seq: rd_u32(src, 8).ok_or(PerceptionError::Truncated)?,
+            capture_ts_us: rd_u64(src, 12).ok_or(PerceptionError::Truncated)?,
+            sensor_id: rd_u16(src, 4).ok_or(PerceptionError::Truncated)?,
+            vo_us: rd_u32(src, 20).ok_or(PerceptionError::Truncated)?,
+            matches: rd_u16(src, 24).ok_or(PerceptionError::Truncated)?,
+            inliers: rd_u16(src, 26).ok_or(PerceptionError::Truncated)?,
+            dx_q4: rd_i16(src, 28).ok_or(PerceptionError::Truncated)?,
+            dy_q4: rd_i16(src, 30).ok_or(PerceptionError::Truncated)?,
+            yaw_cdeg: rd_i16(src, 32).ok_or(PerceptionError::Truncated)?,
+            scale_q12: rd_u16(src, 34).ok_or(PerceptionError::Truncated)?,
+            flags: rd_u16(src, 6).ok_or(PerceptionError::Truncated)?,
         };
         frame.validate()?;
         Ok(frame)

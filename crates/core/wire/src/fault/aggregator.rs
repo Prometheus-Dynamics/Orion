@@ -316,7 +316,7 @@ impl<const N: usize> FleetHealthAggregator<N> {
             }
         }
 
-        let prev = self.slots[idx];
+        let prev = self.slots.get(idx).copied().flatten();
         let prev_sev = prev.map_or(FaultSeverity::Cleared, |r| r.active_severity);
         let prev_code = prev.map_or(McuFaultCode::None, |r| r.active_code);
         let prev_failover = prev.is_some_and(|r| r.failover_active);
@@ -392,7 +392,9 @@ impl<const N: usize> FleetHealthAggregator<N> {
             }
         };
 
-        self.slots[idx] = Some(rec);
+        if let Some(slot) = self.slots.get_mut(idx) {
+            *slot = Some(rec);
+        }
         Ok((idx, desired_peer_faulted))
     }
 }

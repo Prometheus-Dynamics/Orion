@@ -7,7 +7,7 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
-use crate::crc32c;
+use crate::codec_io::{WireWriter, has_magic, rd_u8, rd_u16, rd_u32, verify_crc32c};
 
 /// Magic bytes for `"EX"` v1 exposure/gain/AWB broadcast frames.
 pub const EXPOSURE_SYNC_MAGIC: [u8; 2] = *b"EX";
@@ -213,22 +213,31 @@ impl ExposureSyncFrame {
         if out.len() < EXPOSURE_SYNC_LEN {
             return Err(ExposureSyncError::BufferTooSmall);
         }
-        out[0..2].copy_from_slice(&EXPOSURE_SYNC_MAGIC);
-        out[2] = EXPOSURE_SYNC_VERSION;
-        out[3] = self.anti_flicker_hz;
-        out[4..8].copy_from_slice(&self.coordinator_peer_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.epoch.to_le_bytes());
-        out[12..16].copy_from_slice(&self.seq.to_le_bytes());
-        out[16..20].copy_from_slice(&self.exposure_us.to_le_bytes());
-        out[20..22].copy_from_slice(&self.gain_q8_8.to_le_bytes());
-        out[22..24].copy_from_slice(&self.awb_r_q8_8.to_le_bytes());
-        out[24..26].copy_from_slice(&self.awb_g_q8_8.to_le_bytes());
-        out[26..28].copy_from_slice(&self.awb_b_q8_8.to_le_bytes());
-        out[28..30].copy_from_slice(&self.lock_flags.to_le_bytes());
-        out[30..32].copy_from_slice(&0_u16.to_le_bytes());
-        let crc = crc32c(&out[..32]);
-        out[32..36].copy_from_slice(&crc.to_le_bytes());
-        Ok(EXPOSURE_SYNC_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&EXPOSURE_SYNC_MAGIC)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u8(EXPOSURE_SYNC_VERSION)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u8(self.anti_flicker_hz)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u32(self.coordinator_peer_id)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u32(self.epoch).ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u32(self.exposure_us)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.gain_q8_8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.awb_r_q8_8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.awb_g_q8_8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.awb_b_q8_8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.lock_flags)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(0).ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(ExposureSyncError::BufferTooSmall)
     }
 
     /// Decodes a `36`-byte `"EX"` v1 frame fail-closed.
@@ -240,31 +249,31 @@ impl ExposureSyncFrame {
         if bytes.len() != EXPOSURE_SYNC_LEN {
             return Err(ExposureSyncError::InvalidLength);
         }
-        if bytes[0..2] != EXPOSURE_SYNC_MAGIC {
+        if !has_magic(bytes, EXPOSURE_SYNC_MAGIC) {
             return Err(ExposureSyncError::BadMagic);
         }
-        if bytes[2] != EXPOSURE_SYNC_VERSION {
-            return Err(ExposureSyncError::UnsupportedVersion(bytes[2]));
+        let ver = rd_u8(bytes, 2).ok_or(ExposureSyncError::InvalidLength)?;
+        if ver != EXPOSURE_SYNC_VERSION {
+            return Err(ExposureSyncError::UnsupportedVersion(ver));
         }
-        let expected = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-        if crc32c(&bytes[..32]) != expected {
+        if !verify_crc32c(bytes, 32) {
             return Err(ExposureSyncError::BadCrc);
         }
-        let reserved = u16::from_le_bytes([bytes[30], bytes[31]]);
+        let reserved = rd_u16(bytes, 30).ok_or(ExposureSyncError::InvalidLength)?;
         if reserved != 0 {
             return Err(ExposureSyncError::NonZeroReserved(reserved));
         }
         let frame = Self {
-            coordinator_peer_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            epoch: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            seq: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            exposure_us: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            gain_q8_8: u16::from_le_bytes([bytes[20], bytes[21]]),
-            anti_flicker_hz: bytes[3],
-            awb_r_q8_8: u16::from_le_bytes([bytes[22], bytes[23]]),
-            awb_g_q8_8: u16::from_le_bytes([bytes[24], bytes[25]]),
-            awb_b_q8_8: u16::from_le_bytes([bytes[26], bytes[27]]),
-            lock_flags: u16::from_le_bytes([bytes[28], bytes[29]]),
+            coordinator_peer_id: rd_u32(bytes, 4).ok_or(ExposureSyncError::InvalidLength)?,
+            epoch: rd_u32(bytes, 8).ok_or(ExposureSyncError::InvalidLength)?,
+            seq: rd_u32(bytes, 12).ok_or(ExposureSyncError::InvalidLength)?,
+            exposure_us: rd_u32(bytes, 16).ok_or(ExposureSyncError::InvalidLength)?,
+            gain_q8_8: rd_u16(bytes, 20).ok_or(ExposureSyncError::InvalidLength)?,
+            anti_flicker_hz: rd_u8(bytes, 3).ok_or(ExposureSyncError::InvalidLength)?,
+            awb_r_q8_8: rd_u16(bytes, 22).ok_or(ExposureSyncError::InvalidLength)?,
+            awb_g_q8_8: rd_u16(bytes, 24).ok_or(ExposureSyncError::InvalidLength)?,
+            awb_b_q8_8: rd_u16(bytes, 26).ok_or(ExposureSyncError::InvalidLength)?,
+            lock_flags: rd_u16(bytes, 28).ok_or(ExposureSyncError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -377,22 +386,31 @@ impl ExposureAckFrame {
         if out.len() < EXPOSURE_ACK_LEN {
             return Err(ExposureSyncError::BufferTooSmall);
         }
-        out[0..2].copy_from_slice(&EXPOSURE_ACK_MAGIC);
-        out[2] = EXPOSURE_SYNC_VERSION;
-        out[3] = self.status as u8;
-        out[4..8].copy_from_slice(&self.peer_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.epoch.to_le_bytes());
-        out[12..16].copy_from_slice(&self.seq.to_le_bytes());
-        out[16..20].copy_from_slice(&self.applied_exposure_us.to_le_bytes());
-        out[20..22].copy_from_slice(&self.applied_gain_q8_8.to_le_bytes());
-        out[22..24].copy_from_slice(&self.applied_awb_r_q8_8.to_le_bytes());
-        out[24..26].copy_from_slice(&self.applied_awb_g_q8_8.to_le_bytes());
-        out[26..28].copy_from_slice(&self.applied_awb_b_q8_8.to_le_bytes());
-        out[28..30].copy_from_slice(&self.clamp_fault_flags.to_le_bytes());
-        out[30..32].copy_from_slice(&0_u16.to_le_bytes());
-        let crc = crc32c(&out[..32]);
-        out[32..36].copy_from_slice(&crc.to_le_bytes());
-        Ok(EXPOSURE_ACK_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&EXPOSURE_ACK_MAGIC)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u8(EXPOSURE_SYNC_VERSION)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u8(self.status as u8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u32(self.peer_id)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u32(self.epoch).ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u32(self.applied_exposure_us)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.applied_gain_q8_8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.applied_awb_r_q8_8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.applied_awb_g_q8_8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.applied_awb_b_q8_8)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(self.clamp_fault_flags)
+            .ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.u16(0).ok_or(ExposureSyncError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(ExposureSyncError::BufferTooSmall)
     }
 
     /// Decodes a `36`-byte `"EA"` v1 frame fail-closed.
@@ -404,31 +422,32 @@ impl ExposureAckFrame {
         if bytes.len() != EXPOSURE_ACK_LEN {
             return Err(ExposureSyncError::InvalidLength);
         }
-        if bytes[0..2] != EXPOSURE_ACK_MAGIC {
+        if !has_magic(bytes, EXPOSURE_ACK_MAGIC) {
             return Err(ExposureSyncError::BadMagic);
         }
-        if bytes[2] != EXPOSURE_SYNC_VERSION {
-            return Err(ExposureSyncError::UnsupportedVersion(bytes[2]));
+        let ver = rd_u8(bytes, 2).ok_or(ExposureSyncError::InvalidLength)?;
+        if ver != EXPOSURE_SYNC_VERSION {
+            return Err(ExposureSyncError::UnsupportedVersion(ver));
         }
-        let expected = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-        if crc32c(&bytes[..32]) != expected {
+        if !verify_crc32c(bytes, 32) {
             return Err(ExposureSyncError::BadCrc);
         }
-        let reserved = u16::from_le_bytes([bytes[30], bytes[31]]);
+        let reserved = rd_u16(bytes, 30).ok_or(ExposureSyncError::InvalidLength)?;
         if reserved != 0 {
             return Err(ExposureSyncError::NonZeroReserved(reserved));
         }
-        let status = ExposureAckStatus::from_u8(bytes[3])?;
+        let status =
+            ExposureAckStatus::from_u8(rd_u8(bytes, 3).ok_or(ExposureSyncError::InvalidLength)?)?;
         let frame = Self {
-            peer_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            epoch: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            seq: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            applied_exposure_us: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            applied_gain_q8_8: u16::from_le_bytes([bytes[20], bytes[21]]),
-            applied_awb_r_q8_8: u16::from_le_bytes([bytes[22], bytes[23]]),
-            applied_awb_g_q8_8: u16::from_le_bytes([bytes[24], bytes[25]]),
-            applied_awb_b_q8_8: u16::from_le_bytes([bytes[26], bytes[27]]),
-            clamp_fault_flags: u16::from_le_bytes([bytes[28], bytes[29]]),
+            peer_id: rd_u32(bytes, 4).ok_or(ExposureSyncError::InvalidLength)?,
+            epoch: rd_u32(bytes, 8).ok_or(ExposureSyncError::InvalidLength)?,
+            seq: rd_u32(bytes, 12).ok_or(ExposureSyncError::InvalidLength)?,
+            applied_exposure_us: rd_u32(bytes, 16).ok_or(ExposureSyncError::InvalidLength)?,
+            applied_gain_q8_8: rd_u16(bytes, 20).ok_or(ExposureSyncError::InvalidLength)?,
+            applied_awb_r_q8_8: rd_u16(bytes, 22).ok_or(ExposureSyncError::InvalidLength)?,
+            applied_awb_g_q8_8: rd_u16(bytes, 24).ok_or(ExposureSyncError::InvalidLength)?,
+            applied_awb_b_q8_8: rd_u16(bytes, 26).ok_or(ExposureSyncError::InvalidLength)?,
+            clamp_fault_flags: rd_u16(bytes, 28).ok_or(ExposureSyncError::InvalidLength)?,
             status,
         };
         frame.validate()?;
@@ -439,6 +458,7 @@ impl ExposureAckFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc32c;
 
     #[test]
     fn exposure_sync_and_ack_round_trip_and_reject_tamper_and_bad_bounds() {

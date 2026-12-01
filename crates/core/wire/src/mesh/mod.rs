@@ -28,7 +28,7 @@
 //! [28..32] crc32c       = u32 LE covering [0..28]
 //! ```
 
-use crate::crc32c;
+use crate::codec_io::{WireWriter, has_magic, rd_array, rd_u8, rd_u16, rd_u32, verify_crc32c};
 
 mod dense_tags;
 mod table;
@@ -284,23 +284,23 @@ impl McuPeerBeacon {
     /// [`MeshError::InvalidBeacon`] or [`MeshError::BufferTooSmall`].
     pub fn encode(&self, dst: &mut [u8]) -> Result<usize, MeshError> {
         self.validate()?;
-        if dst.len() < MCU_PEER_BEACON_LEN {
-            return Err(MeshError::BufferTooSmall);
-        }
-        dst[0..2].copy_from_slice(&MCU_PEER_BEACON_MAGIC);
-        dst[2] = MCU_PEER_BEACON_VERSION;
-        dst[3] = self.transport as u8;
-        dst[4] = self.flags;
-        dst[5] = self.priority;
-        dst[6..8].copy_from_slice(&self.port.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.node_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.ipv4);
-        dst[16..20].copy_from_slice(&self.capabilities.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.uptime_s.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.revision.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(MCU_PEER_BEACON_LEN)
+        let out = dst
+            .get_mut(..MCU_PEER_BEACON_LEN)
+            .ok_or(MeshError::BufferTooSmall)?;
+        let mut w = WireWriter::new(out);
+        w.bytes(&MCU_PEER_BEACON_MAGIC)
+            .and_then(|()| w.u8(MCU_PEER_BEACON_VERSION))
+            .and_then(|()| w.u8(self.transport as u8))
+            .and_then(|()| w.u8(self.flags))
+            .and_then(|()| w.u8(self.priority))
+            .and_then(|()| w.u16(self.port))
+            .and_then(|()| w.u32(self.node_id))
+            .and_then(|()| w.bytes(&self.ipv4))
+            .and_then(|()| w.u32(self.capabilities))
+            .and_then(|()| w.u32(self.uptime_s))
+            .and_then(|()| w.u32(self.revision))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(MeshError::BufferTooSmall)
     }
 
     /// Decodes and validates a 32-byte [`McuPeerBeacon`] (fail-closed).
@@ -315,27 +315,26 @@ impl McuPeerBeacon {
         if src.len() > MCU_PEER_BEACON_LEN {
             return Err(MeshError::TrailingBytes);
         }
-        if src[0..2] != MCU_PEER_BEACON_MAGIC {
+        if !has_magic(src, MCU_PEER_BEACON_MAGIC) {
             return Err(MeshError::BadMagic);
         }
-        if src[2] != MCU_PEER_BEACON_VERSION {
+        if rd_u8(src, 2) != Some(MCU_PEER_BEACON_VERSION) {
             return Err(MeshError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(MeshError::BadCrc);
         }
-        let transport = McuTransportKind::from_u8(src[3])?;
+        let transport = McuTransportKind::from_u8(rd_u8(src, 3).ok_or(MeshError::Truncated)?)?;
         let beacon = Self {
-            node_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
+            node_id: rd_u32(src, 8).ok_or(MeshError::Truncated)?,
             transport,
-            ipv4: [src[12], src[13], src[14], src[15]],
-            port: u16::from_le_bytes([src[6], src[7]]),
-            capabilities: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            uptime_s: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            revision: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            priority: src[5],
-            flags: src[4],
+            ipv4: rd_array::<4>(src, 12).ok_or(MeshError::Truncated)?,
+            port: rd_u16(src, 6).ok_or(MeshError::Truncated)?,
+            capabilities: rd_u32(src, 16).ok_or(MeshError::Truncated)?,
+            uptime_s: rd_u32(src, 20).ok_or(MeshError::Truncated)?,
+            revision: rd_u32(src, 24).ok_or(MeshError::Truncated)?,
+            priority: rd_u8(src, 5).ok_or(MeshError::Truncated)?,
+            flags: rd_u8(src, 4).ok_or(MeshError::Truncated)?,
         };
         beacon.validate()?;
         Ok(beacon)
@@ -345,6 +344,7 @@ impl McuPeerBeacon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc32c;
 
     #[test]
     fn peer_beacon_round_trips_and_rejects_corruption_or_invalid_fields() {

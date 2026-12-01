@@ -30,7 +30,7 @@
 //! [28..32] crc32c          = u32 LE covering [0..28]
 //! ```
 
-use crate::crc32c;
+use crate::codec_io::{WireWriter, has_magic, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c};
 
 /// Magic bytes starting every encoded [`CoordinatorLeaseFrame`]: `"EL"`.
 pub const COORDINATOR_LEASE_MAGIC: [u8; 2] = *b"EL";
@@ -176,18 +176,24 @@ impl CoordinatorLeaseFrame {
         if dst.len() < COORDINATOR_LEASE_LEN {
             return Err(ElectionError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&COORDINATOR_LEASE_MAGIC);
-        dst[2] = COORDINATOR_ELECTION_VERSION;
-        dst[3] = self.state as u8;
-        dst[4..8].copy_from_slice(&self.candidate_peer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.term.to_le_bytes());
-        dst[12..14].copy_from_slice(&self.priority.to_le_bytes());
-        dst[14..16].copy_from_slice(&self.health_flags.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.lease_ttl_ms.to_le_bytes());
-        dst[20..28].copy_from_slice(&self.timestamp_us.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(COORDINATOR_LEASE_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&COORDINATOR_LEASE_MAGIC)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u8(COORDINATOR_ELECTION_VERSION)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u8(self.state as u8)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u32(self.candidate_peer_id)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u32(self.term).ok_or(ElectionError::BufferTooSmall)?;
+        w.u16(self.priority).ok_or(ElectionError::BufferTooSmall)?;
+        w.u16(self.health_flags)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u32(self.lease_ttl_ms)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u64(self.timestamp_us)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(ElectionError::BufferTooSmall)
     }
 
     /// Decodes and validates an exact 32-byte `"EL"` v1 frame fail-closed.
@@ -202,26 +208,23 @@ impl CoordinatorLeaseFrame {
         if src.len() > COORDINATOR_LEASE_LEN {
             return Err(ElectionError::TrailingBytes);
         }
-        if src[0..2] != COORDINATOR_LEASE_MAGIC {
+        if !has_magic(src, COORDINATOR_LEASE_MAGIC) {
             return Err(ElectionError::BadMagic);
         }
-        if src[2] != COORDINATOR_ELECTION_VERSION {
+        if rd_u8(src, 2) != Some(COORDINATOR_ELECTION_VERSION) {
             return Err(ElectionError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(ElectionError::BadCrc);
         }
         let frame = Self {
-            state: CoordinatorLeaseState::from_u8(src[3])?,
-            candidate_peer_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            term: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            priority: u16::from_le_bytes([src[12], src[13]]),
-            health_flags: u16::from_le_bytes([src[14], src[15]]),
-            lease_ttl_ms: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            timestamp_us: u64::from_le_bytes([
-                src[20], src[21], src[22], src[23], src[24], src[25], src[26], src[27],
-            ]),
+            state: CoordinatorLeaseState::from_u8(rd_u8(src, 3).ok_or(ElectionError::Truncated)?)?,
+            candidate_peer_id: rd_u32(src, 4).ok_or(ElectionError::Truncated)?,
+            term: rd_u32(src, 8).ok_or(ElectionError::Truncated)?,
+            priority: rd_u16(src, 12).ok_or(ElectionError::Truncated)?,
+            health_flags: rd_u16(src, 14).ok_or(ElectionError::Truncated)?,
+            lease_ttl_ms: rd_u32(src, 16).ok_or(ElectionError::Truncated)?,
+            timestamp_us: rd_u64(src, 20).ok_or(ElectionError::Truncated)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -299,17 +302,23 @@ impl CoordinatorVoteAckFrame {
         if dst.len() < COORDINATOR_VOTE_ACK_LEN {
             return Err(ElectionError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&COORDINATOR_VOTE_ACK_MAGIC);
-        dst[2] = COORDINATOR_ELECTION_VERSION;
-        dst[3] = self.status as u8;
-        dst[4..8].copy_from_slice(&self.voter_peer_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.elected_peer_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.term.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.candidate_id.to_le_bytes());
-        dst[20..28].copy_from_slice(&self.echo_ts_us.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(COORDINATOR_VOTE_ACK_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&COORDINATOR_VOTE_ACK_MAGIC)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u8(COORDINATOR_ELECTION_VERSION)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u8(self.status as u8)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u32(self.voter_peer_id)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u32(self.elected_peer_id)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u32(self.term).ok_or(ElectionError::BufferTooSmall)?;
+        w.u32(self.candidate_id)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.u64(self.echo_ts_us)
+            .ok_or(ElectionError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(ElectionError::BufferTooSmall)
     }
 
     /// Decodes and validates an exact 32-byte `"EA"` v1 vote ACK fail-closed.
@@ -324,25 +333,22 @@ impl CoordinatorVoteAckFrame {
         if src.len() > COORDINATOR_VOTE_ACK_LEN {
             return Err(ElectionError::TrailingBytes);
         }
-        if src[0..2] != COORDINATOR_VOTE_ACK_MAGIC {
+        if !has_magic(src, COORDINATOR_VOTE_ACK_MAGIC) {
             return Err(ElectionError::BadMagic);
         }
-        if src[2] != COORDINATOR_ELECTION_VERSION {
+        if rd_u8(src, 2) != Some(COORDINATOR_ELECTION_VERSION) {
             return Err(ElectionError::UnsupportedVersion);
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(ElectionError::BadCrc);
         }
         let frame = Self {
-            status: CoordinatorVoteStatus::from_u8(src[3])?,
-            voter_peer_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            elected_peer_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            term: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            candidate_id: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            echo_ts_us: u64::from_le_bytes([
-                src[20], src[21], src[22], src[23], src[24], src[25], src[26], src[27],
-            ]),
+            status: CoordinatorVoteStatus::from_u8(rd_u8(src, 3).ok_or(ElectionError::Truncated)?)?,
+            voter_peer_id: rd_u32(src, 4).ok_or(ElectionError::Truncated)?,
+            elected_peer_id: rd_u32(src, 8).ok_or(ElectionError::Truncated)?,
+            term: rd_u32(src, 12).ok_or(ElectionError::Truncated)?,
+            candidate_id: rd_u32(src, 16).ok_or(ElectionError::Truncated)?,
+            echo_ts_us: rd_u64(src, 20).ok_or(ElectionError::Truncated)?,
         };
         frame.validate()?;
         Ok(frame)

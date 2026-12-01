@@ -8,7 +8,9 @@
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division, strictly zero
 //! `min` fields.
 
-use crate::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_array, rd_slice, rd_u8, rd_u16, rd_u32, verify_crc32c, wr_bytes,
+};
 
 /// Magic bytes for `"DQ"` v1 diagnostic snapshot queries.
 pub const DIAG_QUERY_MAGIC: [u8; 2] = *b"DQ";
@@ -206,19 +208,23 @@ impl DiagQueryFrame {
         if dst.len() < DIAG_QUERY_LEN {
             return Err(DiagSnapshotError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&DIAG_QUERY_MAGIC);
-        dst[2] = DIAG_SNAPSHOT_VERSION;
-        dst[3] = self.kind as u8;
-        dst[4] = self.flags;
-        dst[5] = 0;
-        dst[6] = 0;
-        dst[7] = 0;
-        dst[8..12].copy_from_slice(&self.requester_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.target_node_id.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.query_seq.to_le_bytes());
-        let crc = crc32c(&dst[..20]);
-        dst[20..24].copy_from_slice(&crc.to_le_bytes());
-        Ok(DIAG_QUERY_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&DIAG_QUERY_MAGIC)
+            .ok_or(DiagSnapshotError::BufferTooSmall)?;
+        w.u8(DIAG_SNAPSHOT_VERSION)
+            .ok_or(DiagSnapshotError::BufferTooSmall)?;
+        w.u8(self.kind as u8)
+            .ok_or(DiagSnapshotError::BufferTooSmall)?;
+        w.u8(self.flags).ok_or(DiagSnapshotError::BufferTooSmall)?;
+        w.bytes(&[0_u8; 3])
+            .ok_or(DiagSnapshotError::BufferTooSmall)?;
+        w.u32(self.requester_id)
+            .ok_or(DiagSnapshotError::BufferTooSmall)?;
+        w.u32(self.target_node_id)
+            .ok_or(DiagSnapshotError::BufferTooSmall)?;
+        w.u32(self.query_seq)
+            .ok_or(DiagSnapshotError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(DiagSnapshotError::BufferTooSmall)
     }
 
     /// Decodes and validates a `"DQ"` v1 frame (`24 B`) from `src`.
@@ -230,25 +236,27 @@ impl DiagQueryFrame {
         if src.len() != DIAG_QUERY_LEN {
             return Err(DiagSnapshotError::InvalidLength);
         }
-        if src[0..2] != DIAG_QUERY_MAGIC {
+        if !has_magic(src, DIAG_QUERY_MAGIC) {
             return Err(DiagSnapshotError::BadMagic);
         }
-        if src[2] != DIAG_SNAPSHOT_VERSION {
-            return Err(DiagSnapshotError::UnsupportedVersion(src[2]));
+        let ver = rd_u8(src, 2).ok_or(DiagSnapshotError::InvalidLength)?;
+        if ver != DIAG_SNAPSHOT_VERSION {
+            return Err(DiagSnapshotError::UnsupportedVersion(ver));
         }
-        let want_crc = u32::from_le_bytes([src[20], src[21], src[22], src[23]]);
-        if crc32c(&src[..20]) != want_crc {
+        if !verify_crc32c(src, 20) {
             return Err(DiagSnapshotError::BadCrc);
         }
-        if src[5] != 0 || src[6] != 0 || src[7] != 0 {
+        if rd_array::<3>(src, 5) != Some([0, 0, 0]) {
             return Err(DiagSnapshotError::NonZeroReserved);
         }
         let frame = Self {
-            requester_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            target_node_id: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            query_seq: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            kind: DiagSnapshotKind::from_u8(src[3])?,
-            flags: src[4],
+            requester_id: rd_u32(src, 8).ok_or(DiagSnapshotError::InvalidLength)?,
+            target_node_id: rd_u32(src, 12).ok_or(DiagSnapshotError::InvalidLength)?,
+            query_seq: rd_u32(src, 16).ok_or(DiagSnapshotError::InvalidLength)?,
+            kind: DiagSnapshotKind::from_u8(
+                rd_u8(src, 3).ok_or(DiagSnapshotError::InvalidLength)?,
+            )?,
+            flags: rd_u8(src, 4).ok_or(DiagSnapshotError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -336,7 +344,7 @@ impl DiagReplyFrame {
         };
         header.validate()?;
         let mut buf = [0_u8; DIAG_REPLY_MAX_PAYLOAD];
-        buf[..payload.len()].copy_from_slice(payload);
+        wr_bytes(&mut buf, 0, payload).ok_or(DiagSnapshotError::PayloadTooLarge(payload.len()))?;
         Ok(Self {
             header,
             payload: buf,
@@ -346,7 +354,9 @@ impl DiagReplyFrame {
     /// Borrowed active payload slice.
     #[must_use]
     pub fn payload_slice(&self) -> &[u8] {
-        &self.payload[..(self.header.payload_len as usize).min(DIAG_REPLY_MAX_PAYLOAD)]
+        self.payload
+            .get(..(self.header.payload_len as usize).min(DIAG_REPLY_MAX_PAYLOAD))
+            .unwrap_or(&self.payload)
     }
 
     /// Wire byte length of this reply.
@@ -372,7 +382,7 @@ impl DiagReplyFrame {
     pub fn decode(src: &[u8]) -> Result<Self, DiagSnapshotError> {
         let view = decode_diag_reply(src)?;
         let mut buf = [0_u8; DIAG_REPLY_MAX_PAYLOAD];
-        buf[..view.payload.len()].copy_from_slice(view.payload);
+        wr_bytes(&mut buf, 0, view.payload).ok_or(DiagSnapshotError::InvalidLength)?;
         Ok(Self {
             header: view.header,
             payload: buf,
@@ -398,20 +408,26 @@ pub fn encode_diag_reply(
     if dst.len() < total {
         return Err(DiagSnapshotError::BufferTooSmall);
     }
-    dst[0..2].copy_from_slice(&DIAG_REPLY_MAGIC);
-    dst[2] = DIAG_SNAPSHOT_VERSION;
-    dst[3] = header.kind as u8;
-    dst[4] = header.status as u8;
-    dst[5] = 0;
-    dst[6..8].copy_from_slice(&header.payload_len.to_le_bytes());
-    dst[8..12].copy_from_slice(&header.node_id.to_le_bytes());
-    dst[12..16].copy_from_slice(&header.requester_id.to_le_bytes());
-    dst[16..20].copy_from_slice(&header.query_seq.to_le_bytes());
-    let payload_end = DIAG_REPLY_HEADER_LEN + payload.len();
-    dst[DIAG_REPLY_HEADER_LEN..payload_end].copy_from_slice(payload);
-    let crc = crc32c(&dst[..payload_end]);
-    dst[payload_end..total].copy_from_slice(&crc.to_le_bytes());
-    Ok(total)
+    let mut w = WireWriter::new(dst);
+    w.bytes(&DIAG_REPLY_MAGIC)
+        .ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.u8(DIAG_SNAPSHOT_VERSION)
+        .ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.u8(header.kind as u8)
+        .ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.u8(header.status as u8)
+        .ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.u8(0).ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.u16(header.payload_len)
+        .ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.u32(header.node_id)
+        .ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.u32(header.requester_id)
+        .ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.u32(header.query_seq)
+        .ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.bytes(payload).ok_or(DiagSnapshotError::BufferTooSmall)?;
+    w.finish_crc32c().ok_or(DiagSnapshotError::BufferTooSmall)
 }
 
 /// Decodes and validates a `"DR"` v1 diagnostic reply zero-copy from `src`.
@@ -423,49 +439,47 @@ pub fn decode_diag_reply(src: &[u8]) -> Result<DiagReplyView<'_>, DiagSnapshotEr
     if src.len() < DIAG_REPLY_OVERHEAD || src.len() > DIAG_REPLY_MAX_WIRE_LEN {
         return Err(DiagSnapshotError::InvalidLength);
     }
-    if src[0..2] != DIAG_REPLY_MAGIC {
+    if !has_magic(src, DIAG_REPLY_MAGIC) {
         return Err(DiagSnapshotError::BadMagic);
     }
-    if src[2] != DIAG_SNAPSHOT_VERSION {
-        return Err(DiagSnapshotError::UnsupportedVersion(src[2]));
+    let ver = rd_u8(src, 2).ok_or(DiagSnapshotError::InvalidLength)?;
+    if ver != DIAG_SNAPSHOT_VERSION {
+        return Err(DiagSnapshotError::UnsupportedVersion(ver));
     }
-    let crc_off = src.len() - DIAG_CRC_LEN;
-    let want_crc = u32::from_le_bytes([
-        src[crc_off],
-        src[crc_off + 1],
-        src[crc_off + 2],
-        src[crc_off + 3],
-    ]);
-    if crc32c(&src[..crc_off]) != want_crc {
+    let crc_off = src
+        .len()
+        .checked_sub(DIAG_CRC_LEN)
+        .ok_or(DiagSnapshotError::InvalidLength)?;
+    if !verify_crc32c(src, crc_off) {
         return Err(DiagSnapshotError::BadCrc);
     }
-    if src[5] != 0 {
+    if rd_u8(src, 5) != Some(0) {
         return Err(DiagSnapshotError::NonZeroReserved);
     }
-    let kind = DiagSnapshotKind::from_u8(src[3])?;
-    let status = DiagReplyStatus::from_u8(src[4])?;
-    let payload_len = u16::from_le_bytes([src[6], src[7]]);
+    let kind = DiagSnapshotKind::from_u8(rd_u8(src, 3).ok_or(DiagSnapshotError::InvalidLength)?)?;
+    let status = DiagReplyStatus::from_u8(rd_u8(src, 4).ok_or(DiagSnapshotError::InvalidLength)?)?;
+    let payload_len = rd_u16(src, 6).ok_or(DiagSnapshotError::InvalidLength)?;
     if src.len() != diag_reply_wire_len(payload_len as usize) {
         return Err(DiagSnapshotError::InvalidLength);
     }
     let header = DiagReplyHeader {
-        node_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-        requester_id: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-        query_seq: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
+        node_id: rd_u32(src, 8).ok_or(DiagSnapshotError::InvalidLength)?,
+        requester_id: rd_u32(src, 12).ok_or(DiagSnapshotError::InvalidLength)?,
+        query_seq: rd_u32(src, 16).ok_or(DiagSnapshotError::InvalidLength)?,
         kind,
         status,
         payload_len,
     };
     header.validate()?;
-    Ok(DiagReplyView {
-        header,
-        payload: &src[DIAG_REPLY_HEADER_LEN..crc_off],
-    })
+    let payload =
+        rd_slice(src, DIAG_REPLY_HEADER_LEN, crc_off).ok_or(DiagSnapshotError::InvalidLength)?;
+    Ok(DiagReplyView { header, payload })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc32c;
 
     #[test]
     fn diag_query_and_reply_round_trip_zero_copy_and_reject_tamper_and_bad_bounds() {

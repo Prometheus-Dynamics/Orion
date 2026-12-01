@@ -6,6 +6,8 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
+use crate::codec_io::{WireReader, WireWriter, has_magic, rd_u8, verify_crc32c};
+#[cfg(test)]
 use crate::crc32c;
 
 /// Magic bytes for `"RM"` v1 relay-frame chunk/summary packets.
@@ -266,26 +268,24 @@ pub fn encode_relay_frame(
         return Err(RelayMuxError::BufferTooSmall);
     }
 
-    dst[0..2].copy_from_slice(&RELAY_FRAME_MAGIC);
-    dst[2] = RELAY_MUX_VERSION;
-    dst[3] = header.codec as u8;
-    dst[4] = header.flags;
-    dst[5] = 0;
-    dst[6..8].copy_from_slice(&header.width.to_le_bytes());
-    dst[8..10].copy_from_slice(&header.height.to_le_bytes());
-    dst[10..12].copy_from_slice(&header.chunk_idx.to_le_bytes());
-    dst[12..14].copy_from_slice(&header.chunk_count.to_le_bytes());
-    dst[14..16].copy_from_slice(&header.payload_len.to_le_bytes());
-    dst[16..20].copy_from_slice(&header.source_node_id.to_le_bytes());
-    dst[20..24].copy_from_slice(&header.target_sink_id.to_le_bytes());
-    dst[24..28].copy_from_slice(&header.frame_seq.to_le_bytes());
-    dst[28..36].copy_from_slice(&header.capture_ts_us.to_le_bytes());
-
-    let payload_end = RELAY_FRAME_HEADER_LEN + payload.len();
-    dst[RELAY_FRAME_HEADER_LEN..payload_end].copy_from_slice(payload);
-    let crc = crc32c(&dst[..payload_end]);
-    dst[payload_end..total].copy_from_slice(&crc.to_le_bytes());
-    Ok(total)
+    let mut w = WireWriter::new(dst);
+    w.bytes(&RELAY_FRAME_MAGIC)
+        .and_then(|()| w.u8(RELAY_MUX_VERSION))
+        .and_then(|()| w.u8(header.codec as u8))
+        .and_then(|()| w.u8(header.flags))
+        .and_then(|()| w.u8(0))
+        .and_then(|()| w.u16(header.width))
+        .and_then(|()| w.u16(header.height))
+        .and_then(|()| w.u16(header.chunk_idx))
+        .and_then(|()| w.u16(header.chunk_count))
+        .and_then(|()| w.u16(header.payload_len))
+        .and_then(|()| w.u32(header.source_node_id))
+        .and_then(|()| w.u32(header.target_sink_id))
+        .and_then(|()| w.u32(header.frame_seq))
+        .and_then(|()| w.u64(header.capture_ts_us))
+        .and_then(|()| w.bytes(payload))
+        .and_then(|()| w.finish_crc32c())
+        .ok_or(RelayMuxError::BufferTooSmall)
 }
 
 /// Decodes and validates an `"RM"` v1 relay packet zero-copy from `src`.
@@ -297,51 +297,51 @@ pub fn decode_relay_frame(src: &[u8]) -> Result<RelayFrameView<'_>, RelayMuxErro
     if src.len() < RELAY_FRAME_OVERHEAD || src.len() > RELAY_FRAME_MAX_WIRE_LEN {
         return Err(RelayMuxError::InvalidLength);
     }
-    if src[0..2] != RELAY_FRAME_MAGIC {
+    if !has_magic(src, RELAY_FRAME_MAGIC) {
         return Err(RelayMuxError::BadMagic);
     }
-    if src[2] != RELAY_MUX_VERSION {
-        return Err(RelayMuxError::UnsupportedVersion(src[2]));
+    let ver = rd_u8(src, 2).ok_or(RelayMuxError::InvalidLength)?;
+    if ver != RELAY_MUX_VERSION {
+        return Err(RelayMuxError::UnsupportedVersion(ver));
     }
     let crc_off = src.len() - RELAY_CRC_LEN;
-    let want_crc = u32::from_le_bytes([
-        src[crc_off],
-        src[crc_off + 1],
-        src[crc_off + 2],
-        src[crc_off + 3],
-    ]);
-    if crc32c(&src[..crc_off]) != want_crc {
+    if !verify_crc32c(src, crc_off) {
         return Err(RelayMuxError::BadCrc);
     }
-    if src[5] != 0 {
+    let mut r = WireReader::new(src);
+    let _ = r.array::<3>();
+    let codec = RelayCodec::from_u8(r.u8().ok_or(RelayMuxError::InvalidLength)?)?;
+    let flags = r.u8().ok_or(RelayMuxError::InvalidLength)?;
+    if r.u8().ok_or(RelayMuxError::InvalidLength)? != 0 {
         return Err(RelayMuxError::NonZeroReserved);
     }
-    let codec = RelayCodec::from_u8(src[3])?;
-    let payload_len = u16::from_le_bytes([src[14], src[15]]);
+    let width = r.u16().ok_or(RelayMuxError::InvalidLength)?;
+    let height = r.u16().ok_or(RelayMuxError::InvalidLength)?;
+    let chunk_idx = r.u16().ok_or(RelayMuxError::InvalidLength)?;
+    let chunk_count = r.u16().ok_or(RelayMuxError::InvalidLength)?;
+    let payload_len = r.u16().ok_or(RelayMuxError::InvalidLength)?;
     let expected_total = relay_frame_wire_len(payload_len as usize);
     if src.len() != expected_total {
         return Err(RelayMuxError::InvalidLength);
     }
     let header = RelayFrameHeader {
         codec,
-        flags: src[4],
-        width: u16::from_le_bytes([src[6], src[7]]),
-        height: u16::from_le_bytes([src[8], src[9]]),
-        chunk_idx: u16::from_le_bytes([src[10], src[11]]),
-        chunk_count: u16::from_le_bytes([src[12], src[13]]),
+        flags,
+        width,
+        height,
+        chunk_idx,
+        chunk_count,
         payload_len,
-        source_node_id: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-        target_sink_id: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-        frame_seq: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-        capture_ts_us: u64::from_le_bytes([
-            src[28], src[29], src[30], src[31], src[32], src[33], src[34], src[35],
-        ]),
+        source_node_id: r.u32().ok_or(RelayMuxError::InvalidLength)?,
+        target_sink_id: r.u32().ok_or(RelayMuxError::InvalidLength)?,
+        frame_seq: r.u32().ok_or(RelayMuxError::InvalidLength)?,
+        capture_ts_us: r.u64().ok_or(RelayMuxError::InvalidLength)?,
     };
     header.validate()?;
-    Ok(RelayFrameView {
-        header,
-        payload: &src[RELAY_FRAME_HEADER_LEN..crc_off],
-    })
+    let payload = src
+        .get(RELAY_FRAME_HEADER_LEN..crc_off)
+        .ok_or(RelayMuxError::InvalidLength)?;
+    Ok(RelayFrameView { header, payload })
 }
 
 /// `"RA"` v1 sink-to-source relay acknowledgement (`32 B`).
@@ -399,19 +399,19 @@ impl RelayAckFrame {
         if dst.len() < RELAY_ACK_LEN {
             return Err(RelayMuxError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&RELAY_ACK_MAGIC);
-        dst[2] = RELAY_MUX_VERSION;
-        dst[3] = self.status as u8;
-        dst[4..8].copy_from_slice(&self.sink_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.source_node_id.to_le_bytes());
-        dst[12..16].copy_from_slice(&self.acked_frame_seq.to_le_bytes());
-        dst[16..18].copy_from_slice(&self.acked_chunk_idx.to_le_bytes());
-        dst[18..20].copy_from_slice(&0_u16.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.sink_crc_err_count.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.sink_proc_us.to_le_bytes());
-        let crc = crc32c(&dst[..28]);
-        dst[28..32].copy_from_slice(&crc.to_le_bytes());
-        Ok(RELAY_ACK_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&RELAY_ACK_MAGIC)
+            .and_then(|()| w.u8(RELAY_MUX_VERSION))
+            .and_then(|()| w.u8(self.status as u8))
+            .and_then(|()| w.u32(self.sink_id))
+            .and_then(|()| w.u32(self.source_node_id))
+            .and_then(|()| w.u32(self.acked_frame_seq))
+            .and_then(|()| w.u16(self.acked_chunk_idx))
+            .and_then(|()| w.u16(0))
+            .and_then(|()| w.u32(self.sink_crc_err_count))
+            .and_then(|()| w.u32(self.sink_proc_us))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(RelayMuxError::BufferTooSmall)
     }
 
     /// Decodes and validates an `"RA"` v1 packet (`32 B`) from `src`.
@@ -423,27 +423,34 @@ impl RelayAckFrame {
         if src.len() != RELAY_ACK_LEN {
             return Err(RelayMuxError::InvalidLength);
         }
-        if src[0..2] != RELAY_ACK_MAGIC {
+        if !has_magic(src, RELAY_ACK_MAGIC) {
             return Err(RelayMuxError::BadMagic);
         }
-        if src[2] != RELAY_MUX_VERSION {
-            return Err(RelayMuxError::UnsupportedVersion(src[2]));
+        let ver = rd_u8(src, 2).ok_or(RelayMuxError::InvalidLength)?;
+        if ver != RELAY_MUX_VERSION {
+            return Err(RelayMuxError::UnsupportedVersion(ver));
         }
-        let want_crc = u32::from_le_bytes([src[28], src[29], src[30], src[31]]);
-        if crc32c(&src[..28]) != want_crc {
+        if !verify_crc32c(src, 28) {
             return Err(RelayMuxError::BadCrc);
         }
-        if src[18] != 0 || src[19] != 0 {
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
+        let status = RelayAckStatus::from_u8(r.u8().ok_or(RelayMuxError::InvalidLength)?)?;
+        let sink_id = r.u32().ok_or(RelayMuxError::InvalidLength)?;
+        let source_node_id = r.u32().ok_or(RelayMuxError::InvalidLength)?;
+        let acked_frame_seq = r.u32().ok_or(RelayMuxError::InvalidLength)?;
+        let acked_chunk_idx = r.u16().ok_or(RelayMuxError::InvalidLength)?;
+        if r.u16().ok_or(RelayMuxError::InvalidLength)? != 0 {
             return Err(RelayMuxError::NonZeroReserved);
         }
         let frame = Self {
-            sink_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            source_node_id: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            acked_frame_seq: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            acked_chunk_idx: u16::from_le_bytes([src[16], src[17]]),
-            status: RelayAckStatus::from_u8(src[3])?,
-            sink_crc_err_count: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            sink_proc_us: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
+            sink_id,
+            source_node_id,
+            acked_frame_seq,
+            acked_chunk_idx,
+            status,
+            sink_crc_err_count: r.u32().ok_or(RelayMuxError::InvalidLength)?,
+            sink_proc_us: r.u32().ok_or(RelayMuxError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)

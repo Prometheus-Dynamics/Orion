@@ -9,7 +9,9 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
-use crate::crc::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_i16, rd_i32, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c,
+};
 
 /// Wire magic bytes for [`PowerStatusFrame`].
 pub const POWER_STATUS_MAGIC: [u8; 2] = *b"PW";
@@ -124,56 +126,6 @@ pub enum PowerError {
     BadCrc,
 }
 
-#[inline]
-fn put_u16(dst: &mut [u8], off: usize, v: u16) {
-    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_i16(dst: &mut [u8], off: usize, v: i16) {
-    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u32(dst: &mut [u8], off: usize, v: u32) {
-    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_i32(dst: &mut [u8], off: usize, v: i32) {
-    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u64(dst: &mut [u8], off: usize, v: u64) {
-    dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn get_u16(src: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([src[off], src[off + 1]])
-}
-#[inline]
-fn get_i16(src: &[u8], off: usize) -> i16 {
-    i16::from_le_bytes([src[off], src[off + 1]])
-}
-#[inline]
-fn get_u32(src: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-#[inline]
-fn get_i32(src: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-#[inline]
-fn get_u64(src: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        src[off],
-        src[off + 1],
-        src[off + 2],
-        src[off + 3],
-        src[off + 4],
-        src[off + 5],
-        src[off + 6],
-        src[off + 7],
-    ])
-}
-
 /// Fixed-point battery, rail, and thermal telemetry sample (`"PW"` v1, 40 B LE + CRC-32C).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerStatusFrame {
@@ -238,23 +190,27 @@ impl PowerStatusFrame {
         if dst.len() < POWER_STATUS_LEN {
             return Err(PowerError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&POWER_STATUS_MAGIC);
-        dst[2] = POWER_STATUS_VERSION;
-        dst[3] = 0;
-        put_u16(dst, 4, self.node_id);
-        put_u16(dst, 6, self.flags);
-        put_u32(dst, 8, self.seq);
-        put_u64(dst, 12, self.capture_ts_us);
-        put_u16(dst, 20, self.pack_mv);
-        put_u16(dst, 22, self.soc_permille);
-        put_i32(dst, 24, self.pack_ma);
-        put_i16(dst, 28, self.die_temp_cdeg);
-        put_u16(dst, 30, self.rail_mv[0]);
-        put_u16(dst, 32, self.rail_mv[1]);
-        put_u16(dst, 34, self.rail_mv[2]);
-        let crc = crc32c(&dst[..36]);
-        put_u32(dst, 36, crc);
-        Ok(POWER_STATUS_LEN)
+        let [r0, r1, r2] = self.rail_mv;
+        let mut w = WireWriter::new(dst);
+        w.bytes(&POWER_STATUS_MAGIC)
+            .ok_or(PowerError::BufferTooSmall)?;
+        w.u8(POWER_STATUS_VERSION)
+            .ok_or(PowerError::BufferTooSmall)?;
+        w.u8(0).ok_or(PowerError::BufferTooSmall)?;
+        w.u16(self.node_id).ok_or(PowerError::BufferTooSmall)?;
+        w.u16(self.flags).ok_or(PowerError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(PowerError::BufferTooSmall)?;
+        w.u64(self.capture_ts_us)
+            .ok_or(PowerError::BufferTooSmall)?;
+        w.u16(self.pack_mv).ok_or(PowerError::BufferTooSmall)?;
+        w.u16(self.soc_permille).ok_or(PowerError::BufferTooSmall)?;
+        w.i32(self.pack_ma).ok_or(PowerError::BufferTooSmall)?;
+        w.i16(self.die_temp_cdeg)
+            .ok_or(PowerError::BufferTooSmall)?;
+        w.u16(r0).ok_or(PowerError::BufferTooSmall)?;
+        w.u16(r1).ok_or(PowerError::BufferTooSmall)?;
+        w.u16(r2).ok_or(PowerError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(PowerError::BufferTooSmall)
     }
 
     /// Decodes and validates a [`PowerStatusFrame`] from `src`, verifying trailing CRC-32C.
@@ -269,28 +225,32 @@ impl PowerStatusFrame {
         if src.len() > POWER_STATUS_LEN {
             return Err(PowerError::TrailingBytes);
         }
-        if src[0..2] != POWER_STATUS_MAGIC {
+        if !has_magic(src, POWER_STATUS_MAGIC) {
             return Err(PowerError::BadMagic);
         }
-        if src[2] != POWER_STATUS_VERSION {
+        if rd_u8(src, 2) != Some(POWER_STATUS_VERSION) {
             return Err(PowerError::UnsupportedVersion);
         }
-        if src[3] != 0 {
+        if rd_u8(src, 3) != Some(0) {
             return Err(PowerError::InvalidField);
         }
-        if crc32c(&src[..36]) != get_u32(src, 36) {
+        if !verify_crc32c(src, 36) {
             return Err(PowerError::BadCrc);
         }
         let frame = Self {
-            seq: get_u32(src, 8),
-            capture_ts_us: get_u64(src, 12),
-            node_id: get_u16(src, 4),
-            pack_mv: get_u16(src, 20),
-            pack_ma: get_i32(src, 24),
-            soc_permille: get_u16(src, 22),
-            die_temp_cdeg: get_i16(src, 28),
-            rail_mv: [get_u16(src, 30), get_u16(src, 32), get_u16(src, 34)],
-            flags: get_u16(src, 6),
+            seq: rd_u32(src, 8).ok_or(PowerError::Truncated)?,
+            capture_ts_us: rd_u64(src, 12).ok_or(PowerError::Truncated)?,
+            node_id: rd_u16(src, 4).ok_or(PowerError::Truncated)?,
+            pack_mv: rd_u16(src, 20).ok_or(PowerError::Truncated)?,
+            pack_ma: rd_i32(src, 24).ok_or(PowerError::Truncated)?,
+            soc_permille: rd_u16(src, 22).ok_or(PowerError::Truncated)?,
+            die_temp_cdeg: rd_i16(src, 28).ok_or(PowerError::Truncated)?,
+            rail_mv: [
+                rd_u16(src, 30).ok_or(PowerError::Truncated)?,
+                rd_u16(src, 32).ok_or(PowerError::Truncated)?,
+                rd_u16(src, 34).ok_or(PowerError::Truncated)?,
+            ],
+            flags: rd_u16(src, 6).ok_or(PowerError::Truncated)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -346,17 +306,20 @@ impl PowerBudgetPolicy {
         if dst.len() < POWER_BUDGET_LEN {
             return Err(PowerError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&POWER_BUDGET_MAGIC);
-        dst[2] = POWER_BUDGET_VERSION;
-        dst[3] = self.tier;
-        dst[4] = self.max_preview_hz;
-        dst[5] = self.max_drive_scale_q8;
-        put_u16(dst, 6, self.flags);
-        put_u32(dst, 8, self.seq);
-        put_u64(dst, 12, self.ts_us);
-        let crc = crc32c(&dst[..20]);
-        put_u32(dst, 20, crc);
-        Ok(POWER_BUDGET_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&POWER_BUDGET_MAGIC)
+            .ok_or(PowerError::BufferTooSmall)?;
+        w.u8(POWER_BUDGET_VERSION)
+            .ok_or(PowerError::BufferTooSmall)?;
+        w.u8(self.tier).ok_or(PowerError::BufferTooSmall)?;
+        w.u8(self.max_preview_hz)
+            .ok_or(PowerError::BufferTooSmall)?;
+        w.u8(self.max_drive_scale_q8)
+            .ok_or(PowerError::BufferTooSmall)?;
+        w.u16(self.flags).ok_or(PowerError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(PowerError::BufferTooSmall)?;
+        w.u64(self.ts_us).ok_or(PowerError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(PowerError::BufferTooSmall)
     }
 
     /// Decodes and validates a [`PowerBudgetPolicy`] from `src`, verifying trailing CRC-32C.
@@ -371,22 +334,22 @@ impl PowerBudgetPolicy {
         if src.len() > POWER_BUDGET_LEN {
             return Err(PowerError::TrailingBytes);
         }
-        if src[0..2] != POWER_BUDGET_MAGIC {
+        if !has_magic(src, POWER_BUDGET_MAGIC) {
             return Err(PowerError::BadMagic);
         }
-        if src[2] != POWER_BUDGET_VERSION {
+        if rd_u8(src, 2) != Some(POWER_BUDGET_VERSION) {
             return Err(PowerError::UnsupportedVersion);
         }
-        if crc32c(&src[..20]) != get_u32(src, 20) {
+        if !verify_crc32c(src, 20) {
             return Err(PowerError::BadCrc);
         }
         let policy = Self {
-            seq: get_u32(src, 8),
-            ts_us: get_u64(src, 12),
-            tier: src[3],
-            max_preview_hz: src[4],
-            max_drive_scale_q8: src[5],
-            flags: get_u16(src, 6),
+            seq: rd_u32(src, 8).ok_or(PowerError::Truncated)?,
+            ts_us: rd_u64(src, 12).ok_or(PowerError::Truncated)?,
+            tier: rd_u8(src, 3).ok_or(PowerError::Truncated)?,
+            max_preview_hz: rd_u8(src, 4).ok_or(PowerError::Truncated)?,
+            max_drive_scale_q8: rd_u8(src, 5).ok_or(PowerError::Truncated)?,
+            flags: rd_u16(src, 6).ok_or(PowerError::Truncated)?,
         };
         policy.validate()?;
         Ok(policy)

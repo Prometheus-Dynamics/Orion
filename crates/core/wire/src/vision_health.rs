@@ -7,6 +7,8 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
+use crate::codec_io::{WireReader, WireWriter, has_magic, rd_u8, verify_crc32c};
+#[cfg(test)]
 use crate::crc32c;
 
 /// Magic bytes for `"VH"` v1 per-node vision health telemetry frames.
@@ -218,28 +220,28 @@ impl VisionHealthFrame {
         if dst.len() < VISION_HEALTH_LEN {
             return Err(VisionHealthError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&VISION_HEALTH_MAGIC);
-        dst[2] = VISION_HEALTH_VERSION;
-        dst[3] = self.flags;
-        dst[4..8].copy_from_slice(&self.node_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&self.frame_seq.to_le_bytes());
-        dst[12..14].copy_from_slice(&self.fps_x10.to_le_bytes());
-        dst[14..16].copy_from_slice(&self.cpu_permille.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.det_avg_us.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.det_p99_us.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.det_max_us.to_le_bytes());
-        dst[28..32].copy_from_slice(&self.loop_avg_us.to_le_bytes());
-        dst[32..36].copy_from_slice(&self.loop_p99_us.to_le_bytes());
-        dst[36..40].copy_from_slice(&self.loop_max_us.to_le_bytes());
-        dst[40..42].copy_from_slice(&self.temp_dc.to_le_bytes());
-        dst[42] = self.xip_bus_mode as u8;
-        dst[43] = 0;
-        dst[44..46].copy_from_slice(&self.xip_mhz.to_le_bytes());
-        dst[46..48].copy_from_slice(&0_u16.to_le_bytes());
-        dst[48..52].copy_from_slice(&self.crc_err_count.to_le_bytes());
-        let crc = crc32c(&dst[..52]);
-        dst[52..56].copy_from_slice(&crc.to_le_bytes());
-        Ok(VISION_HEALTH_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&VISION_HEALTH_MAGIC)
+            .and_then(|()| w.u8(VISION_HEALTH_VERSION))
+            .and_then(|()| w.u8(self.flags))
+            .and_then(|()| w.u32(self.node_id))
+            .and_then(|()| w.u32(self.frame_seq))
+            .and_then(|()| w.u16(self.fps_x10))
+            .and_then(|()| w.u16(self.cpu_permille))
+            .and_then(|()| w.u32(self.det_avg_us))
+            .and_then(|()| w.u32(self.det_p99_us))
+            .and_then(|()| w.u32(self.det_max_us))
+            .and_then(|()| w.u32(self.loop_avg_us))
+            .and_then(|()| w.u32(self.loop_p99_us))
+            .and_then(|()| w.u32(self.loop_max_us))
+            .and_then(|()| w.i16(self.temp_dc))
+            .and_then(|()| w.u8(self.xip_bus_mode as u8))
+            .and_then(|()| w.u8(0))
+            .and_then(|()| w.u16(self.xip_mhz))
+            .and_then(|()| w.u16(0))
+            .and_then(|()| w.u32(self.crc_err_count))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(VisionHealthError::BufferTooSmall)
     }
 
     /// Decodes and validates a `"VH"` v1 frame (`56 B`) from `src`.
@@ -251,35 +253,55 @@ impl VisionHealthFrame {
         if src.len() != VISION_HEALTH_LEN {
             return Err(VisionHealthError::InvalidLength);
         }
-        if src[0..2] != VISION_HEALTH_MAGIC {
+        if !has_magic(src, VISION_HEALTH_MAGIC) {
             return Err(VisionHealthError::BadMagic);
         }
-        if src[2] != VISION_HEALTH_VERSION {
-            return Err(VisionHealthError::UnsupportedVersion(src[2]));
+        let ver = rd_u8(src, 2).ok_or(VisionHealthError::InvalidLength)?;
+        if ver != VISION_HEALTH_VERSION {
+            return Err(VisionHealthError::UnsupportedVersion(ver));
         }
-        let want_crc = u32::from_le_bytes([src[52], src[53], src[54], src[55]]);
-        if crc32c(&src[..52]) != want_crc {
+        if !verify_crc32c(src, 52) {
             return Err(VisionHealthError::BadCrc);
         }
-        if src[43] != 0 || src[46] != 0 || src[47] != 0 {
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
+        let flags = r.u8().ok_or(VisionHealthError::InvalidLength)?;
+        let node_id = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let frame_seq = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let fps_x10 = r.u16().ok_or(VisionHealthError::InvalidLength)?;
+        let cpu_permille = r.u16().ok_or(VisionHealthError::InvalidLength)?;
+        let det_avg_us = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let det_p99_us = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let det_max_us = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let loop_avg_us = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let loop_p99_us = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let loop_max_us = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let temp_dc = r.i16().ok_or(VisionHealthError::InvalidLength)?;
+        let xip_bus_mode = XipBusMode::from_u8(r.u8().ok_or(VisionHealthError::InvalidLength)?)?;
+        if r.u8().ok_or(VisionHealthError::InvalidLength)? != 0 {
             return Err(VisionHealthError::NonZeroReserved);
         }
+        let xip_mhz = r.u16().ok_or(VisionHealthError::InvalidLength)?;
+        if r.u16().ok_or(VisionHealthError::InvalidLength)? != 0 {
+            return Err(VisionHealthError::NonZeroReserved);
+        }
+        let crc_err_count = r.u32().ok_or(VisionHealthError::InvalidLength)?;
         let frame = Self {
-            node_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            frame_seq: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            fps_x10: u16::from_le_bytes([src[12], src[13]]),
-            cpu_permille: u16::from_le_bytes([src[14], src[15]]),
-            det_avg_us: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
-            det_p99_us: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            det_max_us: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            loop_avg_us: u32::from_le_bytes([src[28], src[29], src[30], src[31]]),
-            loop_p99_us: u32::from_le_bytes([src[32], src[33], src[34], src[35]]),
-            loop_max_us: u32::from_le_bytes([src[36], src[37], src[38], src[39]]),
-            temp_dc: i16::from_le_bytes([src[40], src[41]]),
-            xip_bus_mode: XipBusMode::from_u8(src[42])?,
-            xip_mhz: u16::from_le_bytes([src[44], src[45]]),
-            crc_err_count: u32::from_le_bytes([src[48], src[49], src[50], src[51]]),
-            flags: src[3],
+            node_id,
+            frame_seq,
+            fps_x10,
+            cpu_permille,
+            det_avg_us,
+            det_p99_us,
+            det_max_us,
+            loop_avg_us,
+            loop_p99_us,
+            loop_max_us,
+            temp_dc,
+            xip_bus_mode,
+            xip_mhz,
+            crc_err_count,
+            flags,
         };
         frame.validate()?;
         Ok(frame)
@@ -359,23 +381,23 @@ impl VisionHealthRollupFrame {
         if dst.len() < VISION_HEALTH_ROLLUP_LEN {
             return Err(VisionHealthError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&VISION_HEALTH_ROLLUP_MAGIC);
-        dst[2] = VISION_HEALTH_VERSION;
-        dst[3] = self.flags;
-        dst[4..8].copy_from_slice(&self.aggregator_id.to_le_bytes());
-        dst[8..10].copy_from_slice(&self.total_nodes.to_le_bytes());
-        dst[10..12].copy_from_slice(&self.nominal_nodes.to_le_bytes());
-        dst[12..14].copy_from_slice(&self.degraded_nodes.to_le_bytes());
-        dst[14..16].copy_from_slice(&self.faulted_nodes.to_le_bytes());
-        dst[16..18].copy_from_slice(&self.stale_nodes.to_le_bytes());
-        dst[18..20].copy_from_slice(&0_u16.to_le_bytes());
-        dst[20..24].copy_from_slice(&self.worst_node_id.to_le_bytes());
-        dst[24..28].copy_from_slice(&self.worst_loop_max_us.to_le_bytes());
-        dst[28..32].copy_from_slice(&self.worst_det_max_us.to_le_bytes());
-        dst[32..36].copy_from_slice(&self.fleet_crc_err_total.to_le_bytes());
-        let crc = crc32c(&dst[..36]);
-        dst[36..40].copy_from_slice(&crc.to_le_bytes());
-        Ok(VISION_HEALTH_ROLLUP_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&VISION_HEALTH_ROLLUP_MAGIC)
+            .and_then(|()| w.u8(VISION_HEALTH_VERSION))
+            .and_then(|()| w.u8(self.flags))
+            .and_then(|()| w.u32(self.aggregator_id))
+            .and_then(|()| w.u16(self.total_nodes))
+            .and_then(|()| w.u16(self.nominal_nodes))
+            .and_then(|()| w.u16(self.degraded_nodes))
+            .and_then(|()| w.u16(self.faulted_nodes))
+            .and_then(|()| w.u16(self.stale_nodes))
+            .and_then(|()| w.u16(0))
+            .and_then(|()| w.u32(self.worst_node_id))
+            .and_then(|()| w.u32(self.worst_loop_max_us))
+            .and_then(|()| w.u32(self.worst_det_max_us))
+            .and_then(|()| w.u32(self.fleet_crc_err_total))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(VisionHealthError::BufferTooSmall)
     }
 
     /// Decodes and validates a `"VR"` v1 rollup frame (`40 B`) from `src`.
@@ -387,31 +409,40 @@ impl VisionHealthRollupFrame {
         if src.len() != VISION_HEALTH_ROLLUP_LEN {
             return Err(VisionHealthError::InvalidLength);
         }
-        if src[0..2] != VISION_HEALTH_ROLLUP_MAGIC {
+        if !has_magic(src, VISION_HEALTH_ROLLUP_MAGIC) {
             return Err(VisionHealthError::BadMagic);
         }
-        if src[2] != VISION_HEALTH_VERSION {
-            return Err(VisionHealthError::UnsupportedVersion(src[2]));
+        let ver = rd_u8(src, 2).ok_or(VisionHealthError::InvalidLength)?;
+        if ver != VISION_HEALTH_VERSION {
+            return Err(VisionHealthError::UnsupportedVersion(ver));
         }
-        let want_crc = u32::from_le_bytes([src[36], src[37], src[38], src[39]]);
-        if crc32c(&src[..36]) != want_crc {
+        if !verify_crc32c(src, 36) {
             return Err(VisionHealthError::BadCrc);
         }
-        if src[18] != 0 || src[19] != 0 {
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
+        let flags = r.u8().ok_or(VisionHealthError::InvalidLength)?;
+        let aggregator_id = r.u32().ok_or(VisionHealthError::InvalidLength)?;
+        let total_nodes = r.u16().ok_or(VisionHealthError::InvalidLength)?;
+        let nominal_nodes = r.u16().ok_or(VisionHealthError::InvalidLength)?;
+        let degraded_nodes = r.u16().ok_or(VisionHealthError::InvalidLength)?;
+        let faulted_nodes = r.u16().ok_or(VisionHealthError::InvalidLength)?;
+        let stale_nodes = r.u16().ok_or(VisionHealthError::InvalidLength)?;
+        if r.u16().ok_or(VisionHealthError::InvalidLength)? != 0 {
             return Err(VisionHealthError::NonZeroReserved);
         }
         let frame = Self {
-            aggregator_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            total_nodes: u16::from_le_bytes([src[8], src[9]]),
-            nominal_nodes: u16::from_le_bytes([src[10], src[11]]),
-            degraded_nodes: u16::from_le_bytes([src[12], src[13]]),
-            faulted_nodes: u16::from_le_bytes([src[14], src[15]]),
-            stale_nodes: u16::from_le_bytes([src[16], src[17]]),
-            worst_node_id: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
-            worst_loop_max_us: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            worst_det_max_us: u32::from_le_bytes([src[28], src[29], src[30], src[31]]),
-            fleet_crc_err_total: u32::from_le_bytes([src[32], src[33], src[34], src[35]]),
-            flags: src[3],
+            aggregator_id,
+            total_nodes,
+            nominal_nodes,
+            degraded_nodes,
+            faulted_nodes,
+            stale_nodes,
+            worst_node_id: r.u32().ok_or(VisionHealthError::InvalidLength)?,
+            worst_loop_max_us: r.u32().ok_or(VisionHealthError::InvalidLength)?,
+            worst_det_max_us: r.u32().ok_or(VisionHealthError::InvalidLength)?,
+            fleet_crc_err_total: r.u32().ok_or(VisionHealthError::InvalidLength)?,
+            flags,
         };
         frame.validate()?;
         Ok(frame)

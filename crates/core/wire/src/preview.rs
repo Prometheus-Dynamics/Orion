@@ -24,6 +24,7 @@
 //! [end-4..end]           chunk_crc32c = u32 LE covering [0..end-4]
 //! ```
 
+use crate::codec_io::{WireReader, WireWriter, has_magic, rd_u8, verify_crc32c};
 use crate::crc32c;
 
 /// Magic bytes starting every encoded [`PreviewChunkFrame`]: `"PC"`.
@@ -230,25 +231,24 @@ impl<'a> PreviewChunkFrame<'a> {
             return Err(PreviewError::BufferTooSmall);
         }
         let h = &self.header;
-        dst[0..2].copy_from_slice(&PREVIEW_CHUNK_MAGIC);
-        dst[2] = PREVIEW_CHUNK_VERSION;
-        dst[3] = h.codec as u8;
-        dst[4..8].copy_from_slice(&h.node_id.to_le_bytes());
-        dst[8..12].copy_from_slice(&h.frame_seq.to_le_bytes());
-        dst[12..20].copy_from_slice(&h.timestamp_us.to_le_bytes());
-        dst[20..22].copy_from_slice(&h.width.to_le_bytes());
-        dst[22..24].copy_from_slice(&h.height.to_le_bytes());
-        dst[24..26].copy_from_slice(&h.total_bytes.to_le_bytes());
-        dst[26..28].copy_from_slice(&h.chunk_offset.to_le_bytes());
-        dst[28..30].copy_from_slice(&h.chunk_len.to_le_bytes());
-        dst[30] = h.chunk_idx;
-        dst[31] = h.chunk_count;
-        dst[32..36].copy_from_slice(&h.frame_crc32c.to_le_bytes());
-        let body_end = PREVIEW_CHUNK_HEADER_LEN + self.payload.len();
-        dst[PREVIEW_CHUNK_HEADER_LEN..body_end].copy_from_slice(self.payload);
-        let crc = crc32c(&dst[..body_end]);
-        dst[body_end..total].copy_from_slice(&crc.to_le_bytes());
-        Ok(total)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&PREVIEW_CHUNK_MAGIC)
+            .and_then(|()| w.u8(PREVIEW_CHUNK_VERSION))
+            .and_then(|()| w.u8(h.codec as u8))
+            .and_then(|()| w.u32(h.node_id))
+            .and_then(|()| w.u32(h.frame_seq))
+            .and_then(|()| w.u64(h.timestamp_us))
+            .and_then(|()| w.u16(h.width))
+            .and_then(|()| w.u16(h.height))
+            .and_then(|()| w.u16(h.total_bytes))
+            .and_then(|()| w.u16(h.chunk_offset))
+            .and_then(|()| w.u16(h.chunk_len))
+            .and_then(|()| w.u8(h.chunk_idx))
+            .and_then(|()| w.u8(h.chunk_count))
+            .and_then(|()| w.u32(h.frame_crc32c))
+            .and_then(|()| w.bytes(self.payload))
+            .and_then(|()| w.finish_crc32c())
+            .ok_or(PreviewError::BufferTooSmall)
     }
 
     /// Decodes and validates one `"PC"` v1 chunk from `src` (fail-closed).
@@ -260,28 +260,28 @@ impl<'a> PreviewChunkFrame<'a> {
         if src.len() < PREVIEW_CHUNK_HEADER_LEN + PREVIEW_CHUNK_CRC_LEN + 1 {
             return Err(PreviewError::Truncated);
         }
-        if src[0..2] != PREVIEW_CHUNK_MAGIC {
+        if !has_magic(src, PREVIEW_CHUNK_MAGIC) {
             return Err(PreviewError::BadMagic);
         }
-        if src[2] != PREVIEW_CHUNK_VERSION {
+        if rd_u8(src, 2) != Some(PREVIEW_CHUNK_VERSION) {
             return Err(PreviewError::UnsupportedVersion);
         }
-        let codec = PreviewCodec::from_u8(src[3])?;
+        let mut r = WireReader::new(src);
+        let _ = r.array::<3>();
+        let codec = PreviewCodec::from_u8(r.u8().ok_or(PreviewError::Truncated)?)?;
         let header = PreviewChunkHeader {
-            node_id: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            frame_seq: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            timestamp_us: u64::from_le_bytes([
-                src[12], src[13], src[14], src[15], src[16], src[17], src[18], src[19],
-            ]),
+            node_id: r.u32().ok_or(PreviewError::Truncated)?,
+            frame_seq: r.u32().ok_or(PreviewError::Truncated)?,
+            timestamp_us: r.u64().ok_or(PreviewError::Truncated)?,
             codec,
-            width: u16::from_le_bytes([src[20], src[21]]),
-            height: u16::from_le_bytes([src[22], src[23]]),
-            total_bytes: u16::from_le_bytes([src[24], src[25]]),
-            chunk_offset: u16::from_le_bytes([src[26], src[27]]),
-            chunk_len: u16::from_le_bytes([src[28], src[29]]),
-            chunk_idx: src[30],
-            chunk_count: src[31],
-            frame_crc32c: u32::from_le_bytes([src[32], src[33], src[34], src[35]]),
+            width: r.u16().ok_or(PreviewError::Truncated)?,
+            height: r.u16().ok_or(PreviewError::Truncated)?,
+            total_bytes: r.u16().ok_or(PreviewError::Truncated)?,
+            chunk_offset: r.u16().ok_or(PreviewError::Truncated)?,
+            chunk_len: r.u16().ok_or(PreviewError::Truncated)?,
+            chunk_idx: r.u8().ok_or(PreviewError::Truncated)?,
+            chunk_count: r.u8().ok_or(PreviewError::Truncated)?,
+            frame_crc32c: r.u32().ok_or(PreviewError::Truncated)?,
         };
         header.validate()?;
 
@@ -293,19 +293,13 @@ impl<'a> PreviewChunkFrame<'a> {
             return Err(PreviewError::TrailingBytes);
         }
         let body_end = expected - PREVIEW_CHUNK_CRC_LEN;
-        let want_crc = u32::from_le_bytes([
-            src[body_end],
-            src[body_end + 1],
-            src[body_end + 2],
-            src[body_end + 3],
-        ]);
-        if crc32c(&src[..body_end]) != want_crc {
+        if !verify_crc32c(src, body_end) {
             return Err(PreviewError::BadChunkCrc);
         }
-        Ok(Self {
-            header,
-            payload: &src[PREVIEW_CHUNK_HEADER_LEN..body_end],
-        })
+        let payload = src
+            .get(PREVIEW_CHUNK_HEADER_LEN..body_end)
+            .ok_or(PreviewError::Truncated)?;
+        Ok(Self { header, payload })
     }
 }
 
@@ -394,6 +388,7 @@ impl<'a> Iterator for PreviewChunker<'a> {
         } else {
             self.max_chunk_bytes
         };
+        let payload = self.data.get(self.next_offset..self.next_offset + len)?;
         let chunk = PreviewChunkFrame {
             header: PreviewChunkHeader {
                 node_id: self.node_id,
@@ -409,7 +404,7 @@ impl<'a> Iterator for PreviewChunker<'a> {
                 chunk_count: self.chunk_count,
                 frame_crc32c: self.frame_crc32c,
             },
-            payload: &self.data[self.next_offset..self.next_offset + len],
+            payload,
         };
         self.next_idx += 1;
         self.next_offset += len;
@@ -623,7 +618,9 @@ impl<const MAX_BYTES: usize> PreviewReassembler<MAX_BYTES> {
             });
         }
 
-        let act = self.active.as_mut().expect("active frame initialized");
+        let Some(act) = self.active.as_mut() else {
+            return Err(PreviewError::InvalidHeader);
+        };
         let bit = 1_u64 << h.chunk_idx;
         if (act.rx_mask & bit) != 0 {
             self.stats.dup_chunks = self.stats.dup_chunks.wrapping_add(1);
@@ -631,8 +628,11 @@ impl<const MAX_BYTES: usize> PreviewReassembler<MAX_BYTES> {
         }
 
         let start = usize::from(h.chunk_offset);
-        let end = start + chunk.payload.len();
-        self.buf[start..end].copy_from_slice(chunk.payload);
+        let end = start.saturating_add(chunk.payload.len());
+        let Some(dst) = self.buf.get_mut(start..end) else {
+            return Err(PreviewError::FrameTooLarge);
+        };
+        dst.copy_from_slice(chunk.payload);
         act.rx_mask |= bit;
         act.bytes_written += chunk.payload.len();
         self.stats.chunks_ok = self.stats.chunks_ok.wrapping_add(1);
@@ -644,8 +644,10 @@ impl<const MAX_BYTES: usize> PreviewReassembler<MAX_BYTES> {
         let completed = *act;
         self.active = None;
         let total = usize::from(completed.total_bytes);
-        if completed.bytes_written != total || crc32c(&self.buf[..total]) != completed.frame_crc32c
-        {
+        let Some(whole) = self.buf.get(..total) else {
+            return Err(PreviewError::FrameTooLarge);
+        };
+        if completed.bytes_written != total || crc32c(whole) != completed.frame_crc32c {
             self.stats.bad_crc_frames = self.stats.bad_crc_frames.wrapping_add(1);
             return Err(PreviewError::BadFrameCrc);
         }
@@ -660,7 +662,7 @@ impl<const MAX_BYTES: usize> PreviewReassembler<MAX_BYTES> {
             width: completed.width,
             height: completed.height,
             frame_crc32c: completed.frame_crc32c,
-            bytes: &self.buf[..total],
+            bytes: whole,
         }))
     }
 }

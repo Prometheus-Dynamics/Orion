@@ -3,7 +3,9 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
-use crate::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_array, rd_i16, rd_u8, rd_u16, rd_u32, verify_crc32c,
+};
 
 /// Magic bytes for `"AL"` v1 peer diagnostic alert & crash-breadcrumb reports.
 pub const DIAG_ALERT_MAGIC: [u8; 2] = *b"AL";
@@ -271,23 +273,32 @@ impl DiagAlertReportFrame {
         if out.len() < DIAG_ALERT_LEN {
             return Err(DiagAlertError::BufferTooSmall);
         }
-        out[0..2].copy_from_slice(&DIAG_ALERT_MAGIC);
-        out[2] = DIAG_ALERT_VERSION;
-        out[3] = self.highest_severity as u8;
-        out[4..8].copy_from_slice(&self.peer_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.epoch.to_le_bytes());
-        out[12..16].copy_from_slice(&self.seq.to_le_bytes());
-        out[16..20].copy_from_slice(&self.alert_bitmask.to_le_bytes());
-        out[20..22].copy_from_slice(&self.camera_fault_mask.to_le_bytes());
-        out[22..24].copy_from_slice(&self.temp_c_x10.to_le_bytes());
-        out[24..28].copy_from_slice(&self.last_crash_seq.to_le_bytes());
-        out[28] = self.last_crash_kind;
-        out[29..32].copy_from_slice(&[0_u8; 3]);
-        out[32..36].copy_from_slice(&self.hung_task_mask.to_le_bytes());
-        out[36..40].copy_from_slice(&self.uptime_ms.to_le_bytes());
-        let crc = crc32c(&out[..40]);
-        out[40..44].copy_from_slice(&crc.to_le_bytes());
-        Ok(DIAG_ALERT_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&DIAG_ALERT_MAGIC)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u8(DIAG_ALERT_VERSION)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u8(self.highest_severity as u8)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.peer_id).ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.epoch).ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.alert_bitmask)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u16(self.camera_fault_mask)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.i16(self.temp_c_x10)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.last_crash_seq)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u8(self.last_crash_kind)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.bytes(&[0_u8; 3]).ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.hung_task_mask)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.uptime_ms)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(DiagAlertError::BufferTooSmall)
     }
 
     /// Decodes a `44`-byte `"AL"` v1 frame fail-closed.
@@ -299,32 +310,33 @@ impl DiagAlertReportFrame {
         if bytes.len() != DIAG_ALERT_LEN {
             return Err(DiagAlertError::InvalidLength);
         }
-        if bytes[0..2] != DIAG_ALERT_MAGIC {
+        if !has_magic(bytes, DIAG_ALERT_MAGIC) {
             return Err(DiagAlertError::BadMagic);
         }
-        if bytes[2] != DIAG_ALERT_VERSION {
-            return Err(DiagAlertError::UnsupportedVersion(bytes[2]));
+        let ver = rd_u8(bytes, 2).ok_or(DiagAlertError::InvalidLength)?;
+        if ver != DIAG_ALERT_VERSION {
+            return Err(DiagAlertError::UnsupportedVersion(ver));
         }
-        let expected = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
-        if crc32c(&bytes[..40]) != expected {
+        if !verify_crc32c(bytes, 40) {
             return Err(DiagAlertError::BadCrc);
         }
-        if bytes[29..32] != [0, 0, 0] {
+        if rd_array::<3>(bytes, 29) != Some([0, 0, 0]) {
             return Err(DiagAlertError::NonZeroReserved);
         }
-        let highest_severity = AlertSeverity::from_u8(bytes[3])?;
+        let highest_severity =
+            AlertSeverity::from_u8(rd_u8(bytes, 3).ok_or(DiagAlertError::InvalidLength)?)?;
         let frame = Self {
-            peer_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            epoch: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            seq: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            peer_id: rd_u32(bytes, 4).ok_or(DiagAlertError::InvalidLength)?,
+            epoch: rd_u32(bytes, 8).ok_or(DiagAlertError::InvalidLength)?,
+            seq: rd_u32(bytes, 12).ok_or(DiagAlertError::InvalidLength)?,
             highest_severity,
-            alert_bitmask: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            camera_fault_mask: u16::from_le_bytes([bytes[20], bytes[21]]),
-            temp_c_x10: i16::from_le_bytes([bytes[22], bytes[23]]),
-            last_crash_seq: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
-            last_crash_kind: bytes[28],
-            hung_task_mask: u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]),
-            uptime_ms: u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
+            alert_bitmask: rd_u32(bytes, 16).ok_or(DiagAlertError::InvalidLength)?,
+            camera_fault_mask: rd_u16(bytes, 20).ok_or(DiagAlertError::InvalidLength)?,
+            temp_c_x10: rd_i16(bytes, 22).ok_or(DiagAlertError::InvalidLength)?,
+            last_crash_seq: rd_u32(bytes, 24).ok_or(DiagAlertError::InvalidLength)?,
+            last_crash_kind: rd_u8(bytes, 28).ok_or(DiagAlertError::InvalidLength)?,
+            hung_task_mask: rd_u32(bytes, 32).ok_or(DiagAlertError::InvalidLength)?,
+            uptime_ms: rd_u32(bytes, 36).ok_or(DiagAlertError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -380,18 +392,24 @@ impl DiagAlertAckFrame {
         if out.len() < DIAG_ALERT_ACK_LEN {
             return Err(DiagAlertError::BufferTooSmall);
         }
-        out[0..2].copy_from_slice(&DIAG_ALERT_ACK_MAGIC);
-        out[2] = DIAG_ALERT_VERSION;
-        out[3] = self.fleet_worst_severity as u8;
-        out[4..8].copy_from_slice(&self.coordinator_peer_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.target_peer_id.to_le_bytes());
-        out[12..16].copy_from_slice(&self.epoch.to_le_bytes());
-        out[16..20].copy_from_slice(&self.ack_seq.to_le_bytes());
-        out[20..22].copy_from_slice(&self.degraded_peer_mask.to_le_bytes());
-        out[22..24].copy_from_slice(&self.action_flags.to_le_bytes());
-        let crc = crc32c(&out[..24]);
-        out[24..28].copy_from_slice(&crc.to_le_bytes());
-        Ok(DIAG_ALERT_ACK_LEN)
+        let mut w = WireWriter::new(out);
+        w.bytes(&DIAG_ALERT_ACK_MAGIC)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u8(DIAG_ALERT_VERSION)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u8(self.fleet_worst_severity as u8)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.coordinator_peer_id)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.target_peer_id)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.epoch).ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u32(self.ack_seq).ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u16(self.degraded_peer_mask)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.u16(self.action_flags)
+            .ok_or(DiagAlertError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(DiagAlertError::BufferTooSmall)
     }
 
     /// Decodes a `28`-byte `"AA"` v1 frame fail-closed.
@@ -403,25 +421,26 @@ impl DiagAlertAckFrame {
         if bytes.len() != DIAG_ALERT_ACK_LEN {
             return Err(DiagAlertError::InvalidLength);
         }
-        if bytes[0..2] != DIAG_ALERT_ACK_MAGIC {
+        if !has_magic(bytes, DIAG_ALERT_ACK_MAGIC) {
             return Err(DiagAlertError::BadMagic);
         }
-        if bytes[2] != DIAG_ALERT_VERSION {
-            return Err(DiagAlertError::UnsupportedVersion(bytes[2]));
+        let ver = rd_u8(bytes, 2).ok_or(DiagAlertError::InvalidLength)?;
+        if ver != DIAG_ALERT_VERSION {
+            return Err(DiagAlertError::UnsupportedVersion(ver));
         }
-        let expected = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-        if crc32c(&bytes[..24]) != expected {
+        if !verify_crc32c(bytes, 24) {
             return Err(DiagAlertError::BadCrc);
         }
-        let fleet_worst_severity = AlertSeverity::from_u8(bytes[3])?;
+        let fleet_worst_severity =
+            AlertSeverity::from_u8(rd_u8(bytes, 3).ok_or(DiagAlertError::InvalidLength)?)?;
         let frame = Self {
-            coordinator_peer_id: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            target_peer_id: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            epoch: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            ack_seq: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            coordinator_peer_id: rd_u32(bytes, 4).ok_or(DiagAlertError::InvalidLength)?,
+            target_peer_id: rd_u32(bytes, 8).ok_or(DiagAlertError::InvalidLength)?,
+            epoch: rd_u32(bytes, 12).ok_or(DiagAlertError::InvalidLength)?,
+            ack_seq: rd_u32(bytes, 16).ok_or(DiagAlertError::InvalidLength)?,
             fleet_worst_severity,
-            degraded_peer_mask: u16::from_le_bytes([bytes[20], bytes[21]]),
-            action_flags: u16::from_le_bytes([bytes[22], bytes[23]]),
+            degraded_peer_mask: rd_u16(bytes, 20).ok_or(DiagAlertError::InvalidLength)?,
+            action_flags: rd_u16(bytes, 22).ok_or(DiagAlertError::InvalidLength)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -431,6 +450,7 @@ impl DiagAlertAckFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crc32c;
 
     #[test]
     fn diag_alert_report_and_ack_round_trip_and_reject_tamper_and_bad_bounds() {

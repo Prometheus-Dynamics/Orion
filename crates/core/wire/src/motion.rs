@@ -8,7 +8,9 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
-use crate::crc::crc32c;
+use crate::codec_io::{
+    WireWriter, has_magic, rd_i16, rd_i32, rd_u8, rd_u16, rd_u32, rd_u64, verify_crc32c,
+};
 
 /// Wire magic bytes for [`ImuOdometryFrame`].
 pub const IMU_ODOM_MAGIC: [u8; 2] = *b"IM";
@@ -79,56 +81,6 @@ pub enum MotionError {
 }
 
 #[inline]
-fn put_u16(dst: &mut [u8], off: usize, v: u16) {
-    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_i16(dst: &mut [u8], off: usize, v: i16) {
-    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u32(dst: &mut [u8], off: usize, v: u32) {
-    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_i32(dst: &mut [u8], off: usize, v: i32) {
-    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn put_u64(dst: &mut [u8], off: usize, v: u64) {
-    dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-#[inline]
-fn get_u16(src: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([src[off], src[off + 1]])
-}
-#[inline]
-fn get_i16(src: &[u8], off: usize) -> i16 {
-    i16::from_le_bytes([src[off], src[off + 1]])
-}
-#[inline]
-fn get_u32(src: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-#[inline]
-fn get_i32(src: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-#[inline]
-fn get_u64(src: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        src[off],
-        src[off + 1],
-        src[off + 2],
-        src[off + 3],
-        src[off + 4],
-        src[off + 5],
-        src[off + 6],
-        src[off + 7],
-    ])
-}
-
-#[inline]
 const fn angle_ok(v: i16) -> bool {
     v >= -MOTION_MAX_ANGLE_CDEG && v <= MOTION_MAX_ANGLE_CDEG
 }
@@ -193,26 +145,29 @@ impl ImuOdometryFrame {
         if dst.len() < IMU_ODOM_LEN {
             return Err(MotionError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&IMU_ODOM_MAGIC);
-        dst[2] = IMU_ODOM_VERSION;
-        dst[3] = 0;
-        put_u16(dst, 4, self.sensor_id);
-        put_u16(dst, 6, self.flags);
-        put_u32(dst, 8, self.seq);
-        put_u64(dst, 12, self.capture_ts_us);
-        put_i16(dst, 20, self.accel_mg[0]);
-        put_i16(dst, 22, self.accel_mg[1]);
-        put_i16(dst, 24, self.accel_mg[2]);
-        put_i32(dst, 26, self.gyro_mdps[0]);
-        put_i32(dst, 30, self.gyro_mdps[1]);
-        put_i32(dst, 34, self.gyro_mdps[2]);
-        put_i16(dst, 38, self.roll_cdeg);
-        put_i16(dst, 40, self.pitch_cdeg);
-        put_i16(dst, 42, self.yaw_cdeg);
-        put_i16(dst, 44, self.temp_cdeg);
-        let crc = crc32c(&dst[..46]);
-        put_u32(dst, 46, crc);
-        Ok(IMU_ODOM_LEN)
+        let [ax, ay, az] = self.accel_mg;
+        let [gx, gy, gz] = self.gyro_mdps;
+        let mut w = WireWriter::new(dst);
+        w.bytes(&IMU_ODOM_MAGIC)
+            .ok_or(MotionError::BufferTooSmall)?;
+        w.u8(IMU_ODOM_VERSION).ok_or(MotionError::BufferTooSmall)?;
+        w.u8(0).ok_or(MotionError::BufferTooSmall)?;
+        w.u16(self.sensor_id).ok_or(MotionError::BufferTooSmall)?;
+        w.u16(self.flags).ok_or(MotionError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(MotionError::BufferTooSmall)?;
+        w.u64(self.capture_ts_us)
+            .ok_or(MotionError::BufferTooSmall)?;
+        w.i16(ax).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(ay).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(az).ok_or(MotionError::BufferTooSmall)?;
+        w.i32(gx).ok_or(MotionError::BufferTooSmall)?;
+        w.i32(gy).ok_or(MotionError::BufferTooSmall)?;
+        w.i32(gz).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(self.roll_cdeg).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(self.pitch_cdeg).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(self.yaw_cdeg).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(self.temp_cdeg).ok_or(MotionError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(MotionError::BufferTooSmall)
     }
 
     /// Decodes and validates an [`ImuOdometryFrame`] from `src`, verifying trailing CRC-32C.
@@ -227,29 +182,37 @@ impl ImuOdometryFrame {
         if src.len() > IMU_ODOM_LEN {
             return Err(MotionError::TrailingBytes);
         }
-        if src[0..2] != IMU_ODOM_MAGIC {
+        if !has_magic(src, IMU_ODOM_MAGIC) {
             return Err(MotionError::BadMagic);
         }
-        if src[2] != IMU_ODOM_VERSION {
+        if rd_u8(src, 2) != Some(IMU_ODOM_VERSION) {
             return Err(MotionError::UnsupportedVersion);
         }
-        if src[3] != 0 {
+        if rd_u8(src, 3) != Some(0) {
             return Err(MotionError::InvalidField);
         }
-        if crc32c(&src[..46]) != get_u32(src, 46) {
+        if !verify_crc32c(src, 46) {
             return Err(MotionError::BadCrc);
         }
         let frame = Self {
-            seq: get_u32(src, 8),
-            capture_ts_us: get_u64(src, 12),
-            sensor_id: get_u16(src, 4),
-            accel_mg: [get_i16(src, 20), get_i16(src, 22), get_i16(src, 24)],
-            gyro_mdps: [get_i32(src, 26), get_i32(src, 30), get_i32(src, 34)],
-            roll_cdeg: get_i16(src, 38),
-            pitch_cdeg: get_i16(src, 40),
-            yaw_cdeg: get_i16(src, 42),
-            temp_cdeg: get_i16(src, 44),
-            flags: get_u16(src, 6),
+            seq: rd_u32(src, 8).ok_or(MotionError::Truncated)?,
+            capture_ts_us: rd_u64(src, 12).ok_or(MotionError::Truncated)?,
+            sensor_id: rd_u16(src, 4).ok_or(MotionError::Truncated)?,
+            accel_mg: [
+                rd_i16(src, 20).ok_or(MotionError::Truncated)?,
+                rd_i16(src, 22).ok_or(MotionError::Truncated)?,
+                rd_i16(src, 24).ok_or(MotionError::Truncated)?,
+            ],
+            gyro_mdps: [
+                rd_i32(src, 26).ok_or(MotionError::Truncated)?,
+                rd_i32(src, 30).ok_or(MotionError::Truncated)?,
+                rd_i32(src, 34).ok_or(MotionError::Truncated)?,
+            ],
+            roll_cdeg: rd_i16(src, 38).ok_or(MotionError::Truncated)?,
+            pitch_cdeg: rd_i16(src, 40).ok_or(MotionError::Truncated)?,
+            yaw_cdeg: rd_i16(src, 42).ok_or(MotionError::Truncated)?,
+            temp_cdeg: rd_i16(src, 44).ok_or(MotionError::Truncated)?,
+            flags: rd_u16(src, 6).ok_or(MotionError::Truncated)?,
         };
         frame.validate()?;
         Ok(frame)
@@ -330,21 +293,23 @@ impl DriveTwistCommand {
         if dst.len() < DRIVE_TWIST_LEN {
             return Err(MotionError::BufferTooSmall);
         }
-        dst[0..2].copy_from_slice(&DRIVE_TWIST_MAGIC);
-        dst[2] = DRIVE_TWIST_VERSION;
-        dst[3] = self.source_id;
-        dst[4] = self.priority;
-        dst[5] = 0;
-        put_u16(dst, 6, self.ttl_ms);
-        put_u16(dst, 8, self.flags);
-        put_i16(dst, 10, self.vx_mm_s);
-        put_i16(dst, 12, self.vy_mm_s);
-        put_i16(dst, 14, self.omega_cdeg_s);
-        put_u32(dst, 16, self.seq);
-        put_u64(dst, 20, self.ts_us);
-        let crc = crc32c(&dst[..28]);
-        put_u32(dst, 28, crc);
-        Ok(DRIVE_TWIST_LEN)
+        let mut w = WireWriter::new(dst);
+        w.bytes(&DRIVE_TWIST_MAGIC)
+            .ok_or(MotionError::BufferTooSmall)?;
+        w.u8(DRIVE_TWIST_VERSION)
+            .ok_or(MotionError::BufferTooSmall)?;
+        w.u8(self.source_id).ok_or(MotionError::BufferTooSmall)?;
+        w.u8(self.priority).ok_or(MotionError::BufferTooSmall)?;
+        w.u8(0).ok_or(MotionError::BufferTooSmall)?;
+        w.u16(self.ttl_ms).ok_or(MotionError::BufferTooSmall)?;
+        w.u16(self.flags).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(self.vx_mm_s).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(self.vy_mm_s).ok_or(MotionError::BufferTooSmall)?;
+        w.i16(self.omega_cdeg_s)
+            .ok_or(MotionError::BufferTooSmall)?;
+        w.u32(self.seq).ok_or(MotionError::BufferTooSmall)?;
+        w.u64(self.ts_us).ok_or(MotionError::BufferTooSmall)?;
+        w.finish_crc32c().ok_or(MotionError::BufferTooSmall)
     }
 
     /// Decodes and validates a [`DriveTwistCommand`] from `src`, verifying trailing CRC-32C.
@@ -359,28 +324,28 @@ impl DriveTwistCommand {
         if src.len() > DRIVE_TWIST_LEN {
             return Err(MotionError::TrailingBytes);
         }
-        if src[0..2] != DRIVE_TWIST_MAGIC {
+        if !has_magic(src, DRIVE_TWIST_MAGIC) {
             return Err(MotionError::BadMagic);
         }
-        if src[2] != DRIVE_TWIST_VERSION {
+        if rd_u8(src, 2) != Some(DRIVE_TWIST_VERSION) {
             return Err(MotionError::UnsupportedVersion);
         }
-        if src[5] != 0 {
+        if rd_u8(src, 5) != Some(0) {
             return Err(MotionError::InvalidField);
         }
-        if crc32c(&src[..28]) != get_u32(src, 28) {
+        if !verify_crc32c(src, 28) {
             return Err(MotionError::BadCrc);
         }
         let cmd = Self {
-            seq: get_u32(src, 16),
-            ts_us: get_u64(src, 20),
-            source_id: src[3],
-            priority: src[4],
-            ttl_ms: get_u16(src, 6),
-            vx_mm_s: get_i16(src, 10),
-            vy_mm_s: get_i16(src, 12),
-            omega_cdeg_s: get_i16(src, 14),
-            flags: get_u16(src, 8),
+            seq: rd_u32(src, 16).ok_or(MotionError::Truncated)?,
+            ts_us: rd_u64(src, 20).ok_or(MotionError::Truncated)?,
+            source_id: rd_u8(src, 3).ok_or(MotionError::Truncated)?,
+            priority: rd_u8(src, 4).ok_or(MotionError::Truncated)?,
+            ttl_ms: rd_u16(src, 6).ok_or(MotionError::Truncated)?,
+            vx_mm_s: rd_i16(src, 10).ok_or(MotionError::Truncated)?,
+            vy_mm_s: rd_i16(src, 12).ok_or(MotionError::Truncated)?,
+            omega_cdeg_s: rd_i16(src, 14).ok_or(MotionError::Truncated)?,
+            flags: rd_u16(src, 8).ok_or(MotionError::Truncated)?,
         };
         cmd.validate()?;
         Ok(cmd)

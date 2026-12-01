@@ -29,6 +29,8 @@
 //!
 //! Zero heap allocation, zero `unsafe`, zero floating-point, zero integer division.
 
+use crate::codec_io::{WireReader, WireWriter, has_magic, rd_slice, rd_u8, rd_u32, wr_u8};
+
 /// Exact encoded byte length of one [`EventRecord`].
 pub const EVENT_RECORD_LEN: usize = 20;
 
@@ -207,12 +209,13 @@ impl EventRecord {
         if dst.len() < EVENT_RECORD_LEN {
             return Err(EventError::BufferTooSmall);
         }
-        dst[0..4].copy_from_slice(&self.seq.to_le_bytes());
-        dst[4..12].copy_from_slice(&self.ts_us.to_le_bytes());
-        dst[12] = self.severity;
-        dst[13] = self.subsystem;
-        dst[14..16].copy_from_slice(&self.code.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.arg0.to_le_bytes());
+        let mut w = WireWriter::new(dst);
+        w.u32(self.seq).ok_or(EventError::BufferTooSmall)?;
+        w.u64(self.ts_us).ok_or(EventError::BufferTooSmall)?;
+        w.u8(self.severity).ok_or(EventError::BufferTooSmall)?;
+        w.u8(self.subsystem).ok_or(EventError::BufferTooSmall)?;
+        w.u16(self.code).ok_or(EventError::BufferTooSmall)?;
+        w.u32(self.arg0).ok_or(EventError::BufferTooSmall)?;
         Ok(EVENT_RECORD_LEN)
     }
 
@@ -237,18 +240,14 @@ impl EventRecord {
     ///
     /// [`EventError::Truncated`] or [`EventError::InvalidSeverity`].
     pub fn decode_prefix(src: &[u8]) -> Result<Self, EventError> {
-        if src.len() < EVENT_RECORD_LEN {
-            return Err(EventError::Truncated);
-        }
+        let mut r = WireReader::new(src);
         let rec = Self {
-            seq: u32::from_le_bytes([src[0], src[1], src[2], src[3]]),
-            ts_us: u64::from_le_bytes([
-                src[4], src[5], src[6], src[7], src[8], src[9], src[10], src[11],
-            ]),
-            severity: src[12],
-            subsystem: src[13],
-            code: u16::from_le_bytes([src[14], src[15]]),
-            arg0: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
+            seq: r.u32().ok_or(EventError::Truncated)?,
+            ts_us: r.u64().ok_or(EventError::Truncated)?,
+            severity: r.u8().ok_or(EventError::Truncated)?,
+            subsystem: r.u8().ok_or(EventError::Truncated)?,
+            code: r.u16().ok_or(EventError::Truncated)?,
+            arg0: r.u32().ok_or(EventError::Truncated)?,
         };
         rec.validate()?;
         Ok(rec)
@@ -272,10 +271,13 @@ impl<'a> EventBatchWriter<'a> {
         if buf.len() < EVENT_BATCH_HEADER_LEN {
             return Err(EventError::BufferTooSmall);
         }
-        buf[0..2].copy_from_slice(&EVENT_BATCH_MAGIC);
-        buf[2] = EVENT_BATCH_VERSION;
-        buf[3] = 0;
-        buf[4..8].copy_from_slice(&dropped_when_full.to_le_bytes());
+        let mut w = WireWriter::new(buf);
+        w.bytes(&EVENT_BATCH_MAGIC)
+            .ok_or(EventError::BufferTooSmall)?;
+        w.u8(EVENT_BATCH_VERSION)
+            .ok_or(EventError::BufferTooSmall)?;
+        w.u8(0).ok_or(EventError::BufferTooSmall)?;
+        w.u32(dropped_when_full).ok_or(EventError::BufferTooSmall)?;
         Ok(Self {
             buf,
             count: 0,
@@ -296,13 +298,14 @@ impl<'a> EventBatchWriter<'a> {
             .pos
             .checked_add(EVENT_RECORD_LEN)
             .ok_or(EventError::BufferTooSmall)?;
-        if end > self.buf.len() {
-            return Err(EventError::BufferTooSmall);
-        }
-        rec.encode(&mut self.buf[self.pos..end])?;
+        let dst = self
+            .buf
+            .get_mut(self.pos..end)
+            .ok_or(EventError::BufferTooSmall)?;
+        rec.encode(dst)?;
         self.pos = end;
         self.count += 1;
-        self.buf[3] = self.count;
+        wr_u8(self.buf, 3, self.count).ok_or(EventError::BufferTooSmall)?;
         Ok(())
     }
 
@@ -327,7 +330,7 @@ impl<'a> EventBatchWriter<'a> {
     /// Finishes the batch and returns the exact encoded byte slice.
     #[must_use]
     pub fn finish(self) -> &'a [u8] {
-        &self.buf[..self.pos]
+        self.buf.get(..self.pos).unwrap_or_default()
     }
 }
 
@@ -350,14 +353,14 @@ impl<'a> EventBatchReader<'a> {
         if bytes.len() < EVENT_BATCH_HEADER_LEN {
             return Err(EventError::Truncated);
         }
-        if bytes[0..2] != EVENT_BATCH_MAGIC {
+        if !has_magic(bytes, EVENT_BATCH_MAGIC) {
             return Err(EventError::BadMagic);
         }
-        if bytes[2] != EVENT_BATCH_VERSION {
+        if rd_u8(bytes, 2) != Some(EVENT_BATCH_VERSION) {
             return Err(EventError::UnsupportedVersion);
         }
-        let total_count = bytes[3];
-        let dropped_when_full = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let total_count = rd_u8(bytes, 3).ok_or(EventError::Truncated)?;
+        let dropped_when_full = rd_u32(bytes, 4).ok_or(EventError::Truncated)?;
         let expected = EVENT_BATCH_HEADER_LEN + (usize::from(total_count) * EVENT_RECORD_LEN);
         if bytes.len() < expected {
             return Err(EventError::Truncated);
@@ -365,10 +368,11 @@ impl<'a> EventBatchReader<'a> {
         if bytes.len() > expected {
             return Err(EventError::TrailingBytes);
         }
-        let records = &bytes[EVENT_BATCH_HEADER_LEN..expected];
+        let records =
+            rd_slice(bytes, EVENT_BATCH_HEADER_LEN, expected).ok_or(EventError::Truncated)?;
         let mut at = 0_usize;
         while at < records.len() {
-            if records[at + 12] > event_severity::MAX {
+            if rd_u8(records, at + 12).unwrap_or(u8::MAX) > event_severity::MAX {
                 return Err(EventError::InvalidSeverity);
             }
             at += EVENT_RECORD_LEN;
@@ -412,11 +416,8 @@ impl Iterator for EventBatchReader<'_> {
     type Item = EventRecord;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let end = self.offset + EVENT_RECORD_LEN;
-        if end > self.records.len() {
-            return None;
-        }
-        let rec = EventRecord::decode_prefix(&self.records[self.offset..end]).ok()?;
+        let end = self.offset.checked_add(EVENT_RECORD_LEN)?;
+        let rec = EventRecord::decode_prefix(self.records.get(self.offset..end)?).ok()?;
         self.offset = end;
         Some(rec)
     }
@@ -546,12 +547,16 @@ impl<const CAP: usize> EventRing<CAP> {
             return;
         }
         if self.len == CAP {
-            self.buf[self.head] = rec;
+            if let Some(slot) = self.buf.get_mut(self.head) {
+                *slot = rec;
+            }
             self.head = wrap_inc(self.head, CAP);
             self.dropped_when_full = self.dropped_when_full.wrapping_add(1);
         } else {
             let tail = wrap_add(self.head, self.len, CAP);
-            self.buf[tail] = rec;
+            if let Some(slot) = self.buf.get_mut(tail) {
+                *slot = rec;
+            }
             self.len += 1;
         }
     }
@@ -568,7 +573,7 @@ impl<const CAP: usize> EventRing<CAP> {
         if offset >= self.len || CAP == 0 {
             return None;
         }
-        Some(self.buf[wrap_add(self.head, offset, CAP)])
+        self.buf.get(wrap_add(self.head, offset, CAP)).copied()
     }
 
     /// Removes and returns the oldest buffered record.
@@ -576,7 +581,7 @@ impl<const CAP: usize> EventRing<CAP> {
         if self.len == 0 || CAP == 0 {
             return None;
         }
-        let rec = self.buf[self.head];
+        let rec = *self.buf.get(self.head)?;
         self.head = wrap_inc(self.head, CAP);
         self.len -= 1;
         Some(rec)
