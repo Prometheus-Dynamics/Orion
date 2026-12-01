@@ -225,6 +225,23 @@ fn a_c_program_asks_for_history_by_time_count_and_cursor() {
             .arg(board.socket())
             .arg("board"),
     );
+    // A board below history's level: not asked (ORION_E_VERSION).
+    let old_dir = board.dir().join("old");
+    std::fs::create_dir_all(&old_dir).expect("a directory for the old board");
+    let old = Board::start_with(
+        &old_dir,
+        orion_stubs::Options {
+            level: 7,
+            ..orion_stubs::Options::default()
+        },
+    );
+    ran_ok(
+        "a level-7 board",
+        Command::new(&program)
+            .arg(old.socket())
+            .arg(old.socket())
+            .arg("old"),
+    );
 }
 
 #[test]

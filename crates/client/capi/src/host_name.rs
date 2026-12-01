@@ -6,11 +6,8 @@ use std::ffi::c_char;
 use std::ptr::copy_nonoverlapping;
 
 use orion::node::HostNameNow;
-use orion::{ClientError, Error};
 
-use crate::{
-    Failed, ORION_E_BUFFER, ORION_E_VERSION, ORION_OK, OrionHandle, argument, guarded, text,
-};
+use crate::{Failed, ORION_E_BUFFER, ORION_OK, OrionHandle, argument, guarded, text};
 
 /// The host name, as C receives it: each a NUL-terminated string in the caller's buffer.
 #[repr(C)]
@@ -22,14 +19,6 @@ pub struct OrionHostName {
     pub default_name: *const c_char,
     /// What was not done, in words; empty when all was.
     pub said: *const c_char,
-}
-
-/// A board below the call's level is told apart from a refusal: nothing was sent.
-fn answered(result: Result<HostNameNow, Error>) -> Result<HostNameNow, Failed> {
-    result.map_err(|error| match error {
-        Error::Client(ClientError::Level { .. }) => Failed(ORION_E_VERSION, error.to_string()),
-        error => error.into(),
-    })
 }
 
 /// Writes `now` into `buffer` and points `out` at it.
@@ -110,7 +99,7 @@ pub unsafe extern "C" fn orion_host_name(
     guarded(|| {
         // SAFETY: as the caller promises.
         let handle = unsafe { checked(orion, out, buffer) }?;
-        let now = answered(handle.orion.host_name())?;
+        let now = handle.orion.host_name()?;
         // SAFETY: checked not null; the caller promises the room.
         unsafe { fill(&now, out, buffer, capacity) }
     })
@@ -138,7 +127,7 @@ pub unsafe extern "C" fn orion_set_host_name(
             // SAFETY: not null, and the caller promises a NUL-terminated string.
             Some(unsafe { text(name, "name") }?).filter(|name| !name.is_empty())
         };
-        let now = answered(handle.orion.set_host_name(name))?;
+        let now = handle.orion.set_host_name(name)?;
         // SAFETY: checked not null; the caller promises the room.
         unsafe { fill(&now, out, buffer, capacity) }
     })

@@ -41,7 +41,8 @@ typedef enum OrionStatus {
   /* The caller's buffer is too small. The sample's len says what it needs. */
   ORION_E_BUFFER = -5,
   /* The library was built for another major version than the caller; or the board is at a
-     protocol level below the call's, and nothing was sent (orion_host_name). */
+     protocol level below the call's, and nothing was sent (orion_subscribe_back asking for
+     history, orion_host_name, orion_set_host_name). */
   ORION_E_VERSION = -6,
   /* Something inside the library went wrong. The handle should be closed. */
   ORION_E_INTERNAL = -7
@@ -206,7 +207,7 @@ int32_t orion_subscribe(Orion *orion, const char *topic, OrionSubscriber **out);
  * first of them ORION_TRUNCATED if some of what was asked for is no longer kept, or if `after`
  * is from another boot of the board. Then what is published, once each. A subscriber that
  * asked for history and reconnects is sent what it missed meanwhile. A board too old to keep
- * history for a subscriber refuses: ORION_E_REFUSED.
+ * history for a subscriber is not asked: ORION_E_VERSION. Asking for nothing, it is.
  */
 int32_t orion_subscribe_back(Orion *orion, const char *topic, uint32_t within_ms, uint32_t count,
                              const OrionCursor *after, OrionSubscriber **out);

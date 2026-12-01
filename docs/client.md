@@ -908,7 +908,8 @@ each field's newest, or what came after the cursor `after`. `orion_flags(subscri
 the flags of the sample last read: `ORION_HISTORY` on those sent from history, and
 `ORION_TRUNCATED` on the first of them when some of what was asked is no longer kept.
 `orion_cursor(subscriber, &cursor)` says where it is; a program that keeps the `OrionCursor` it
-last had carries on from there when it starts again:
+last had carries on from there when it starts again. A board below level 8 is not asked for
+history: `ORION_E_VERSION`, as for every call a board is too old for.
 
 ```c
 OrionCursor saved;                              /* read back from where the program kept it */

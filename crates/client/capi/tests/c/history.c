@@ -1,12 +1,14 @@
 /*
  * A C program that asks for a topic's history through liborion_c.
  *
- * Usage: history <socket> <reader address> <net|board>. A sensor on the board's socket
+ * Usage: history <socket> <reader address> <net|board|old>. A sensor on the board's socket
  * publishes; a reader at <reader address> asks for what was published before it subscribed:
  * by time, by count, and after a cursor, with samples at one time split across the cursor and
  * a cursor from another boot. With "net" the reader is across the network and every sample's
  * flags are checked too; with "board" it reads the ring itself, which carries no marks, and
- * its values are checked. It prints "ok" and exits 0 if everything was as it should be.
+ * its values are checked. With "old" the board is at protocol level 7, below history: asking
+ * for any is ORION_E_VERSION, nothing sent, and asking for none still subscribes. It prints
+ * "ok" and exits 0 if everything was as it should be.
  */
 #define _POSIX_C_SOURCE 199309L
 #include <inttypes.h>
@@ -119,7 +121,7 @@ static int quiet(OrionSubscriber *reading) {
 
 int main(int argc, char **argv) {
   if (argc != 4) {
-    fprintf(stderr, "usage: %s <socket> <reader address> <net|board>\n", argv[0]);
+    fprintf(stderr, "usage: %s <socket> <reader address> <net|board|old>\n", argv[0]);
     return 2;
   }
   net = strcmp(argv[3], "net") == 0;
@@ -131,6 +133,26 @@ int main(int argc, char **argv) {
   const OrionField fields[] = {{.name = "litres", .type = ORION_INT, .unit = "l"}};
   OrionPublisher *level = NULL;
   CHECK(orion_declare(sensor, "c.level", fields, 1, 64, 8, &level));
+
+  if (strcmp(argv[3], "old") == 0) {
+    OrionSubscriber *none = NULL;
+    OrionCursor from = {0};
+    if (orion_subscribe_back(dashboard, "c.level", 10000, 0, NULL, &none) != ORION_E_VERSION)
+      FAIL("history by time from a level-7 board: %s", orion_last_error());
+    if (strstr(orion_last_error(), "level 8") == NULL) FAIL("words: %s", orion_last_error());
+    if (orion_subscribe_back(dashboard, "c.level", 0, 3, NULL, &none) != ORION_E_VERSION)
+      FAIL("history by count from a level-7 board: %s", orion_last_error());
+    if (orion_subscribe_back(dashboard, "c.level", 0, 0, &from, &none) != ORION_E_VERSION)
+      FAIL("history after a cursor from a level-7 board: %s", orion_last_error());
+    if (none != NULL) FAIL("a subscriber was given for a refused ask");
+    CHECK(orion_subscribe_back(dashboard, "c.level", 0, 0, NULL, &none));
+    orion_subscriber_free(none);
+    orion_publisher_free(level);
+    orion_close(dashboard);
+    orion_close(sensor);
+    puts("ok");
+    return 0;
+  }
 
   /* A minute old, then 1 to 5 now. */
   CHECK(publish(level, 0, now_ns() - 60000000000u));

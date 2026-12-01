@@ -149,9 +149,10 @@ impl From<Error> for Failed {
                 | ClientError::Denied(_)
                 | ClientError::OtherKey { .. }
                 | ClientError::Revision { .. }
-                | ClientError::Layout { .. }
-                | ClientError::Level { .. },
+                | ClientError::Layout { .. },
             ) => ORION_E_REFUSED,
+            // A board below the call's level: nothing was sent, so not a refusal.
+            Error::Client(ClientError::Level { .. }) => ORION_E_VERSION,
             Error::Topic(TopicError::Invalid(_) | TopicError::Publish(_))
             | Error::Client(ClientError::PathTooLong { .. }) => ORION_E_ARGUMENT,
             _ => ORION_E_INTERNAL,

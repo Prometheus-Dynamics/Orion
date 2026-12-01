@@ -883,6 +883,9 @@ what to change.
 - **I174.** The browser tests wait on usable time or a state, never the clock: a sensor's
   start, the site's answers, a browser's end, and the end of what a subscriber is sent (a mark
   on the history test's topic). Tests, not an interface; no wire changes; level 11.
+- **I173.** In C, a board below a call's level is `ORION_E_VERSION` for every call, nothing
+  sent: `orion_subscribe_back` asking for history gave `ORION_E_REFUSED` (**Change**, before
+  the C library's first release; ABI minor 0). No wire changes; level 11.
 
 ## Builds
 
