@@ -255,8 +255,16 @@ impl State {
         }
     }
 
-    pub(crate) fn drop_subscriber(&mut self, index: usize) {
-        self.subscribers[index] = None;
+    /// Forgets a subscriber, and says which topic to unsubscribe from: its handle, if no other
+    /// subscriber of this session has it. The comm core keeps one subscription a session.
+    pub(crate) fn drop_subscriber(&mut self, index: usize) -> Option<u32> {
+        let handle = self.subscribers[index].take()?.handle?;
+        let held = self
+            .subscribers
+            .iter()
+            .flatten()
+            .any(|other| other.handle == Some(handle));
+        (!held).then_some(handle)
     }
 
     pub(crate) fn subscriber_answered(&self, index: usize) -> bool {

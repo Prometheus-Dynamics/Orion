@@ -820,6 +820,10 @@ what to change.
   changes; no wire changes; level 8.
 - **I156.** Node logic publishes `orion.records` (`revision`, `started_ms`), and
   `orion_node_app::RECORDS_TOPIC`, `Records::revision` (**Add**). No wire changes; level 8.
+- **I158.** A dropped `Subscriber`, and C's `orion_subscriber_free`, send `Unsubscribe` when
+  no other subscriber of the session holds the topic (**Change**: before, a dropped
+  subscriber stayed subscribed, and `restore` subscribed it again). No interface changes; no
+  wire changes; level 8.
 
 ## Builds
 

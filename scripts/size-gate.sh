@@ -65,7 +65,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
 ORION_HOST=6648000
-CAPI_HOST=751000
+CAPI_HOST=753000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
@@ -99,6 +99,11 @@ CAPI_HOST=751000
 # declared, all inlined into node logic's run loop. Kept: the warning (about 300 B), as a
 # revision missing unsaid is worse. 6,646,000 to 6,648,000, granted; the board's file,
 # 5,588,608 (+1,096), and the library are under their limits, unchanged.
+# Raised at I158 for a leak fix, 2026-12-01 (docs/prs/I158.md): C frees Rust Subscribers,
+# which now end their subscriptions. liborion_c.so 752,384 measured, +1,888 over I156; table
+# +1,742 B: Unsubscribe's send and encoding about 770 B, drop_subscriber 176, Drop 118,
+# unwind tables 480. Not cut: the only cut encoded it as TopicWithdraw, which does not fit
+# and couples two messages. 751,000 to 753,000, granted; orion's limits unchanged.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,

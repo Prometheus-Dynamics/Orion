@@ -333,6 +333,9 @@ A node below level 8 is not asked for history (`ClientError::Level`). `orion top
 `wait` sleeps on the subscriber's doorbell and on the session together, so nothing is polled on
 a timer and the session is kept up while the program sleeps.
 
+A `Subscriber` dropped ends its subscription (`Unsubscribe`), unless another subscriber of the
+same session holds the same topic: the comm core keeps one subscription a session.
+
 ## Buffer topics
 
 `orion-buffers`, for frames. A frame is too large to copy into a ring, so a buffer topic's

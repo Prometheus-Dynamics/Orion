@@ -7,6 +7,8 @@
 #[global_allocator]
 static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::system();
 
+#[path = "dropped.rs"]
+mod dropped;
 #[path = "old_rings.rs"]
 mod old_rings;
 #[path = "topics.rs"]

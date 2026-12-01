@@ -34,7 +34,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use orion_connect::{BorrowedFd, Client, ClientError, Feature};
-use orion_msg_topics::{Declare, Field, OnSubscribe, Subscribe, TopicStatus};
+use orion_msg_topics::{Declare, Field, OnSubscribe, Subscribe, TopicStatus, Unsubscribe};
 use orion_types::TopicRef;
 use orion_wire::body::encode_fields;
 use orion_wire::{Bytes, List, kind};
@@ -669,6 +669,17 @@ impl Subscriber {
             if now >= deadline {
                 return Ok(false);
             }
+        }
+    }
+}
+
+impl Drop for Subscriber {
+    /// Ends the subscription, unless another subscriber of this session holds the same topic:
+    /// the comm core keeps one subscription a session, and ending it would end both.
+    fn drop(&mut self) {
+        let handle = self.state.borrow_mut().drop_subscriber(self.index);
+        if let Some(handle) = handle {
+            let _ = self.client.send(&Unsubscribe { handle });
         }
     }
 }
