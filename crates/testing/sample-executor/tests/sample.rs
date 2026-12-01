@@ -278,8 +278,6 @@ fn it_runs_what_orion_asks_and_says_how_it_goes() {
     });
     let orion =
         Orion::connect(&Address::Local(board.socket().to_owned()), "operator").expect("connect");
-    // The executor has to have offered its kind before a workload of it can be started.
-    std::thread::sleep(Duration::from_millis(200));
 
     let file = dir.join("pid");
     timeline.mark("put sleeper");
@@ -324,7 +322,6 @@ fn as_a_program_it_does_the_same() {
     );
     let orion =
         Orion::connect(&Address::Local(board.socket().to_owned()), "operator").expect("connect");
-    std::thread::sleep(Duration::from_millis(300));
     let file = dir.join("pid");
     timeline.mark("put sleeper");
     put(&orion, "sleeper", &sleeper(&file));
@@ -342,4 +339,34 @@ fn as_a_program_it_does_the_same() {
         .expect("runs");
     assert_eq!(wrong.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("usage:"));
+}
+
+/// A workload put before any executor offers its kind waits, `Pending`, and runs once one
+/// does: the offer is held back until the comm core has said `Pending`, then made.
+#[test]
+fn a_workload_put_before_its_kind_is_offered_runs_once_it_is() {
+    let dir = dir("before");
+    let board = Board::start("sample-executor-before");
+    let mut timeline = Timeline::start("no executor yet");
+    let orion =
+        Orion::connect(&Address::Local(board.socket().to_owned()), "operator").expect("connect");
+    let file = dir.join("pid");
+    timeline.mark("put sleeper");
+    put(&orion, "sleeper", &sleeper(&file));
+    reaches(&orion, "sleeper", WorkloadState::Pending, &mut timeline);
+
+    timeline.mark("the executor starts and offers its kind");
+    let stop = Arc::new(AtomicBool::new(false));
+    let (socket, stopping) = (board.socket().to_owned(), stop.clone());
+    let executor = std::thread::spawn(move || {
+        let mut sample = Sample::new(vec![kind()]);
+        run(&socket, &mut sample, || !stopping.load(Ordering::Relaxed)).expect("run");
+    });
+    reaches(&orion, "sleeper", WorkloadState::Running, &mut timeline);
+    let pid = pid(&file);
+    assert!(alive(pid));
+    orion.workloads().remove("sleeper", false).expect("remove");
+    reaches(&orion, "sleeper", WorkloadState::Gone, &mut timeline);
+    stop.store(true, Ordering::Relaxed);
+    executor.join().expect("the executor ends");
 }

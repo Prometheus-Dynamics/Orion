@@ -589,6 +589,11 @@ def behind(lane):
     return None
 
 
+def listing_kept(key):
+    """Whether the tests lane kept a listing of the tests under KEY (`listing`)."""
+    return os.path.exists(os.path.join(records(), "tests-list", key))
+
+
 def plan(lane, state, items):
     if not items:
         # A lane that selects nothing checked nothing: it fails, and is never recorded as
@@ -607,6 +612,11 @@ def plan(lane, state, items):
                 file.write(f"{item}\t-\trun\n")
                 continue
             use = why is None and passed_before(lane, key)
+            if use and lane == "tests" and not listing_kept(key):
+                # Reused, its tests would be listed after by building it alone (`listing`),
+                # outside the tests' build and bound: it runs instead, in that build.
+                use = False
+                print(f"    run: {item} (passed before on these inputs, with no listing of its tests kept)")
             reused += use
             file.write(f"{item}\t{key}\t{'reused' if use else 'run'}\n")
             if use:
@@ -726,6 +736,12 @@ def nextest_list(packages):
     return json.loads(listed)["rust-suites"]
 
 
+def keep_one(kept, key, mine):
+    with open(os.path.join(kept, key + ".tmp"), "w") as file:
+        json.dump(mine, file)
+    os.replace(os.path.join(kept, key + ".tmp"), os.path.join(kept, key))
+
+
 def listing(state, fresh, out, lister=nextest_list):
     """Every test of the tests lane: those that ran from FRESH (`cargo nextest list` of them);
     those reused, from what was kept when the same binaries or the same inputs last ran. Each
@@ -746,9 +762,7 @@ def listing(state, fresh, out, lister=nextest_list):
     def keep(name, key, mine):
         for one in (key, binary.get(name)):
             if one and one != "-":
-                with open(os.path.join(kept, one + ".tmp"), "w") as file:
-                    json.dump(mine, file)
-                os.replace(os.path.join(kept, one + ".tmp"), os.path.join(kept, one))
+                keep_one(kept, one, mine)
 
     def of(listed, name):
         return {binary_id: suite for binary_id, suite in listed.items() if suite["package-name"] == name}
@@ -764,10 +778,16 @@ def listing(state, fresh, out, lister=nextest_list):
             if one and one != "-":
                 try:
                     with open(os.path.join(kept, one)) as file:
-                        suites.update(json.load(file))
-                    break
+                        mine = json.load(file)
                 except OSError:
-                    pass
+                    continue
+                suites.update(mine)
+                # Kept under both keys: one reused by its binaries now may be reused by its
+                # source key next, with no build to key its binaries.
+                for other in (key, binary.get(name)):
+                    if other and other != "-" and not os.path.exists(os.path.join(kept, other)):
+                        keep_one(kept, other, mine)
+                break
         else:
             unlisted.append((name, key))
     if unlisted:
@@ -1153,8 +1173,49 @@ def plan_self_test():
                 failures.append(f"reused by binaries with a listing kept under them, and listed again: {asked}")
             else:
                 print("    plan: reused only by their binaries, still listed: " + ", ".join(sorted((leaf, other))))
-        # Neither key with a listing kept (records lost): listed now, never skipped.
+        # Reused by their binaries, then by their source key with no build to key the binaries
+        # (the next gate, nothing changed): the listing was kept under the source key too, and
+        # nothing is built alone to list it.
         kept = os.path.join(records(), "tests-list")
+        for one in (state, state + ".bin"):
+            shutil.copyfile(one, one + ".before")
+        with open(state, "w") as file:
+            for package in (leaf, other):
+                file.write(f"{package}\tmoved-{package}\treused\n")
+        open(state + ".bin", "w").close()
+        got = list_after([])
+        if asked or {leaf, other} - got:
+            failures.append(f"reused by its source key after by its binaries: listed alone {asked}, missing {sorted({leaf, other} - got)}")
+        else:
+            print("    plan: reused by binaries, then by source key: listed from what was kept")
+        for one in (state, state + ".bin"):
+            os.replace(one + ".before", one)
+        # Passed before on its inputs with no listing kept (a gate stopped after the tests,
+        # before their listing): it runs, in the tests' build, and is not built alone to list.
+        inputs_key = keys.key("tests", leaf)
+        passed = record_path("tests", inputs_key)
+        os.makedirs(os.path.dirname(passed), exist_ok=True)
+        with open(passed, "w") as file:
+            file.write(f"{FORMAT} {scripts_hash()}\n")
+        planned = os.path.join(work, "planned")
+
+        def planned_how():
+            with contextlib.redirect_stdout(io.StringIO()):
+                globals()["plan"]("tests", planned, [leaf])
+            return read_state(planned)[0][2]
+
+        if os.path.exists(os.path.join(kept, inputs_key)):
+            os.remove(os.path.join(kept, inputs_key))
+        unkept = planned_how()
+        keep_one(kept, inputs_key, {})
+        listed_then = planned_how()
+        os.remove(passed)
+        os.remove(os.path.join(kept, inputs_key))
+        if (unkept, listed_then) != ("run", "reused"):
+            failures.append(f"passed on its inputs: with no listing kept it was {unkept} (run wanted); with one, {listed_then} (reused wanted)")
+        else:
+            print(f"    plan: passed on its inputs with no listing kept: {leaf} runs")
+        # Neither key with a listing kept (records lost): listed now, never skipped.
         binary_keys = {name: key for name, key, _ in read_state(state + ".bin")}
         for one in (binary_keys[leaf], f"moved-{leaf}", f"source-{leaf}"):
             if os.path.exists(os.path.join(kept, one)):

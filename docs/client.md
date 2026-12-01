@@ -834,6 +834,10 @@ clicks.publish(0, BigInt(Date.now()) * 1000000n, payload);
 const result = await orion.run({ name: "pump.start" }, (step) => show(step.percent));
 ```
 
+`subscription.close()` ends the subscription at the comm core only when no other subscription
+of the page holds the same topic: the comm core keeps one subscription a session, so two of a
+page to one topic share it.
+
 A subscriber may ask for what was published before it, as `subscribe_back` does: a third
 argument `{ withinMs, count, after }`. What matches comes first, each sample with `history`
 set and the first with `truncated` set if something may be missing before it, then what is

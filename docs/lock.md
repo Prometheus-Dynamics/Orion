@@ -827,6 +827,11 @@ what to change.
 - **I157.** A watch on a prefix (**Add**, level 9, `INTERFACE_LEVEL` 9): `TopicWatch`
   (`0x4D`) and `TopicAnnounce` (`0x4E`), `Feature::TopicWatch`; `Topics::watch`,
   `Orion::watch`, `TopicsUnder`, `Under`, `MAX_UNDER` (**Add**).
+- **I159.** The browser client's `close()` sends `Unsubscribe` only when no other subscription
+  of the page holds the topic (**Change**: before, closing one of two ended both). No
+  interface changes; no wire changes; level 9. The gate: a listing of a package's tests
+  found under one of its keys is kept under the other too, and a package that passed on its
+  inputs with no listing kept is run by the tests lane, not built alone to be listed.
 
 ## Builds
 

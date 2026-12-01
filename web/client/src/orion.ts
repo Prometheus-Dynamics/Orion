@@ -677,8 +677,11 @@ export class Orion {
     const at = this.subscriptions.indexOf(subscription);
     if (at < 0) return;
     this.subscriptions.splice(at, 1);
-    if (subscription.handle !== null) {
-      this.send(Kind.TopicUnsubscribe, new Writer().uint(subscription.handle).done());
+    // The comm core keeps one subscription a session, however many of this page's ask for the
+    // topic: it ends only with the last of them.
+    const handle = subscription.handle;
+    if (handle !== null && !this.subscriptions.some((other) => other.handle === handle)) {
+      this.send(Kind.TopicUnsubscribe, new Writer().uint(handle).done());
     }
   }
 

@@ -8,7 +8,7 @@ use orion_msg_workloads::{
 use orion_server::{
     Admits, Checked, Cx, Delivery, Error, Incoming, Policy, Service, SessionId, Sessions, What,
 };
-use orion_types::{NodeName, WorkloadName};
+use orion_types::{NodeName, WorkloadKind, WorkloadName};
 use orion_wire::{Bytes, FrameView, kind};
 
 #[derive(Debug)]
@@ -19,6 +19,16 @@ struct Tracked {
     /// Who asked about it, and is told when it changes.
     asked: Vec<SessionId>,
     executor: Option<SessionId>,
+    /// What to start, kept while no executor offers its kind.
+    waiting: Option<Waiting>,
+}
+
+/// A put no executor took yet: started when one offers its kind.
+#[derive(Debug)]
+struct Waiting {
+    kind: WorkloadKind,
+    spec: Vec<u8>,
+    cpus: Vec<u8>,
 }
 
 /// The tracker.
@@ -75,6 +85,36 @@ impl Tracker {
     }
 }
 
+impl Tracker {
+    /// Hands executor `from` each put still waiting for a kind it now offers.
+    fn start_waiting(&mut self, from: SessionId, sessions: &mut Sessions) -> Result<(), Error> {
+        let Some((_, kinds)) = self.executors.iter().find(|(session, _)| *session == from) else {
+            return Ok(());
+        };
+        for tracked in &mut self.workloads {
+            let offered = tracked
+                .waiting
+                .as_ref()
+                .is_some_and(|waiting| kinds.iter().any(|kind| kind == waiting.kind.as_str()));
+            if let (true, Some(waiting)) = (offered, tracked.waiting.take()) {
+                tracked.executor = Some(from);
+                tracked.detail.clear();
+                sessions.send(
+                    from,
+                    &ExecutorStart {
+                        name: tracked.name.clone(),
+                        kind: waiting.kind,
+                        spec: Bytes(&waiting.spec),
+                        cpus: Bytes(&waiting.cpus),
+                    },
+                    Delivery::Must,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Service for Tracker {
     fn kinds(&self) -> &'static [u8] {
         &[
@@ -99,6 +139,26 @@ impl Service for Tracker {
         match incoming.kind() {
             kind::WORKLOAD_PUT => {
                 let put: WorkloadPut<'_> = incoming.body()?;
+                // Put again while an executor has it: nothing changes, and the asker hears
+                // where it is, as node logic does.
+                if let Some(tracked) = self
+                    .workloads
+                    .iter_mut()
+                    .find(|tracked| tracked.name == put.name && tracked.executor.is_some())
+                {
+                    if !tracked.asked.contains(&from) {
+                        tracked.asked.push(from);
+                    }
+                    let status = WorkloadStatus {
+                        name: tracked.name.clone(),
+                        state: tracked.state,
+                        node: Some(self.node.clone()),
+                        detail: &tracked.detail,
+                        stamp: orion_types::HlcTimestamp::ZERO,
+                    };
+                    cx.sessions().send(from, &status, Delivery::Must)?;
+                    return Ok(());
+                }
                 let executor = self
                     .executors
                     .iter()
@@ -115,6 +175,11 @@ impl Service for Tracker {
                     },
                     asked: vec![from],
                     executor,
+                    waiting: executor.is_none().then(|| Waiting {
+                        kind: put.kind.clone(),
+                        spec: put.spec.0.to_vec(),
+                        cpus: put.cpus.0.to_vec(),
+                    }),
                 });
                 let sessions = cx.sessions();
                 if let Some(tracked) = self.workloads.last() {
@@ -189,7 +254,7 @@ impl Service for Tracker {
                         .map(|offered| offered.kind.to_string())
                         .collect(),
                 ));
-                Ok(())
+                self.start_waiting(from, cx.sessions())
             }
             kind::EXECUTOR_INVENTORY => {
                 // Runs the executor already has are taken back by name.
@@ -207,6 +272,7 @@ impl Service for Tracker {
                             detail: String::new(),
                             asked: Vec::new(),
                             executor: Some(from),
+                            waiting: None,
                         });
                     }
                     self.set(sessions, &item.name, item.state, "");

@@ -5,5 +5,7 @@
 mod client;
 #[path = "history.rs"]
 mod history;
+#[path = "unsubscribe.rs"]
+mod unsubscribe;
 #[path = "video.rs"]
 mod video;
