@@ -786,6 +786,10 @@ if compgen -G "crates/*/*/Cargo.toml" > /dev/null; then
   # Every PR brief reads: an id for a name, a status, and needs that name briefs. AGENTS.md sends
   # whoever picks up a PR to this list, so it must not rot unseen.
   main "pr list" 1:1 scripts/pr-status.py --offline
+  # The shm crates' repository at one revision in every manifest and lock file: two would be
+  # two copies of each crate, with ring layouts that cannot read each other's memory.
+  main "one dep revision" 1:1 scripts/check-one-dep-revision.sh
+  main "one dep revision self-test" 1:1 once scripts/check-one-dep-revision.sh -- scripts/check-one-dep-revision.sh --self-test
 
   if [ -x scripts/check-links.sh ]; then
     main links 2:1 scripts/check-links.sh

@@ -325,6 +325,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I152](docs/prs/I152.md) History for a subscriber from C: `orion_subscribe_back`, `orion_flags`, `orion_cursor` (wave 19; needs I106)
 - [x] [I153](docs/prs/I153.md) On the board's socket, history the same as across the network: `count` and the marks (wave 19; needs I152)
 - [x] [I154](docs/prs/I154.md) History for a subscriber from the browser client (wave 19; needs I153)
+- [x] [I155](docs/prs/I155.md) The shm crates at 75c8d529, and one revision of them checked (wave 19; needs I154)
 - [x] [I98](docs/prs/I98.md) Files in a root work under node logic's unit: it no longer has openat2 refused, and a sandbox that refuses it is named (wave 19; needs I97)
 - [x] [I97](docs/prs/I97.md) A write may say which version it is based on, and is refused if the record was written since (wave 19; needs I96)
 - [x] [I96](docs/prs/I96.md) A note for porting a program from dev to next (wave 19; needs I94)

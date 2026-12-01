@@ -814,6 +814,10 @@ what to change.
   `Orion.level`, `HISTORY_LEVEL`, `TooOld` (**Add**). A subscribe that asks for nothing sends
   the same bytes as before; one that asks is never sent to a board below level 8. No wire
   changes; level 8.
+- **I155.** The shm crates (one git repository) are pinned at 75c8d529, which only adds to
+  shm-ring-doorbell (`Watcher`, `Doorbell::watcher`, `Doorbell::awake`). The gate checks that
+  every manifest and lock file names that repository at the one revision. No interface
+  changes; no wire changes; level 8.
 
 ## Builds
 
