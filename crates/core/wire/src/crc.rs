@@ -1,7 +1,10 @@
 //! CRC-32C (Castagnoli), reflected, init `0xFFFF_FFFF`, final XOR `0xFFFF_FFFF`.
 //!
-//! The default implementation uses a 16-entry nibble table (64 bytes of flash). The `crc-table`
-//! feature switches to the classic 256-entry byte table (1 KiB) for roughly twice the throughput.
+//! The default `no_std` implementation uses a 16-entry nibble table (64 bytes of flash). The
+//! `crc-table` feature switches to the classic 256-entry byte table (1 KiB), and `crc-slice4`
+//! switches to slicing-by-4 (4 KiB). Hosted `std` builds use hardware CRC-32C instructions on
+//! `x86_64` (SSE4.2) and `aarch64` (ARMv8 `crc`), and automatically enable slicing-by-4 on
+//! other hosted architectures (such as `armv7` and `riscv64` Linux) for 3-4x faster software CRC.
 
 #![allow(unsafe_code)]
 // Every table index below is masked to the table size, so indexing cannot go out of bounds.
@@ -23,7 +26,14 @@ const fn step_bits(mut crc: u32, bits: u32) -> u32 {
     crc
 }
 
-#[cfg(all(not(feature = "crc-table"), not(feature = "crc-slice4")))]
+#[cfg(all(
+    not(feature = "crc-table"),
+    not(feature = "crc-slice4"),
+    not(all(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))
+))]
 const NIBBLE_TABLE: [u32; 16] = {
     let mut table = [0u32; 16];
     let mut i = 0;
@@ -45,7 +55,14 @@ const BYTE_TABLE: [u32; 256] = {
     table
 };
 
-#[cfg(feature = "crc-slice4")]
+#[cfg(any(
+    feature = "crc-slice4",
+    all(
+        feature = "std",
+        not(feature = "crc-table"),
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    )
+))]
 const SLICE4_TABLE: [[u32; 256]; 4] = {
     let mut tables = [[0u32; 256]; 4];
     let mut i = 0;
@@ -66,7 +83,14 @@ const SLICE4_TABLE: [[u32; 256]; 4] = {
     tables
 };
 
-#[cfg(all(not(feature = "crc-table"), not(feature = "crc-slice4")))]
+#[cfg(all(
+    not(feature = "crc-table"),
+    not(feature = "crc-slice4"),
+    not(all(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))
+))]
 #[inline]
 fn update_byte(crc: u32, byte: u8) -> u32 {
     let crc = crc ^ u32::from(byte);
@@ -81,7 +105,14 @@ fn update_byte(crc: u32, byte: u8) -> u32 {
     (crc >> 8) ^ BYTE_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize]
 }
 
-#[cfg(feature = "crc-slice4")]
+#[cfg(any(
+    feature = "crc-slice4",
+    all(
+        feature = "std",
+        not(feature = "crc-table"),
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    )
+))]
 #[inline]
 fn update_byte(crc: u32, byte: u8) -> u32 {
     (crc >> 8) ^ SLICE4_TABLE[0][((crc ^ u32::from(byte)) & 0xFF) as usize]
@@ -89,7 +120,14 @@ fn update_byte(crc: u32, byte: u8) -> u32 {
 
 /// Software CRC-32C of `bytes`, continuing from the reflected register `state`.
 fn update_software(mut state: u32, bytes: &[u8]) -> u32 {
-    #[cfg(feature = "crc-slice4")]
+    #[cfg(any(
+        feature = "crc-slice4",
+        all(
+            feature = "std",
+            not(feature = "crc-table"),
+            not(any(target_arch = "x86_64", target_arch = "aarch64"))
+        )
+    ))]
     {
         let (words, tail) = bytes.as_chunks::<4>();
         for &word in words {
@@ -104,7 +142,14 @@ fn update_software(mut state: u32, bytes: &[u8]) -> u32 {
         }
         state
     }
-    #[cfg(not(feature = "crc-slice4"))]
+    #[cfg(not(any(
+        feature = "crc-slice4",
+        all(
+            feature = "std",
+            not(feature = "crc-table"),
+            not(any(target_arch = "x86_64", target_arch = "aarch64"))
+        )
+    )))]
     {
         for &byte in bytes {
             state = update_byte(state, byte);

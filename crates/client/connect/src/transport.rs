@@ -1,7 +1,8 @@
 //! The ways bytes reach a comm core, behind one pair of calls: send a frame, and take a frame
 //! if a whole one is there.
 
-use std::io::{self, Read, Write};
+use std::hint::cold_path;
+use std::io::{self, IoSlice, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -20,7 +21,7 @@ use orion_net_handshake::{
     Fresh, MODE_PLAIN, MODE_SIGNED, SERVER_HELLO_LEN, STATUS_OK, Seal, TAG_LEN, Transcript, hello,
     preamble,
 };
-use orion_wire::{Bytes, Decode, StreamDecoder, StreamEncoder, encode_body, frame, kind};
+use orion_wire::{Bytes, Decode, StreamDecoder, StreamEncoder, encode_body, kind};
 #[cfg(target_os = "linux")]
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 #[cfg(target_os = "linux")]
@@ -55,14 +56,20 @@ fn hello_late(error: io::Error) -> io::Error {
     }
 }
 
-/// Writes all of `bytes` to a non-blocking descriptor, waiting for room when there is none.
+/// Writes all slices to a non-blocking descriptor with `writev`, waiting for room when full.
+/// Coalesces length prefix, frame body, and optional MAC tag into one syscall / TCP segment.
 #[cfg(target_os = "linux")]
-fn write_all<W: Write + AsFd>(mut to: W, bytes: &[u8]) -> Result<(), ClientError> {
-    let mut sent = 0;
-    while sent < bytes.len() {
-        match to.write(&bytes[sent..]) {
-            Ok(0) => return Err(ClientError::Lost),
-            Ok(wrote) => sent += wrote,
+fn write_all_vectored<W: Write + AsFd>(
+    mut to: W,
+    mut slices: &mut [IoSlice<'_>],
+) -> Result<(), ClientError> {
+    while !slices.is_empty() {
+        match to.write_vectored(slices) {
+            Ok(0) => {
+                cold_path();
+                return Err(ClientError::Lost);
+            }
+            Ok(wrote) => IoSlice::advance_slices(&mut slices, wrote),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if !wait_for(to.as_fd(), PollFlags::OUT, SEND_WAIT)? {
                     return Err(ClientError::Lost);
@@ -132,10 +139,22 @@ impl Io {
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
+        let mut slices = [IoSlice::new(bytes)];
+        self.write_vectored(&mut slices)
+    }
+
+    fn write_vectored(&mut self, slices: &mut [IoSlice<'_>]) -> Result<(), ClientError> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Fd(file) => write_all(&*file, bytes),
-            Self::Piped { write, .. } => write.write_all(bytes).map_err(|_| ClientError::Lost),
+            Self::Fd(file) => write_all_vectored(&*file, slices),
+            Self::Piped { write, .. } => {
+                for slice in slices {
+                    if !slice.is_empty() {
+                        write.write_all(slice).map_err(|_| ClientError::Lost)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -164,8 +183,10 @@ pub(crate) enum Transport {
         seals: Option<(Seal, Seal)>,
         /// The key the node proved it holds, on a signed session.
         node_key: Option<[u8; 32]>,
-        /// Bytes read and not yet a whole frame.
+        /// Bytes read and not yet a whole frame (`partial[partial_at..]`).
         partial: Vec<u8>,
+        /// Read cursor inside `partial`, avoiding O(N^2) `drain` shifts on multi-frame bursts.
+        partial_at: usize,
     },
     Link {
         io: Io,
@@ -240,10 +261,13 @@ impl Transport {
     /// Whether this is the board's own socket, which says when the comm core's end is closed.
     pub(crate) const fn is_local(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if matches!(self, Self::Local(_)) {
-            return true;
+        {
+            matches!(self, Self::Local(_))
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -437,6 +461,7 @@ impl Transport {
             seals,
             node_key,
             partial: Vec::with_capacity(4096),
+            partial_at: 0,
         })
     }
 
@@ -498,11 +523,18 @@ impl Transport {
             },
             _ if !fds.is_empty() => Err(ClientError::NoDescriptors),
             Self::Network { io, seals, .. } => {
-                io.write_all(&(frame.len() as u32).to_le_bytes())?;
-                io.write_all(frame)?;
+                let prefix = (frame.len() as u32).to_le_bytes();
                 if let Some((_, to_server)) = seals {
                     let tag = to_server.seal(frame);
-                    io.write_all(&tag)?;
+                    let mut slices = [
+                        IoSlice::new(&prefix),
+                        IoSlice::new(frame),
+                        IoSlice::new(&tag),
+                    ];
+                    io.write_vectored(&mut slices)?;
+                } else {
+                    let mut slices = [IoSlice::new(&prefix), IoSlice::new(frame)];
+                    io.write_vectored(&mut slices)?;
                 }
                 Ok(())
             }
@@ -555,27 +587,48 @@ impl Transport {
                 Err(_) => Err(ClientError::Protocol("a frame arrived damaged")),
             },
             Self::Network {
-                io, seals, partial, ..
+                io,
+                seals,
+                partial,
+                partial_at,
+                ..
             } => {
                 let tag = if seals.is_some() { TAG_LEN } else { 0 };
                 loop {
-                    if partial.len() >= 4 {
-                        let len =
-                            u32::from_le_bytes([partial[0], partial[1], partial[2], partial[3]])
-                                as usize;
+                    let unread = &partial[*partial_at..];
+                    if let Some((prefix, rest)) = unread.split_first_chunk::<4>() {
+                        let len = u32::from_le_bytes(*prefix) as usize;
                         if len > buf.len() {
+                            cold_path();
                             return Err(ClientError::TooLarge);
                         }
-                        if partial.len() >= 4 + len + tag {
-                            buf[..len].copy_from_slice(&partial[4..4 + len]);
+                        let Some(body_and_tag) = len.checked_add(tag) else {
+                            cold_path();
+                            return Err(ClientError::TooLarge);
+                        };
+                        if rest.len() >= body_and_tag {
+                            let payload = &rest[..len];
+                            buf[..len].copy_from_slice(payload);
                             if let Some((from_server, _)) = seals
-                                && !from_server.open(&buf[..len], &partial[4 + len..4 + len + tag])
+                                && !from_server.open(&buf[..len], &rest[len..body_and_tag])
                             {
+                                cold_path();
                                 return Err(ClientError::Protocol("a frame failed its check"));
                             }
-                            partial.drain(..4 + len + tag);
+                            *partial_at += 4 + body_and_tag;
+                            if *partial_at == partial.len() {
+                                partial.clear();
+                                *partial_at = 0;
+                            }
                             return Ok(Step::Frame(len));
                         }
+                    }
+                    // Compact unread tail to front only before reading when we have consumed data.
+                    if *partial_at > 0 {
+                        let rem = partial.len() - *partial_at;
+                        partial.copy_within(*partial_at.., 0);
+                        partial.truncate(rem);
+                        *partial_at = 0;
                     }
                     // Room for the largest frame and one read, made once: after that the
                     // buffer never grows.
@@ -626,29 +679,39 @@ impl Transport {
                         Err(error) => return Err(error.into()),
                     }
                 }
-                let (used, pushed) = decoder.push_slice(&chunk[*at..*len]);
-                *at += used;
-                if let (Ok(Some(view)), Some((from_board, _))) = (&pushed, seals.as_mut()) {
-                    if view.kind() != kind::LINK_SEALED {
-                        return Err(ClientError::Protocol(
-                            "a frame of a signed link came unsealed",
-                        ));
+                if let Some((from_board, _)) = seals.as_mut() {
+                    let (used, pushed) = decoder.push_slice(&chunk[*at..*len]);
+                    *at += used;
+                    if let Ok(Some(view)) = pushed {
+                        if view.kind() != kind::LINK_SEALED {
+                            cold_path();
+                            return Err(ClientError::Protocol(
+                                "a frame of a signed link came unsealed",
+                            ));
+                        }
+                        let body = LinkSealed::decode(view.payload()).map_err(|_| {
+                            ClientError::Protocol("a sealed frame that does not read")
+                        })?;
+                        if !from_board.open(body.frame.0, body.tag.0) {
+                            cold_path();
+                            return Err(ClientError::Protocol("a frame failed its check"));
+                        }
+                        let to = buf
+                            .get_mut(..body.frame.0.len())
+                            .ok_or(ClientError::TooLarge)?;
+                        to.copy_from_slice(body.frame.0);
+                        return Ok(Step::Frame(to.len()));
                     }
-                    let body = LinkSealed::decode(view.payload())
-                        .map_err(|_| ClientError::Protocol("a sealed frame that does not read"))?;
-                    if !from_board.open(body.frame.0, body.tag.0) {
-                        return Err(ClientError::Protocol("a frame failed its check"));
+                } else {
+                    // Unsigned link: copy the already-CRC-verified frame bytes directly without
+                    // re-encoding and recomputing CRC-32C a second time.
+                    let (used, pushed) = decoder.push_slice_raw(&chunk[*at..*len]);
+                    *at += used;
+                    if let Ok(Some(raw)) = pushed {
+                        let to = buf.get_mut(..raw.len()).ok_or(ClientError::TooLarge)?;
+                        to.copy_from_slice(raw);
+                        return Ok(Step::Frame(to.len()));
                     }
-                    let to = buf
-                        .get_mut(..body.frame.0.len())
-                        .ok_or(ClientError::TooLarge)?;
-                    to.copy_from_slice(body.frame.0);
-                    return Ok(Step::Frame(to.len()));
-                }
-                if let Ok(Some(view)) = pushed {
-                    return frame::encode(view.header(), view.payload(), buf)
-                        .map(Step::Frame)
-                        .map_err(|_| ClientError::TooLarge);
                 }
             },
         }
