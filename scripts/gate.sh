@@ -242,8 +242,13 @@ elif [ "$schedule" != parallel ]; then
   echo "lane schedule: $schedule"
 fi
 set -m
+# GATE_KEEP_LOGS=DIR (scripts/run-gate.sh sets it): a gate that ends red or stopped keeps what
+# its lanes said, and their state, in DIR/<UTC time>-exit<status>/, with a marker file
+# (`.orion-gate-kept`). A lane's log lives in a temporary directory removed at the end, so
+# without this a red lane's words were gone with it (the I167 gate). A green gate keeps
+# nothing; scripts/prune-kept-logs.sh removes what was kept, once the change has landed green.
 end_lanes() {
-  local pid waited
+  local status=$? pid waited kept entry
   for pid in "${lane_pids[@]}"; do
     kill -- "-$pid" 2> /dev/null || true
   done
@@ -255,6 +260,17 @@ end_lanes() {
       waited=$((waited + 1))
     done
   done
+  if [ "$status" -ne 0 ] && [ -n "${GATE_KEEP_LOGS:-}" ]; then
+    kept="$GATE_KEEP_LOGS/$(date -u +%Y%m%dT%H%M%SZ)-exit$status"
+    if mkdir -p "$kept"; then
+      echo "gate ended with exit $status" > "$kept/.orion-gate-kept"
+      for entry in "$lane_logs"/*; do
+        # The shared jobserver is a pipe, not a log.
+        [ -e "$entry" ] && [ ! -p "$entry" ] && cp -r "$entry" "$kept/"
+      done
+      echo "gate: what the lanes said is kept in $kept" >&2
+    fi
+  fi
   rm -rf "$lane_logs"
 }
 trap end_lanes EXIT

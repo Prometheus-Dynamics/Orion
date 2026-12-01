@@ -863,6 +863,9 @@ what to change.
   `orion/version` and `(rev …)` in `orion --version` and `orion-recovery --version`
   (**Change**). No wire change. The gate's step bounds count fair-share seconds, with a hard
   stop at ten times in wall seconds (`scripts/bounded.py`; tooling, not an interface).
+- **I168.** A red gate keeps what its lanes said: `GATE_KEEP_LOGS`, set by
+  `scripts/run-gate.sh` beside its log, and `scripts/prune-kept-logs.sh` (tooling, not an
+  interface).
 
 ## Builds
 

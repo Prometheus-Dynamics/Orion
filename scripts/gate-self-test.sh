@@ -117,5 +117,34 @@ sed -n "/^index_matches_worktree() {/,/^}/p" "$gate" > "$work/index.sh"
 ) > "$work/index.fails" 2>&1 || echo "the index case could not run" >> "$work/index.fails"
 while read -r why; do fail "index_matches_worktree: $why"; done < "$work/index.fails"
 
+# A gate that ends red keeps what its lanes said (GATE_KEEP_LOGS), the jobserver pipe left out,
+# with the marker scripts/prune-kept-logs.sh looks for; a green one keeps nothing. The prune
+# removes only what carries the marker.
+sed -n "/^end_lanes() {/,/^}/p" "$gate" > "$work/end.sh"
+[ -s "$work/end.sh" ] || fail "no end_lanes() in $gate"
+(
+  keep="$work/kept/gate-x"
+  for end in 3 0; do
+    logs="$work/end-$end"
+    mkdir -p "$logs/state" && echo "a lane said this" > "$logs/size" && echo row > "$logs/state/tests"
+    mkfifo "$logs/jobserver"
+    bash -c "lane_pids=(); lane_logs='$logs'; GATE_KEEP_LOGS='$keep'; . '$work/end.sh'; trap end_lanes EXIT; exit $end" 2> /dev/null || true
+    [ ! -e "$logs" ] || echo "exit $end: the lane logs were not removed"
+  done
+  runs=("$keep"/*/)
+  [ "${#runs[@]}" -eq 1 ] || echo "kept ${#runs[@]} runs, not the red one alone"
+  run="${runs[0]}"
+  case "$run" in *-exit3/) ;; *) echo "the run kept is not named for exit 3: $run" ;; esac
+  grep -qx "a lane said this" "$run/size" || echo "a lane's log was not kept"
+  grep -qx row "$run/state/tests" || echo "the lane state was not kept"
+  [ ! -e "$run/jobserver" ] || echo "the jobserver pipe was kept"
+  [ -f "$run/.orion-gate-kept" ] || echo "no marker"
+  mkdir "$keep/not-the-gates"
+  scripts/prune-kept-logs.sh "$work/kept/gate-x.log" > /dev/null
+  [ ! -e "$run" ] || echo "the prune left a kept run"
+  [ -d "$keep/not-the-gates" ] || echo "the prune removed a directory without the marker"
+) > "$work/end.fails" 2>&1 || echo "the kept-logs case could not run" >> "$work/end.fails"
+while read -r why; do fail "kept lane logs: $why"; done < "$work/end.fails"
+
 [ "$failures" -eq 0 ] || exit 1
 echo "gate self-test passed"
