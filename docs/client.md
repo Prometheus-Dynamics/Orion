@@ -808,6 +808,22 @@ clicks.publish(0, BigInt(Date.now()) * 1000000n, payload);
 const result = await orion.run({ name: "pump.start" }, (step) => show(step.percent));
 ```
 
+A subscriber may ask for what was published before it, as `subscribe_back` does: a third
+argument `{ withinMs, count, after }`. What matches comes first, each sample with `history`
+set and the first with `truncated` set if something may be missing before it, then what is
+published from then on. `subscription.cursor()` is where it is (`time`, `n`, `boot`); a page
+that keeps it and connects again carries on with `{ after: cursor }`, nothing sent twice or
+missed. The page does not reconnect by itself: it connects again and subscribes again. A
+board below level 8 (`HISTORY_LEVEL`; `orion.level` is what the board said) is not asked, and
+the subscribe is rejected with `TooOld`.
+
+```js
+const level = await orion.subscribe("tank.level", draw, { withinMs: 10_000 });
+// ... the page's connection ends; later:
+const again = await Orion.connect("ws://board.local:8080/orion", "dashboard");
+await again.subscribe("tank.level", draw, { withinMs: 10_000, after: level.cursor() });
+```
+
 A request the board refuses throws `Refused`, with the board's code in `code`. Records, files
 and workloads are not in the web client. After changing `src/orion.ts`, run
 `web/client/build.sh`; a test fails if `dist/` is not the build of the source.

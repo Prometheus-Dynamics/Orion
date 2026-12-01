@@ -807,6 +807,11 @@ what to change.
   on the board's socket that asks for history gets what one across the network gets: `count`
   applied, `HISTORY` and `TRUNCATED` marked (**Change**: on the board `count` was not applied
   and nothing was marked). No interface changes; no wire changes; level 8.
+- **I154.** The web client: `subscribe(topic, onsample, back?)` with `Back { withinMs, count,
+  after }`, `Cursor`, `Subscription.cursor()`, `Sample.history` and `.truncated`,
+  `Orion.level`, `HISTORY_LEVEL`, `TooOld` (**Add**). A subscribe that asks for nothing sends
+  the same bytes as before; one that asks is never sent to a board below level 8. No wire
+  changes; level 8.
 
   A device is not a caller, so run handles are not its to use. The C library has no actions.
 

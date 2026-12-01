@@ -8,6 +8,13 @@
 //   const level = await orion.subscribe("tank.level", (sample) => draw(sample));
 //   const result = await orion.run({ name: "pump.start", resource: "pump" });
 //
+// A subscriber may ask for what was published before it subscribed, and carry on from where
+// it was after the page reconnects:
+//
+//   const level = await orion.subscribe("tank.level", draw, { withinMs: 10_000 });
+//   ... later, on a new connection:
+//   await again.subscribe("tank.level", draw, { withinMs: 10_000, after: level.cursor() });
+//
 // A browser cannot map a board's memory, so it is a subscriber and a publisher "without a
 // ring": samples reach it, and leave it, as messages. The board sends a page only what the
 // page's connection has room for, and after a loss skips to the next sample that stands on
@@ -22,6 +29,8 @@ const REVISION_MISMATCH = 5;
 const BUSY = 3;
 const NO_SESSION = 6;
 const MAX_FRAME = 64 * 1024;
+/** The protocol level from which a board sends a subscriber what was published before it. */
+export const HISTORY_LEVEL = 8;
 /** The roles a page asks for: a client, and a provider so that it may publish. */
 const ROLES = (1 << 0) | (1 << 1);
 /** The type of a topic's field. */
@@ -74,6 +83,20 @@ export class TurnedAway extends Error {
     constructor(message) {
         super(message);
         this.name = "TurnedAway";
+    }
+}
+/**
+ * Asked of a board too old to know it: its protocol level is below the one needed. Nothing was
+ * sent.
+ */
+export class TooOld extends Error {
+    level;
+    needed;
+    constructor(level, needed) {
+        super(`the board is at protocol level ${level}, and this needs ${needed}`);
+        this.level = level;
+        this.needed = needed;
+        this.name = "TooOld";
     }
 }
 /** How long `Orion.connect` waits between tries: a way in is tried again soon, and never backed off. */
@@ -247,6 +270,9 @@ export class Subscription {
     onstatus = null;
     /** @internal */
     handle = null;
+    /** @internal The board's boot, from its answer. */
+    boot = 0n;
+    place = null;
     /** @internal */
     constructor(orion, topic, 
     /** @internal */
@@ -258,6 +284,20 @@ export class Subscription {
     /** Ends the subscription. */
     close() {
         this.orion.unsubscribe(this);
+    }
+    /** Where it is in the topic, once it has read a sample; `Back.after` carries on from it. */
+    cursor() {
+        return this.place === null ? null : { ...this.place };
+    }
+    /** @internal It read a sample of `time`. */
+    saw(time) {
+        const place = this.place;
+        if (place !== null && place.boot === this.boot && place.time >= time) {
+            if (place.time === time)
+                place.n += 1;
+            return;
+        }
+        this.place = { time, n: 1, boot: this.boot };
     }
 }
 /** A topic this page publishes. */
@@ -287,6 +327,8 @@ export class Orion {
     socket;
     /** The board's name. */
     node = "";
+    /** The board's protocol level, from its welcome: 0 from a board too old to say. */
+    level = 0;
     /** Called once when the connection ends, for whatever reason. */
     onclose = null;
     seq = 0;
@@ -384,6 +426,7 @@ export class Orion {
                     // Appended: a board too old to say has three heartbeats.
                     const idleMs = welcome.rest > 0 ? welcome.uint() : 0;
                     orion.idleMs = idleMs > 0 ? idleMs : heartbeatMs * 3;
+                    orion.level = welcome.rest > 0 ? welcome.uint() : 0;
                     // Heard from at least twice in every heartbeat, so the board never gives up on a
                     // page that is merely quiet; and, when the page asked, a board silent for its idle
                     // time is taken for gone.
@@ -434,9 +477,11 @@ export class Orion {
     /**
      * Subscribes to `topic`, or to `node/topic` for another board's. `onsample` is given each
      * sample as it arrives. Resolves when the board has taken the subscription; the topic
-     * may not have been declared yet, and `status` and `onstatus` say when it is.
+     * may not have been declared yet, and `status` and `onstatus` say when it is. `back` asks
+     * for what was published before (`Back`); a board too old to send it is not asked, and the
+     * promise is rejected with `TooOld`.
      */
-    subscribe(topic, onsample) {
+    subscribe(topic, onsample, back = {}) {
         const [node, name] = topic.includes("/") ? topic.split("/", 2) : [undefined, topic];
         const body = new Writer();
         if (node === undefined)
@@ -444,6 +489,14 @@ export class Orion {
         else
             body.u8(1).str(node);
         body.str(name).blob(new Uint8Array()).uint(0).uint(0);
+        const withinMs = Math.min(Math.max(0, Math.ceil(back.withinMs ?? 0)), 0xffffffff);
+        const count = back.count ?? 0;
+        const after = back.after ?? null;
+        if (withinMs !== 0 || count !== 0 || after !== null) {
+            if (this.level < HISTORY_LEVEL)
+                return Promise.reject(new TooOld(this.level, HISTORY_LEVEL));
+            body.uint(withinMs).uint(count).uint(after?.time ?? 0n).uint(after?.n ?? 0).uint(after?.boot ?? 0n);
+        }
         const subscription = new Subscription(this, topic, onsample);
         const seq = this.send(67 /* Kind.TopicSubscribe */, body.done());
         this.asked.set(seq, subscription);
@@ -557,15 +610,22 @@ export class Orion {
                 break;
             case 69 /* Kind.TopicSample */: {
                 const handle = reader.uint();
+                const field = reader.uint();
+                const time = reader.big();
+                const flags = reader.u8();
                 const sample = {
-                    field: reader.uint(),
-                    time: reader.big(),
-                    othersDepend: (reader.u8() & 1) !== 0,
+                    field,
+                    time,
+                    othersDepend: (flags & 1) !== 0,
+                    history: (flags & 2) !== 0,
+                    truncated: (flags & 4) !== 0,
                     payload: reader.blob(),
                 };
                 for (const subscription of this.subscriptions) {
-                    if (subscription.handle === handle)
+                    if (subscription.handle === handle) {
+                        subscription.saw(time);
                         subscription.onsample(sample);
+                    }
                 }
                 break;
             }
@@ -579,6 +639,11 @@ export class Orion {
                 if (subscription !== undefined) {
                     this.asked.delete(seq);
                     subscription.handle = handle;
+                    // Then whether memory came with it and the ring's size, unused here; appended, the
+                    // board's boot, which a board too old to say leaves 0.
+                    reader.bool();
+                    reader.big();
+                    subscription.boot = reader.rest > 0 ? reader.big() : 0n;
                     subscription.declaration = this.declared;
                     this.declared = null;
                     this.status(subscription, Status.Live);

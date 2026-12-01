@@ -3,6 +3,6 @@
 # test can tell when the two have drifted apart.
 set -eu
 cd "$(dirname "$0")"
-[ -d node_modules/typescript ] || npm install --no-audit --no-fund
+[ -d node_modules/typescript ] || npm ci --no-audit --no-fund
 npx tsc -p tsconfig.json
 sha256sum src/orion.ts | cut -d' ' -f1 > dist/source.sha256

@@ -3,5 +3,7 @@
 
 #[path = "client.rs"]
 mod client;
+#[path = "history.rs"]
+mod history;
 #[path = "video.rs"]
 mod video;
