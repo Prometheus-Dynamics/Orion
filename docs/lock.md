@@ -845,6 +845,9 @@ what to change.
   aliases claimed apart and never renamed, and services under the board's own name.
   `orion_mdns::Announce::aliases`, `Service::kind` as `Cow<'static, str>` (**Change**);
   `Named::aliases`, `Claim`, `ASK_AGAIN` (**Add**). No wire changes; level 10.
+- **I165.** The stub board's shell: `orion_stubs::Options::shell`, a session helper's path
+  (**Add**), and the `orion-stub-shell-helper` binary in `orion-stubs`. Test crates only; no
+  wire changes; level 10.
 
 ## Builds
 

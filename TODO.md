@@ -334,6 +334,7 @@ One binary, packaging, the graph bridge (dropped), failure drills and the hardwa
 - [x] [I161](docs/prs/I161.md) A workload kept but stopped (wave 19; needs I160)
 - [x] [I164](docs/prs/I164.md) The shm crates at 07d6f06b (wave 19; needs I161)
 - [x] [I163](docs/prs/I163.md) Names and services the image declares (wave 19; needs I164)
+- [x] [I165](docs/prs/I165.md) The stub board offers a shell when a test asks (wave 19; needs I163)
 - [x] [I98](docs/prs/I98.md) Files in a root work under node logic's unit: it no longer has openat2 refused, and a sandbox that refuses it is named (wave 19; needs I97)
 - [x] [I97](docs/prs/I97.md) A write may say which version it is based on, and is refused if the record was written since (wave 19; needs I96)
 - [x] [I96](docs/prs/I96.md) A note for porting a program from dev to next (wave 19; needs I94)

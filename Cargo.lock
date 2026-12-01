@@ -2345,6 +2345,7 @@ dependencies = [
 name = "orion-stubs"
 version = "1.0.1-dev"
 dependencies = [
+ "orion",
  "orion-action-list",
  "orion-broker",
  "orion-broker-buffers",
@@ -2365,6 +2366,8 @@ dependencies = [
  "orion-reply",
  "orion-scratch",
  "orion-server",
+ "orion-shell",
+ "orion-ssh",
  "orion-store",
  "orion-tcp",
  "orion-time",

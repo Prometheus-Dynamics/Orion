@@ -48,6 +48,11 @@ Nothing is stood in for. A client is answered, and refused, by the same code as 
 | `granted` | none | Operators the board trusts with less than everything, from the start: `Granted { key, read, actions }`, as an administrator would have granted them (`actions` are names, or prefixes ending in `*`) |
 | `conf` | empty | More `orion.conf` lines (see [settings.md](settings.md)). A key set here replaces the board's own line for it |
 
+A shell over the session (`Orion::shell`) is on, as on a board (`shell`), and starts in
+`ssh.helper`. That is the running program unless set, and a test binary is not one: give the
+path of an `orion` binary in `conf` (`ssh.helper = ...`). The shell runs as the test's own
+account; asked for another, it is refused `denied`, as on a board whose comm core is not root.
+
 ## Taking parts away
 
 - `stop_node()` stops node logic as when its service stops. What is node logic's (records,
@@ -150,6 +155,13 @@ for node logic. It stays for what the test board cannot do:
 - `orion_stubs::older` stands in for a node of an older revision, to test what a newer client
   does with one;
 - the client's tests use the stand-ins to answer what a real board would need a setup for.
+
+A stub board has no shell unless `Options::shell` names a session helper to start one in.
+Within this repository that is `orion-stub-shell-helper`, the stubs' own
+(`env!("CARGO_BIN_EXE_orion-stub-shell-helper")` in their tests); elsewhere, an `orion`
+binary. The shell is the comm core's own service and runs as the test's account. Without the
+option, `Orion::shell` is refused `not supported`, as before
+(`crates/testing/stubs/tests/shell.rs`).
 
 The stub and the node share the action list. Actions are not a stand-in:
 `orion_stubs::router::Router` passes every action request to node logic's own list

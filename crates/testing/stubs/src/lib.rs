@@ -15,6 +15,7 @@
 pub mod older;
 pub mod receiver;
 pub mod router;
+mod shell;
 pub mod store;
 pub mod tracker;
 
@@ -65,6 +66,12 @@ pub struct Options {
     /// The additive level its welcome names: this build's by default, lower to stand in for
     /// an older node.
     pub level: u16,
+    /// A shell on the board (`Orion::shell`), started in this session helper: the stubs'
+    /// `orion-stub-shell-helper` (`env!("CARGO_BIN_EXE_orion-stub-shell-helper")` in this
+    /// crate's tests), or an `orion` binary, which is its own helper. The shell runs as the
+    /// test's own account. None by default: no shell service, and an open is refused as a kind
+    /// the board does not know.
+    pub shell: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -80,6 +87,7 @@ impl Default for Options {
             idle_ms: 0,
             enrollment_key: None,
             level: Limits::default().level,
+            shell: None,
         }
     }
 }
@@ -350,6 +358,7 @@ impl Board {
             idle_ms,
             enrollment_key,
             level,
+            shell,
         } = options;
         use std::os::unix::fs::MetadataExt;
         // Whoever owns the directory runs the test, and may be the node logic.
@@ -378,6 +387,7 @@ impl Board {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let (control, mut controls) = tokio::sync::mpsc::unbounded_channel::<Control>();
         let (path, on_shelf, board_keys) = (socket.clone(), shelf.clone(), keys.clone());
+        let state_dir = dir.to_path_buf();
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -423,6 +433,15 @@ impl Board {
                     Some(broker.topics()),
                 ));
                 comm.add_service(KeysService::new(node.clone(), board_keys.clone()));
+                if let Some(helper) = shell {
+                    comm.add_service(shell::service(
+                        &comm,
+                        security,
+                        board_keys.clone(),
+                        helper,
+                        &state_dir,
+                    ));
+                }
                 comm.add_service(devices.watch(broker));
                 // The clock is answered for, and nothing more: no sync, nothing served.
                 let _time = orion_time::TimeSync::start(
