@@ -818,6 +818,8 @@ what to change.
   shm-ring-doorbell (`Watcher`, `Doorbell::watcher`, `Doorbell::awake`). The gate checks that
   every manifest and lock file names that repository at the one revision. No interface
   changes; no wire changes; level 8.
+- **I156.** Node logic publishes `orion.records` (`revision`, `started_ms`), and
+  `orion_node_app::RECORDS_TOPIC`, `Records::revision` (**Add**). No wire changes; level 8.
 
 ## Builds
 

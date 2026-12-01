@@ -51,7 +51,7 @@ pub(crate) const ACTION_FIELDS: [Field<'static>; 2] = [
     },
 ];
 
-fn wall() -> Duration {
+pub(crate) fn wall() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

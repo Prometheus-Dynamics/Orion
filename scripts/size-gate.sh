@@ -64,7 +64,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6646000
+ORION_HOST=6648000
 CAPI_HOST=751000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
@@ -93,6 +93,12 @@ CAPI_HOST=751000
 # marking and reading 308 B, Vec growth, unwind tables). Cut first: plan made non-generic, so
 # it is compiled once and not in each crate that calls it, which left orion -704 and the
 # board's file -2,560 under I152. 747,000 to 751,000, granted; orion's limits unchanged.
+# Raised at I156 for gap 3, one number for "something changed", 2026-12-01 (docs/prs/I156.md):
+# orion for this machine 6,647,112 measured, +1,416 over I155 (I155 left 304 B): the topic
+# orion.records declared, its two fields published, and one warning when it cannot be
+# declared, all inlined into node logic's run loop. Kept: the warning (about 300 B), as a
+# revision missing unsaid is worse. 6,646,000 to 6,648,000, granted; the board's file,
+# 5,588,608 (+1,096), and the library are under their limits, unchanged.
 # A board's files, static musl. aarch64, the one run on a board: orion-recovery as measured at
 # I72 (docs/prs/I72.md), measured on 2026-11-22; its limit was not raised. I72 is 2,759,704,
 # +20,144 over I71's 2,739,560: a listener for each interface on the network and SSH ways in,

@@ -109,7 +109,7 @@ move is the program's choice; an address in a label still works on the same boar
 | `resources` merged from both sides | `orion.resources(prefix)`: lists what is there, each with its topics and actions, with no code for the kind | exists |
 | A workload's `observed_state` | `workloads().status(name)` and `.wait(..)`: pending, starting, running, stopping, gone, failed or lost | renamed |
 | Leases told to a provider (`LocalProviderEvent::LeasesChanged`) | `records().watch(RecordClass::Lease, prefix, after)` | renamed |
-| A single revision for "the state" | none. Each record has its own stamp | **gap** if the program needs one number that moves when anything does |
+| A single revision for "the state" | the topic `orion.records`: `revision`, which moves on every change to any record, and `started_ms`, which says when it started counting again. The board's own, not the cluster's | changed |
 
 ## Writing what should be
 
@@ -260,7 +260,8 @@ decided.
 2. **Compare before write: closed.** A write may say which version it is based on, and is
    refused as stale if the record was written since. It is strict on one board, and last
    write wins across boards.
-3. **One number for "something changed".** `dev` had a revision for the whole state.
+3. **One number for "something changed": closed.** The topic `orion.records` has `revision`,
+   which moves on every change to any record, and `started_ms`. It is the board's own count.
 4. **History for a remote subscriber: closed.** `subscribe_back` asks for the last N
    milliseconds, the last N of each field, or what came after a cursor, sent first and flagged
    `HISTORY`; a reconnect carries on from the subscriber's cursor. C asks for it with

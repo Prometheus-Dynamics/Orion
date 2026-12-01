@@ -419,6 +419,17 @@ holds 1,024 changes, then stops taking them, and once the program has read what 
 watch asks for everything newer than the last change it was given. No record is missed; one
 that changed several times in between is seen at its latest.
 
+**One number for "something changed".** Node logic publishes the topic `orion.records`:
+`revision`, how many changes to the records it has taken in, and `started_ms`, when it started
+(milliseconds after the epoch). Every change counts, of every class, desired or observed,
+written on this board or merged from another: one for each record changed, and one when more
+changed at once than node logic kept track of. A read never moves it. A program keeps the pair
+it last acted on and acts again when either differs; `started_ms` tells a count that started
+again with node logic from one that went back. The count is the board's own: two boards with
+the same records have different counts. A subscriber is given the newest at once (on the
+board, with `Back { count: 1, .. }`), then each new one. It needs no level: a board without
+it has no such topic.
+
 ## Actions
 
 `orion-actions`. An action does one thing once. Orion ships almost none: the list is open, and

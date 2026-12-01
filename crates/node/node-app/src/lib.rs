@@ -27,6 +27,7 @@ mod peers;
 #[cfg(feature = "pull")]
 mod pull;
 pub mod records;
+mod revision;
 mod send;
 mod served;
 #[cfg(feature = "slow")]
@@ -56,6 +57,7 @@ use logic::{Direct, Logic};
 pub use orion_action_list::Actions;
 pub use orion_reply::{Asked, Out};
 pub use records::Records;
+pub use revision::RECORDS_TOPIC;
 
 /// The topic node logic publishes what happens to action runs on.
 pub const ACTIONS_TOPIC: &str = "orion.actions";
@@ -224,6 +226,9 @@ pub struct Node {
     /// Why no file under a root or the store can be opened here, and each root refused, a
     /// line each, if any: said as the hello fact `files`.
     files_refused: Option<String>,
+    /// When node logic started, in milliseconds after the epoch: said beside the records'
+    /// revision, which starts again with it.
+    started_ms: u64,
     scratch: Vec<u8>,
 }
 
@@ -345,6 +350,7 @@ impl Node {
             served_writing: None,
             unsaved_since: None,
             files_refused,
+            started_ms: u64::try_from(logic::wall().as_millis()).unwrap_or(u64::MAX),
             scratch: vec![0; 64 * 1024],
         })
     }
@@ -566,6 +572,7 @@ impl Node {
                 None
             }
         };
+        let mut revision = revision::Revision::declare(&topics, self.started_ms);
         // Where files cannot be opened, the board says so in its hello: a fact, for as long
         // as node logic is here.
         let _files_fact = self.files_refused.as_deref().and_then(|why| {
@@ -607,6 +614,9 @@ impl Node {
             }
             if let Err(error) = self.turn(&client, progress.as_mut()) {
                 return (!stopping).then_some(error);
+            }
+            if let Some(revision) = &mut revision {
+                revision.say(self.logic.borrow().records.revision());
             }
             if stopping && self.logic.borrow().actions.running() == 0 {
                 return None;
