@@ -18,7 +18,7 @@ test = false
 no_std = true
 
 [dependencies]
-orion-device-core = { path = "../core" }
+orion-device-core = { path = "../core", default-features = false }
 orion-device-firmware = { path = "../firmware" }
 orion-msg-topics = { path = "../../core/msg-topics" }
 orion-wire = { path = "../../core/wire", default-features = false }

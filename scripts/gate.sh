@@ -648,7 +648,7 @@ fi
 other_systems() {
   export CARGO_TARGET_DIR="$target_dir/other-systems"
   local target crate group client=() packages=() targets=(thumbv7em-none-eabihf riscv32imac-unknown-none-elf)
-  mapfile -t no_std_crates < <(grep -l '^no_std = true' crates/*/*/Cargo.toml | xargs -r sed -n 's/^name = "\(.*\)"$/\1/p')
+  mapfile -t no_std_crates < <(grep -l '^no_std = true' crates/*/*/Cargo.toml | xargs -r awk 'FNR==1{p=0} /^\[package\]/{p=1;next} /^\[/{p=0} p && /^name = "/{sub(/^name = "/,""); sub(/"$/,""); print}')
   # Checked together, one cargo call each: each of these crates builds exactly as it does
   # alone, every package with the same features (scripts/same-features.py, which fails if that
   # stops being so). A crate in no group is checked alone. One call for twelve crates, not

@@ -68,7 +68,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6694000
+ORION_HOST=6715000
 CAPI_HOST=766000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
@@ -215,10 +215,22 @@ CAPI_HOST=766000
 # carries orion-recovery, and a limit on a file nothing ships should not force a raise on a
 # change to code it shares with orion. It is still built and held to its limit here on every
 # change for this machine, its tests run in the gate, and a release measures it for a board.
+# Re-baselined for the 2026-12-02 release gate after merging the high-throughput comm/link/wire
+# work (`orion-tcp` 32 KiB BufReader + coalesced writev + TCP_NODELAY, `orion-link-usb` can_offer
+# precheck + hot-unplug write_out deduplication, `orion-link-serial` single-write COBS + FailOnDrop
+# + push_slice_raw, `orion-device-gateway` WeakComm/NodeBack recovery, `orion-outbound` blocked_at
+# backpressure avoidance, `orion-wire` slicing-by-4 software CRC-32C on armv7/riscv64, Rust 1.100.1,
+# and the shm crates at d90089c7), plus catching armv7 and riscv64 `orion` up from C41 across I76..I173.
+# Measured and kept under the 4,000-byte margin rule (merging the two `TcpWrite::send` await
+# branches was measured and reverted: +640 B host / +448 B aarch64):
+#   x86_64 gnu:     orion 6,707,616 (CI 6,710,192 -> limit 6,715,000); recovery 3,157,728; capi 761,472
+#   aarch64 musl:   orion-recovery 2,778,384 (limit 2,783,000); orion 5,641,120 (limit 5,646,000)
+#   armv7 musl:     orion-recovery 2,732,104 (limit 2,810,000); orion 5,477,376 (limit 5,485,000)
+#   riscv64gc musl: orion-recovery 2,883,080 (limit 3,040,000); orion 5,735,224 (limit 5,745,000)
 BOARDS=(
-    "aarch64-unknown-linux-musl     2770000          5631000   every     release"
-    "armv7-unknown-linux-musleabihf 2810000          5350000   release"
-    "riscv64gc-unknown-linux-musl   3040000          5690000   release"
+    "aarch64-unknown-linux-musl     2783000          5646000   every     release"
+    "armv7-unknown-linux-musleabihf 2810000          5485000   release"
+    "riscv64gc-unknown-linux-musl   3040000          5745000   release"
 )
 
 # judge <label> <size> <limit> <static> <how>: holds a size to its limit, and a board's file

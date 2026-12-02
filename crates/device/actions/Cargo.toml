@@ -18,7 +18,7 @@ no_std = true
 
 [dependencies]
 orion-check = { path = "../../core/check" }
-orion-device-core = { path = "../core" }
+orion-device-core = { path = "../core", default-features = false }
 orion-msg-actions = { path = "../../core/msg-actions" }
 orion-wire = { path = "../../core/wire", default-features = false }
 

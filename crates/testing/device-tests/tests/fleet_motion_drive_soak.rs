@@ -21,7 +21,7 @@ use orion_device_topics::{PeerHealthConfig, PeerHealthMonitor, PeerHealthState, 
 use orion_stubs::Board;
 
 use crate::common::motion_soak::{
-    BOARDS, GATE_ACTIVE, GATE_CAUTION, GATE_NO_SOURCE, GATE_SAFETY_STOPPED, RADAR_BREACH,
+    BOARDS, DRIVE_ACTIVE, DRIVE_CAUTION, DRIVE_NO_SOURCE, DRIVE_SAFETY_STOPPED, RADAR_BREACH,
     RADAR_CAUTION, RADAR_CLEAR, Shared, spawn_auto_planner, spawn_drive_controller, spawn_imu_mcu,
     spawn_radar_mcu, spawn_teleop_override,
 };
@@ -110,7 +110,7 @@ fn run_motion_drive_soak(nominal_imu: u32, print_report: bool) {
     sh.auto_enabled.store(true, Ordering::Release);
     sh.live.store(true, Ordering::Release);
     until("autonomous prio 1 driving at full speed", || {
-        (sh.ctrl_eff_gate.load(Ordering::Acquire) == GATE_ACTIVE
+        (sh.ctrl_eff_gate.load(Ordering::Acquire) == DRIVE_ACTIVE
             && sh.ctrl_eff_source.load(Ordering::Acquire) == 1
             && sh.ctrl_eff_vx.load(Ordering::Acquire) == 1_400
             && sh.ctrl_eff_scale_q8.load(Ordering::Acquire) == SCALE_Q8_FULL
@@ -123,7 +123,7 @@ fn run_motion_drive_soak(nominal_imu: u32, print_report: bool) {
     until(
         "teleop prio 2 preempts autonomous with symmetric clamp",
         || {
-            (sh.ctrl_eff_gate.load(Ordering::Acquire) == GATE_ACTIVE
+            (sh.ctrl_eff_gate.load(Ordering::Acquire) == DRIVE_ACTIVE
                 && sh.ctrl_eff_source.load(Ordering::Acquire) == 2
                 && sh.ctrl_eff_vx.load(Ordering::Acquire) == 2_000
                 && sh.ctrl_eff_vy.load(Ordering::Acquire) == -1_200
@@ -138,7 +138,7 @@ fn run_motion_drive_soak(nominal_imu: u32, print_report: bool) {
     until(
         "caution zone linearly derates teleop to 50% (1000, -600, 4500)",
         || {
-            (sh.ctrl_eff_gate.load(Ordering::Acquire) == GATE_CAUTION
+            (sh.ctrl_eff_gate.load(Ordering::Acquire) == DRIVE_CAUTION
                 && sh.ctrl_eff_source.load(Ordering::Acquire) == 2
                 && sh.ctrl_eff_scale_q8.load(Ordering::Acquire) == 128
                 && sh.ctrl_eff_vx.load(Ordering::Acquire) == 1_000
@@ -153,7 +153,7 @@ fn run_motion_drive_soak(nominal_imu: u32, print_report: bool) {
     until(
         "hard (0, 0, 0) E-stop clamp under active full-speed teleop",
         || {
-            (sh.ctrl_eff_gate.load(Ordering::Acquire) == GATE_SAFETY_STOPPED
+            (sh.ctrl_eff_gate.load(Ordering::Acquire) == DRIVE_SAFETY_STOPPED
                 && sh.ctrl_eff_vx.load(Ordering::Acquire) == 0
                 && sh.ctrl_eff_vy.load(Ordering::Acquire) == 0
                 && sh.ctrl_eff_omega.load(Ordering::Acquire) == 0
@@ -166,7 +166,7 @@ fn run_motion_drive_soak(nominal_imu: u32, print_report: bool) {
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(
         sh.ctrl_eff_gate.load(Ordering::Acquire),
-        GATE_SAFETY_STOPPED
+        DRIVE_SAFETY_STOPPED
     );
     assert_eq!(
         (
@@ -182,7 +182,7 @@ fn run_motion_drive_soak(nominal_imu: u32, print_report: bool) {
     sh.radar_mode.store(RADAR_CLEAR, Ordering::Release);
     until("recover from E-stop back to active teleop", || {
         (sh.ctrl_recoveries.load(Ordering::Acquire) >= 1
-            && sh.ctrl_eff_gate.load(Ordering::Acquire) == GATE_ACTIVE
+            && sh.ctrl_eff_gate.load(Ordering::Acquire) == DRIVE_ACTIVE
             && sh.ctrl_eff_source.load(Ordering::Acquire) == 2)
             .then_some(())
     });
@@ -191,7 +191,7 @@ fn run_motion_drive_soak(nominal_imu: u32, print_report: bool) {
     until(
         "teleop TTL expires -> handback to autonomous prio 1",
         || {
-            (sh.ctrl_eff_gate.load(Ordering::Acquire) == GATE_ACTIVE
+            (sh.ctrl_eff_gate.load(Ordering::Acquire) == DRIVE_ACTIVE
                 && sh.ctrl_eff_source.load(Ordering::Acquire) == 1
                 && sh.ctrl_eff_vx.load(Ordering::Acquire) == 1_400
                 && sh.ctrl_handbacks.load(Ordering::Acquire) >= 1)
@@ -201,7 +201,7 @@ fn run_motion_drive_soak(nominal_imu: u32, print_report: bool) {
 
     sh.auto_enabled.store(false, Ordering::Release);
     until("all sources expired -> fail-safe hard (0, 0, 0)", || {
-        (sh.ctrl_eff_gate.load(Ordering::Acquire) == GATE_NO_SOURCE
+        (sh.ctrl_eff_gate.load(Ordering::Acquire) == DRIVE_NO_SOURCE
             && sh.ctrl_eff_vx.load(Ordering::Acquire) == 0
             && sh.ctrl_eff_vy.load(Ordering::Acquire) == 0
             && sh.ctrl_eff_omega.load(Ordering::Acquire) == 0

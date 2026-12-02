@@ -40,10 +40,10 @@ pub const RADAR_CLEAR: u8 = 0;
 pub const RADAR_CAUTION: u8 = 1;
 pub const RADAR_BREACH: u8 = 2;
 
-pub const GATE_ACTIVE: u8 = 1;
-pub const GATE_CAUTION: u8 = 2;
-pub const GATE_NO_SOURCE: u8 = 3;
-pub const GATE_SAFETY_STOPPED: u8 = 4;
+pub const DRIVE_ACTIVE: u8 = 1;
+pub const DRIVE_CAUTION: u8 = 2;
+pub const DRIVE_NO_SOURCE: u8 = 3;
+pub const DRIVE_SAFETY_STOPPED: u8 = 4;
 
 static BYTES_FIELD: [Field; 1] = [Field::new("payload", FieldType::Bytes, "")];
 const fn topic(name: &'static str, history: u32, max: usize) -> TopicSpec {
@@ -138,10 +138,10 @@ fn make_beacon(now_ms: u32, drops: u32, locked: bool, streaming: bool) -> Health
 
 fn gate_code(g: TwistGateReason) -> u8 {
     match g {
-        TwistGateReason::Active => GATE_ACTIVE,
-        TwistGateReason::CautionDerated => GATE_CAUTION,
-        TwistGateReason::NoActiveSource => GATE_NO_SOURCE,
-        TwistGateReason::SafetyStopped(_) => GATE_SAFETY_STOPPED,
+        TwistGateReason::Active => DRIVE_ACTIVE,
+        TwistGateReason::CautionDerated => DRIVE_CAUTION,
+        TwistGateReason::NoActiveSource => DRIVE_NO_SOURCE,
+        TwistGateReason::SafetyStopped(_) => DRIVE_SAFETY_STOPPED,
         TwistGateReason::BrakeRequested => 5,
     }
 }

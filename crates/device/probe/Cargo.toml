@@ -25,7 +25,7 @@ firmware = ["dep:orion-device-firmware"]
 
 [dependencies]
 orion-device-actions = { path = "../actions", optional = true }
-orion-device-core = { path = "../core" }
+orion-device-core = { path = "../core", default-features = false }
 orion-device-firmware = { path = "../firmware", optional = true }
 orion-device-topics = { path = "../topics", optional = true }
 

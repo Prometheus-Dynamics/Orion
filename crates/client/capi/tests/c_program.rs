@@ -38,16 +38,44 @@ fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Where cargo put a library: beside this test when it built it for the test, or one
-/// directory up when it was built on its own.
+/// Where cargo put a library: beside this test (`deps/`), in a sibling `<hash>/out/` under
+/// `build/orion-capi/` (Rust 1.100+ fine-grained `build-dir` layout), or in an ancestor profile
+/// directory (`target/<profile>`) when built on its own.
 fn library(name: &str) -> PathBuf {
     let test = std::env::current_exe().expect("this test");
     let beside = test.parent().expect("a directory");
-    [beside, beside.parent().expect("the target directory")]
+    if let Some(found) = [beside, beside.parent().expect("the target directory")]
         .iter()
         .map(|dir| dir.join(name))
         .find(|path| path.exists())
-        .unwrap_or_else(|| panic!("{name} is not in {}", beside.display()))
+    {
+        return found;
+    }
+    // Rust 1.100+ places test binaries in `build/orion-capi/<test-hash>/out/` and the crate's
+    // staticlib/cdylib in a sibling `build/orion-capi/<lib-hash>/out/`. Pick the newest match.
+    if let Some(pkg_dir) = beside.parent().and_then(Path::parent)
+        && let Ok(entries) = std::fs::read_dir(pkg_dir)
+    {
+        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("out").join(name);
+            if let Ok(meta) = std::fs::metadata(&candidate) {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                    best = Some((mtime, candidate));
+                }
+            }
+        }
+        if let Some((_, path)) = best {
+            return path;
+        }
+    }
+    beside
+        .ancestors()
+        .take(5)
+        .map(|dir| dir.join(name))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| panic!("{name} is not in or above {}", beside.display()))
 }
 
 fn compile(out: &Path, link: &[&str]) {
