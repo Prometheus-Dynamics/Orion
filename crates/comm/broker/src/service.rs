@@ -122,7 +122,14 @@ impl Service for Broker {
 
     fn closed(&mut self, session: SessionId, sessions: &mut Sessions) {
         let topics = &mut *self.topics.borrow_mut();
-        let ids: Vec<TopicId> = topics.iter().map(|topic| topic.id).collect();
+        let ids: Vec<TopicId> = topics
+            .iter()
+            .filter(|topic| {
+                topic.publisher == Some(session)
+                    || topic.subscribers.iter().any(|sub| sub.session == session)
+            })
+            .map(|topic| topic.id)
+            .collect();
         for id in ids {
             let Some(topic) = topics.get_mut(id) else {
                 continue;

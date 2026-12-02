@@ -215,8 +215,18 @@ impl Roots {
                 self.begin(asked.session, begin, out)?;
                 return Ok(true);
             }
-            kind::FILE_CHUNK => asked.body::<FileChunk<'_>>()?.transfer,
-            kind::FILE_COMMIT => asked.body::<FileCommit>()?.transfer,
+            kind::FILE_CHUNK => {
+                if self.stores.is_empty() {
+                    return Ok(false);
+                }
+                asked.body::<FileChunk<'_>>()?.transfer
+            }
+            kind::FILE_COMMIT => {
+                if self.stores.is_empty() {
+                    return Ok(false);
+                }
+                asked.body::<FileCommit>()?.transfer
+            }
             _ => return Ok(false),
         };
         match self

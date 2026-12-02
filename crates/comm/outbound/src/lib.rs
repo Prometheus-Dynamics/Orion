@@ -327,7 +327,6 @@ impl State {
                     counters.sent += 1;
                     carried.skipping &= !field;
                     carried.blocked_at = None;
-                    made_progress = true;
                 } else {
                     counters.dropped += 1;
                     // What depends on it is of no use now: on to the next independent one.

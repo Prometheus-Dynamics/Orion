@@ -338,14 +338,18 @@ impl Peers {
     }
 
     fn save_agreed(&mut self) {
+        if self
+            .sync
+            .agreed_at()
+            .eq(self.agreed.iter().map(|(peer, at)| (peer, *at)))
+        {
+            return;
+        }
         let agreed: Vec<(NodeName, u64)> = self
             .sync
             .agreed_at()
             .map(|(peer, at)| (peer.clone(), at))
             .collect();
-        if agreed == self.agreed {
-            return;
-        }
         let text: String = agreed
             .iter()
             .map(|(peer, at)| format!("{peer} {at}\n"))

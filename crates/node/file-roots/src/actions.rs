@@ -14,6 +14,7 @@
 //! A run that cannot be done ends `Rejected` (the arguments, a read-only root) or `Failed`
 //! (what the file system said), with the words in its detail.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fmt::Write as _;
@@ -23,7 +24,9 @@ use orion_connect::ClientError;
 use orion_msg_actions::{ActionResult, Claim, Outcome, Register, Target};
 use orion_types::{Escaped, FileName, NodeName};
 use orion_wire::Bytes;
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, mkdirat, renameat_with, unlinkat};
+use rustix::fs::{
+    AtFlags, FileType, Mode, OFlags, RenameFlags, mkdirat, renameat_with, statat, unlinkat,
+};
 use rustix::io::Errno;
 
 use crate::path::{self, At, OWN, PREFIX};
@@ -86,10 +89,11 @@ fn failed(error: Errno) -> (Outcome, String) {
     (Outcome::Failed, path::words(error))
 }
 
-/// One entry of a listing, ordered by its name.
+/// One candidate entry of a listing, ordered by its escaped name. `statat` is deferred until
+/// after the top `PAGE` entries are selected.
 struct Listed {
     name: String,
-    line: String,
+    raw: Vec<u8>,
 }
 
 impl PartialEq for Listed {
@@ -124,15 +128,15 @@ impl Roots {
                     LIST => self.list(&words),
                     REMOVE => self.change(&words, |dir, name| {
                         let name = path::raw(name);
-                        match unlinkat(dir, &name, AtFlags::empty()) {
-                            Err(Errno::ISDIR) => unlinkat(dir, &name, AtFlags::REMOVEDIR),
+                        match unlinkat(dir, &*name, AtFlags::empty()) {
+                            Err(Errno::ISDIR) => unlinkat(dir, &*name, AtFlags::REMOVEDIR),
                             done => done,
                         }
                     }),
                     // As a file is made: what the process's umask leaves, so a root shared by
                     // a group is shared in what is made there too.
                     MKDIR => self.change(&words, |dir, name| {
-                        mkdirat(dir, path::raw(name), Mode::from_raw_mode(0o777))
+                        mkdirat(dir, &*path::raw(name), Mode::from_raw_mode(0o777))
                     }),
                     RENAME => self.rename(&words),
                     _ => rejected("not an action on the roots"),
@@ -172,35 +176,63 @@ impl Roots {
         let dir =
             path::beneath(&root, at.path, OFlags::RDONLY | OFlags::DIRECTORY).map_err(failed)?;
         // The first entries by name after `after`, and no more than a page of them held.
-        let mut page: BinaryHeap<Listed> = BinaryHeap::new();
-        let (mut more, mut bytes) = (false, 0_usize);
-        let dir_name = name.trim_end_matches('/');
-        walk::read(&dir, |_, raw, kind, stat| {
-            let name = Escaped(raw).to_string();
-            if (at.path.is_empty() && name == OWN) || after.is_some_and(|after| *name <= *after) {
-                return;
+        // Defer `statat` until after top-`PAGE` selection so large directories pay <= 128 stats.
+        let mut page: BinaryHeap<Listed> = BinaryHeap::with_capacity(PAGE);
+        let mut more = false;
+        walk::read_names(&dir, &mut |raw_c, _| {
+            let raw = raw_c.to_bytes();
+            if at.path.is_empty() && raw == OWN.as_bytes() {
+                return true;
+            }
+            let name: Cow<'_, str> = match walk::plain_ascii(raw) {
+                Some(plain) => Cow::Borrowed(plain),
+                None => Cow::Owned(Escaped(raw).to_string()),
+            };
+            if after.is_some_and(|after| *name <= *after) {
+                return true;
             }
             if page.len() == PAGE {
-                if page.peek().is_some_and(|last| name < last.name) {
-                    if let Some(last) = page.pop() {
-                        bytes -= last.line.len();
-                    }
+                if page.peek().is_some_and(|last| *name < *last.name) {
+                    let _ = page.pop();
+                    more = true;
                 } else {
                     more = true;
-                    return;
+                    return true;
                 }
-                more = true;
             }
+            page.push(Listed {
+                name: name.into_owned(),
+                raw: raw.to_vec(),
+            });
+            true
+        })
+        .map_err(failed)?;
+        let dir_name = name.trim_end_matches('/');
+        let mut text = String::new();
+        let mut line = String::new();
+        for listed in page.into_sorted_vec() {
+            let Ok(stat) = statat(&dir, listed.raw.as_slice(), AtFlags::SYMLINK_NOFOLLOW) else {
+                // Gone since it was read.
+                continue;
+            };
+            let kind = Kind::from_file_type(FileType::from_raw_mode(stat.st_mode));
             let size = if kind == Kind::File { stat.st_size } else { 0 };
+            let raw = listed.raw.as_slice();
             // Too long a name, with its directory's, for any request to carry: listed, and
             // said to be out of reach.
-            let reached = FileName::new(&format!("{dir_name}/{name}")).is_ok();
-            let mut line = String::new();
+            let reached = dir_name.len() + 1 + listed.name.len() <= FileName::MAX;
+            line.clear();
             if !reached {
                 line.push_str("long ");
             }
-            let _ = write!(line, "{} {size} {} {name}", kind.word(), stat.st_mtime);
-            if name.as_bytes() != raw {
+            let _ = write!(
+                line,
+                "{} {size} {} {}",
+                kind.word(),
+                stat.st_mtime,
+                listed.name
+            );
+            if listed.name.as_bytes() != raw {
                 // What it shows as, when that is not how it is carried.
                 line.push(' ');
                 line.extend(String::from_utf8_lossy(raw).chars().map(|c| {
@@ -212,20 +244,11 @@ impl Roots {
                 }));
             }
             line.push('\n');
-            bytes += line.len();
-            page.push(Listed { name, line });
-            // Over its bytes, the page gives up its last names by order, until it fits.
-            while bytes > PAGE_BYTES && page.len() > 1 {
-                if let Some(last) = page.pop() {
-                    bytes -= last.line.len();
-                }
+            if !text.is_empty() && text.len() + line.len() > PAGE_BYTES {
                 more = true;
+                break;
             }
-        })
-        .map_err(failed)?;
-        let mut text = String::new();
-        for listed in page.into_sorted_vec() {
-            text.push_str(&listed.line);
+            text.push_str(&line);
         }
         if more {
             text.push_str("more\n");
@@ -294,8 +317,14 @@ impl Roots {
         } else {
             RenameFlags::NOREPLACE
         };
-        renameat_with(&old, path::raw(from_last), &new, path::raw(to_last), flags)
-            .map_err(failed)?;
+        renameat_with(
+            &old,
+            &*path::raw(from_last),
+            &new,
+            &*path::raw(to_last),
+            flags,
+        )
+        .map_err(failed)?;
         Ok(String::new())
     }
 }

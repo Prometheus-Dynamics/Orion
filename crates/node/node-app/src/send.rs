@@ -286,8 +286,10 @@ impl Sends {
                     return Ok(());
                 }
                 let want = ((run.size - received) as usize).min(run.chunk);
-                self.buffer.resize(want, 0);
-                if let Err(error) = run.file.read_exact_at(&mut self.buffer, received) {
+                if self.buffer.len() < want {
+                    self.buffer.resize(want, 0);
+                }
+                if let Err(error) = run.file.read_exact_at(&mut self.buffer[..want], received) {
                     let call = run.call;
                     self.runs.remove(at);
                     return end(
@@ -300,7 +302,7 @@ impl Sends {
                 run.seq = via.send(&FileChunk {
                     transfer: run.transfer,
                     offset: received,
-                    data: Bytes(&self.buffer),
+                    data: Bytes(&self.buffer[..want]),
                 })?;
                 let percent = (received * 100 / run.size.max(1)) as u8;
                 if percent != run.percent {

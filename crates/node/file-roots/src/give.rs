@@ -89,10 +89,14 @@ fn refuse(
     })
 }
 
+/// Files up to this size are read once into memory and hashed in place so small fetches avoid
+/// a 256 KiB mmap allocation and a second disk read pass.
+const INLINE_READ_LIMIT: u64 = 64 * 1024;
+
 /// Reads `source` through for its digest, and how long it is.
 fn hash(mut source: impl Read) -> std::io::Result<([u8; 32], u64)> {
     let mut hasher = Sha256::new();
-    let mut block = vec![0_u8; 256 * 1024];
+    let mut block = vec![0_u8; 64 * 1024];
     let mut size = 0_u64;
     loop {
         match source.read(&mut block) {
@@ -108,7 +112,7 @@ fn hash(mut source: impl Read) -> std::io::Result<([u8; 32], u64)> {
 }
 
 /// Opens the file `at` names, beneath its root: a file, never a directory or a pipe.
-fn open(at: &At<'_>) -> Result<File, String> {
+fn open(at: &At<'_>) -> Result<(File, u64), String> {
     let root =
         path::open_root(at.root).map_err(|error| format!("the root: {}", path::words(error)))?;
     let file =
@@ -117,7 +121,7 @@ fn open(at: &At<'_>) -> Result<File, String> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err("not a file".to_owned());
     }
-    Ok(File::from(file))
+    Ok((File::from(file), stat.st_size.max(0) as u64))
 }
 
 /// What the client is asked to take next, if anything: `Err` with why the file cannot be.
@@ -142,7 +146,9 @@ fn fill(
                 &bytes[at..at + want]
             }
             Source::File(file) => {
-                buffer.resize(want, 0);
+                if buffer.len() < want {
+                    buffer.resize(want, 0);
+                }
                 match file.read_at(&mut buffer[..want], give.sent) {
                     Ok(0) => {
                         return Ok(Err(
@@ -220,7 +226,7 @@ impl Gives {
             return refuse(link, transfer, FileState::Rejected, &why);
         } else {
             match open(&at) {
-                Ok(file) => Job::File(file),
+                Ok((file, size)) => Job::File(file, size),
                 Err(why) => return refuse(link, transfer, FileState::Rejected, &why),
             }
         };
@@ -365,14 +371,29 @@ impl Gives {
 
 /// What a helper reads.
 enum Job {
-    File(File),
+    File(File, u64),
     Index(Root),
 }
 
 impl Job {
     fn run(self) -> Found {
         match self {
-            Self::File(file) => {
+            Self::File(mut file, size_hint) => {
+                if size_hint <= INLINE_READ_LIMIT {
+                    let mut bytes = Vec::with_capacity(size_hint as usize);
+                    let mut buf = [0_u8; 8 * 1024];
+                    loop {
+                        match file.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(error) => return Err(format!("it could not be read: {error}")),
+                        }
+                    }
+                    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                    let size = bytes.len() as u64;
+                    return Ok((Source::Bytes(bytes), digest, size));
+                }
                 let (digest, size) =
                     hash(&file).map_err(|error| format!("it could not be read: {error}"))?;
                 Ok((Source::File(file), digest, size))

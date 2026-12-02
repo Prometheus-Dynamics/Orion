@@ -27,7 +27,10 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use orion_msg_records::{RecordClass, RecordEntry};
 use orion_types::{HlcClockSkew, HlcTimestamp, HybridLogicalClock, NodeName, hlc_node_tag};
@@ -138,22 +141,134 @@ pub struct Counters {
     pub collected: u64,
 }
 
-type Key = (u8, String);
-type Table = BTreeMap<Key, Version>;
+/// Keys are encoded as `[class_code, key_utf8_bytes...]` so lexicographical order matches
+/// `(u8, String)` while lookups borrow a stack `&[u8]` with zero heap allocation.
+type Table = BTreeMap<Vec<u8>, Version>;
 
-fn record(key: &Key, version: &Version) -> Record {
+fn owned_key(code: u8, key: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + key.len());
+    out.push(code);
+    out.extend_from_slice(key.as_bytes());
+    out
+}
+
+fn encode_key<'a>(code: u8, key: &str, buf: &'a mut [u8; 256]) -> Cow<'a, [u8]> {
+    let len = 1 + key.len();
+    if len <= buf.len() {
+        buf[0] = code;
+        buf[1..len].copy_from_slice(key.as_bytes());
+        Cow::Borrowed(&buf[..len])
+    } else {
+        Cow::Owned(owned_key(code, key))
+    }
+}
+
+fn split_key(raw: &[u8]) -> (u8, &str) {
+    let Some((&code, rest)) = raw.split_first() else {
+        return (0, "");
+    };
+    (code, std::str::from_utf8(rest).unwrap_or(""))
+}
+
+#[inline(never)]
+fn table_get<'a>(table: &'a Table, code: u8, key: &str) -> Option<&'a Version> {
+    let mut buf = [0u8; 256];
+    let raw = encode_key(code, key, &mut buf);
+    table.get(raw.as_ref())
+}
+
+#[inline(never)]
+fn table_upsert(
+    table: &mut Table,
+    code: u8,
+    key: &str,
+    stamp: HlcTimestamp,
+    deleted: bool,
+    value: &[u8],
+) {
+    let mut buf = [0u8; 256];
+    let raw = encode_key(code, key, &mut buf);
+    if let Some(existing) = table.get_mut(raw.as_ref()) {
+        existing.stamp = stamp;
+        existing.deleted = deleted;
+        existing.value.clear();
+        if !deleted {
+            existing.value.extend_from_slice(value);
+        }
+        return;
+    }
+    table.insert(
+        raw.into_owned(),
+        Version {
+            stamp,
+            deleted,
+            value: if deleted { Vec::new() } else { value.to_vec() },
+        },
+    );
+}
+
+#[inline(never)]
+fn table_remove(table: &mut Table, code: u8, key: &str) -> Option<Version> {
+    let mut buf = [0u8; 256];
+    let raw = encode_key(code, key, &mut buf);
+    table.remove(raw.as_ref())
+}
+
+fn table_range<'a>(
+    table: &'a Table,
+    code: u8,
+    prefix: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a Version)> + 'a {
+    let mut buf = [0u8; 256];
+    let start = encode_key(code, prefix, &mut buf);
+    table
+        .range::<[u8], _>((Bound::Included(start.as_ref()), Bound::Unbounded))
+        .take_while(move |(k, _)| k.first() == Some(&code) && k[1..].starts_with(prefix.as_bytes()))
+        .map(|(k, v)| (split_key(k).1, v))
+}
+
+fn record_of(raw: &[u8], version: &Version) -> Record {
+    let (code, key) = split_key(raw);
     Record {
-        class: RecordClass::from_code(key.0),
-        key: key.1.clone(),
+        class: RecordClass::from_code(code),
+        key: key.to_owned(),
         version: version.clone(),
     }
 }
 
-/// Whether `candidate` replaces `current`: the greater stamp; on equal stamps a delete beats
-/// a write, then the larger value.
-fn wins(candidate: &Version, current: &Version) -> bool {
-    (candidate.stamp, candidate.deleted, &candidate.value)
-        > (current.stamp, current.deleted, &current.value)
+fn entry_of<'a>(raw: &'a [u8], version: &'a Version) -> RecordEntry<'a> {
+    let (code, key) = split_key(raw);
+    RecordEntry {
+        class: RecordClass::from_code(code),
+        key,
+        stamp: version.stamp,
+        deleted: version.deleted,
+        value: Bytes(&version.value),
+    }
+}
+
+fn record_of_parts(code: u8, key: &str, version: &Version) -> Record {
+    Record {
+        class: RecordClass::from_code(code),
+        key: key.to_owned(),
+        version: version.clone(),
+    }
+}
+
+fn entry_of_parts<'a>(code: u8, key: &'a str, version: &'a Version) -> RecordEntry<'a> {
+    RecordEntry {
+        class: RecordClass::from_code(code),
+        key,
+        stamp: version.stamp,
+        deleted: version.deleted,
+        value: Bytes(&version.value),
+    }
+}
+
+/// Whether a candidate version replaces `current`: the greater stamp; on equal stamps a delete
+/// beats a write, then the larger value.
+fn wins_parts(stamp: HlcTimestamp, deleted: bool, value: &[u8], current: &Version) -> bool {
+    (stamp, deleted, value) > (current.stamp, current.deleted, current.value.as_slice())
 }
 
 /// The record store of one node.
@@ -163,6 +278,9 @@ pub struct Store {
     config: StoreConfig,
     clock: HybridLogicalClock,
     desired: Table,
+    newest: HlcTimestamp,
+    fingerprint: AtomicU64,
+    fingerprint_valid: AtomicBool,
     observed: BTreeMap<NodeName, Table>,
     changes: VecDeque<Change>,
     /// Changes were dropped because nobody took them. Whoever follows changes starts over.
@@ -179,11 +297,18 @@ impl Store {
             node,
             config,
             desired: Table::new(),
+            newest: HlcTimestamp::ZERO,
+            fingerprint: AtomicU64::new(0),
+            fingerprint_valid: AtomicBool::new(false),
             observed: BTreeMap::new(),
             changes: VecDeque::new(),
             overflowed: false,
             counters: Counters::default(),
         }
+    }
+
+    fn invalidate_fingerprint(&self) {
+        self.fingerprint_valid.store(false, Ordering::Relaxed);
     }
 
     /// A store holding `records`, as kept from before a restart. The clock starts past every
@@ -198,11 +323,20 @@ impl Store {
         let mut store = Self::new(node, config);
         for kept in records {
             store.clock.advance_to(kept.version.stamp);
-            let key = (kept.class.code(), kept.key);
-            match store.desired.get(&key) {
-                Some(current) if !wins(&kept.version, current) => {}
+            let code = kept.class.code();
+            match table_get(&store.desired, code, &kept.key) {
+                Some(current)
+                    if !wins_parts(
+                        kept.version.stamp,
+                        kept.version.deleted,
+                        &kept.version.value,
+                        current,
+                    ) => {}
                 _ => {
-                    store.desired.insert(key, kept.version);
+                    store.newest = store.newest.max(kept.version.stamp);
+                    store
+                        .desired
+                        .insert(owned_key(code, &kept.key), kept.version);
                 }
             }
         }
@@ -227,7 +361,16 @@ impl Store {
         self.clock.last()
     }
 
-    fn changed(&mut self, scope: Scope, key: &Key, version: &Version) {
+    #[inline(never)]
+    fn changed_parts(
+        &mut self,
+        scope: Scope,
+        code: u8,
+        key: &str,
+        stamp: HlcTimestamp,
+        deleted: bool,
+        value: &[u8],
+    ) {
         if self.changes.len() >= CHANGE_QUEUE {
             self.changes.clear();
             self.overflowed = true;
@@ -236,7 +379,15 @@ impl Store {
         if !self.overflowed {
             self.changes.push_back(Change {
                 scope,
-                record: record(key, version),
+                record: Record {
+                    class: RecordClass::from_code(code),
+                    key: key.to_owned(),
+                    version: Version {
+                        stamp,
+                        deleted,
+                        value: if deleted { Vec::new() } else { value.to_vec() },
+                    },
+                },
             });
         }
     }
@@ -284,14 +435,11 @@ impl Store {
         wall_ms: u64,
     ) -> HlcTimestamp {
         let stamp = self.clock.now(wall_ms);
-        let key = (class.code(), key.to_owned());
-        let version = Version {
-            stamp,
-            deleted,
-            value: value.to_vec(),
-        };
-        self.changed(Scope::Desired, &key, &version);
-        self.desired.insert(key, version);
+        let code = class.code();
+        self.changed_parts(Scope::Desired, code, key, stamp, deleted, value);
+        table_upsert(&mut self.desired, code, key, stamp, deleted, value);
+        self.newest = self.newest.max(stamp);
+        self.invalidate_fingerprint();
         self.counters.local_writes += 1;
         stamp
     }
@@ -302,34 +450,42 @@ impl Store {
             self.counters.skewed += 1;
             return Merged::Skewed(skew);
         }
-        let key = (entry.class.code(), entry.key.to_owned());
-        let candidate = Version {
-            stamp: entry.stamp,
-            deleted: entry.deleted,
-            value: if entry.deleted {
-                Vec::new()
-            } else {
-                entry.value.0.to_vec()
-            },
-        };
-        match self.desired.get(&key) {
-            Some(current) if !wins(&candidate, current) => {
+        let code = entry.class.code();
+        let value: &[u8] = if entry.deleted { &[] } else { entry.value.0 };
+        match table_get(&self.desired, code, entry.key) {
+            Some(current) if !wins_parts(entry.stamp, entry.deleted, value, current) => {
                 self.counters.remote_stale += 1;
                 return Merged::Stale;
             }
             // A delete of something this node never had or has already forgotten, from so long
             // ago that its tombstone would be collected at once: nothing to do, and keeping it
             // would let old deletes circulate for ever.
-            None if candidate.deleted && self.expired(candidate.stamp, wall_ms) => {
+            None if entry.deleted && self.expired(entry.stamp, wall_ms) => {
                 self.counters.expired += 1;
                 return Merged::Expired;
             }
             _ => {}
         }
         // Whatever this node writes next orders after everything it has accepted.
-        self.clock.advance_to(candidate.stamp);
-        self.changed(Scope::Desired, &key, &candidate);
-        self.desired.insert(key, candidate);
+        self.clock.advance_to(entry.stamp);
+        self.changed_parts(
+            Scope::Desired,
+            code,
+            entry.key,
+            entry.stamp,
+            entry.deleted,
+            value,
+        );
+        table_upsert(
+            &mut self.desired,
+            code,
+            entry.key,
+            entry.stamp,
+            entry.deleted,
+            value,
+        );
+        self.newest = self.newest.max(entry.stamp);
+        self.invalidate_fingerprint();
         self.counters.remote_applied += 1;
         Merged::Applied
     }
@@ -346,6 +502,15 @@ impl Store {
         self.desired
             .retain(|_, version| !version.deleted || version.stamp.physical_ms >= cutoff);
         let collected = before - self.desired.len();
+        if collected > 0 {
+            self.newest = self
+                .desired
+                .values()
+                .map(|version| version.stamp)
+                .max()
+                .unwrap_or(HlcTimestamp::ZERO);
+            self.invalidate_fingerprint();
+        }
         self.counters.collected += collected as u64;
         collected
     }
@@ -353,15 +518,13 @@ impl Store {
     /// A desired record, if it exists and is not deleted.
     #[must_use]
     pub fn get(&self, class: RecordClass, key: &str) -> Option<&Version> {
-        self.desired
-            .get(&(class.code(), key.to_owned()))
-            .filter(|version| !version.deleted)
+        table_get(&self.desired, class.code(), key).filter(|version| !version.deleted)
     }
 
     /// The newest version of a desired record, a delete included.
     #[must_use]
     pub fn version(&self, class: RecordClass, key: &str) -> Option<&Version> {
-        self.desired.get(&(class.code(), key.to_owned()))
+        table_get(&self.desired, class.code(), key)
     }
 
     /// The desired records of `class` whose keys start with `prefix`, by key. Deleted ones
@@ -371,11 +534,22 @@ impl Store {
         class: RecordClass,
         prefix: &'a str,
     ) -> impl Iterator<Item = Record> + 'a {
-        self.desired
-            .range((class.code(), prefix.to_owned())..)
-            .take_while(move |(key, _)| key.0 == class.code() && key.1.starts_with(prefix))
+        let code = class.code();
+        table_range(&self.desired, code, prefix)
             .filter(|(_, version)| !version.deleted)
-            .map(|(key, version)| record(key, version))
+            .map(move |(key, version)| record_of_parts(code, key, version))
+    }
+
+    /// Zero-clone borrowed view of desired records of `class` under `prefix`, deleted left out.
+    pub fn list_entries<'a>(
+        &'a self,
+        class: RecordClass,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = RecordEntry<'a>> + 'a {
+        let code = class.code();
+        table_range(&self.desired, code, prefix)
+            .filter(|(_, version)| !version.deleted)
+            .map(move |(key, version)| entry_of_parts(code, key, version))
     }
 
     /// Every version of a desired record of `class` under `prefix` that is newer than
@@ -383,12 +557,10 @@ impl Store {
     /// a peer that is behind, is sent.
     #[must_use]
     pub fn since(&self, class: RecordClass, prefix: &str, after: HlcTimestamp) -> Vec<Record> {
-        let mut newer: Vec<Record> = self
-            .desired
-            .range((class.code(), prefix.to_owned())..)
-            .take_while(|(key, _)| key.0 == class.code() && key.1.starts_with(prefix))
+        let code = class.code();
+        let mut newer: Vec<Record> = table_range(&self.desired, code, prefix)
             .filter(|(_, version)| version.stamp > after)
-            .map(|(key, version)| record(key, version))
+            .map(|(key, version)| record_of_parts(code, key, version))
             .collect();
         newer.sort_by_key(|record| record.version.stamp);
         newer
@@ -399,23 +571,38 @@ impl Store {
     pub fn all(&self) -> impl Iterator<Item = Record> + '_ {
         self.desired
             .iter()
-            .map(|(key, version)| record(key, version))
+            .map(|(raw, version)| record_of(raw, version))
+    }
+
+    /// Zero-clone borrowed view of every desired version, deletes included, in key order.
+    pub fn iter_entries(&self) -> impl Iterator<Item = RecordEntry<'_>> {
+        self.desired
+            .iter()
+            .map(|(raw, version)| entry_of(raw, version))
+    }
+
+    /// Zero-clone borrowed view of desired versions newer than `after`, deletes included.
+    pub fn entries_after(&self, after: HlcTimestamp) -> impl Iterator<Item = RecordEntry<'_>> {
+        self.desired
+            .iter()
+            .filter(move |(_, version)| version.stamp > after)
+            .map(|(raw, version)| entry_of(raw, version))
     }
 
     /// The newest stamp among the desired records.
     #[must_use]
-    pub fn newest(&self) -> HlcTimestamp {
-        self.desired
-            .values()
-            .map(|version| version.stamp)
-            .max()
-            .unwrap_or(HlcTimestamp::ZERO)
+    pub const fn newest(&self) -> HlcTimestamp {
+        self.newest
     }
 
     /// A digest of the whole desired state: which records, at which stamps, deleted or not.
     /// Two nodes with the same digest have nothing to send each other.
     #[must_use]
+    #[inline(never)]
     pub fn fingerprint(&self) -> u64 {
+        if self.fingerprint_valid.load(Ordering::Relaxed) {
+            return self.fingerprint.load(Ordering::Relaxed);
+        }
         // FNV-1a over every record's identity and stamp, in key order.
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         let mut feed = |bytes: &[u8]| {
@@ -424,15 +611,20 @@ impl Store {
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        for (key, version) in &self.desired {
-            feed(&[key.0]);
-            feed(&(key.1.len() as u32).to_le_bytes());
-            feed(key.1.as_bytes());
+        for (raw, version) in &self.desired {
+            let Some((&code, key)) = raw.split_first() else {
+                continue;
+            };
+            feed(&[code]);
+            feed(&(key.len() as u32).to_le_bytes());
+            feed(key);
             feed(&version.stamp.physical_ms.to_le_bytes());
             feed(&version.stamp.logical.to_le_bytes());
             feed(&version.stamp.node.to_le_bytes());
             feed(&[u8::from(version.deleted)]);
         }
+        self.fingerprint.store(hash, Ordering::Relaxed);
+        self.fingerprint_valid.store(true, Ordering::Relaxed);
         hash
     }
 
@@ -457,35 +649,44 @@ impl Store {
         wall_ms: u64,
     ) -> HlcTimestamp {
         let stamp = self.clock.now(wall_ms);
-        let key = (class.code(), key.to_owned());
-        let version = Version {
+        let code = class.code();
+        self.changed_parts(
+            Scope::Observed(self.node.clone()),
+            code,
+            key,
             stamp,
-            deleted: false,
-            value: value.to_vec(),
-        };
-        self.changed(Scope::Observed(self.node.clone()), &key, &version);
-        self.observed
-            .entry(self.node.clone())
-            .or_default()
-            .insert(key, version);
+            false,
+            value,
+        );
+        table_upsert(
+            self.observed.entry(self.node.clone()).or_default(),
+            code,
+            key,
+            stamp,
+            false,
+            value,
+        );
         stamp
     }
 
     /// Says this node no longer sees `key`. Whether it did.
     pub fn unobserve(&mut self, class: RecordClass, key: &str, wall_ms: u64) -> bool {
-        let key = (class.code(), key.to_owned());
+        let code = class.code();
         let Some(slice) = self.observed.get_mut(&self.node) else {
             return false;
         };
-        if slice.remove(&key).is_none() {
+        if table_remove(slice, code, key).is_none() {
             return false;
         }
-        let gone = Version {
-            stamp: self.clock.now(wall_ms),
-            deleted: true,
-            value: Vec::new(),
-        };
-        self.changed(Scope::Observed(self.node.clone()), &key, &gone);
+        let stamp = self.clock.now(wall_ms);
+        self.changed_parts(
+            Scope::Observed(self.node.clone()),
+            code,
+            key,
+            stamp,
+            true,
+            &[],
+        );
         true
     }
 
@@ -498,29 +699,40 @@ impl Store {
         }
         let mut now = Table::new();
         for entry in entries.iter().filter(|entry| !entry.deleted) {
-            now.insert(
-                (entry.class.code(), entry.key.to_owned()),
-                Version {
-                    stamp: entry.stamp,
-                    deleted: false,
-                    value: entry.value.0.to_vec(),
-                },
+            table_upsert(
+                &mut now,
+                entry.class.code(),
+                entry.key,
+                entry.stamp,
+                false,
+                entry.value.0,
             );
         }
         let before = self.observed.remove(node).unwrap_or_default();
-        for (key, version) in &before {
-            if !now.contains_key(key) {
-                let gone = Version {
-                    stamp: version.stamp,
-                    deleted: true,
-                    value: Vec::new(),
-                };
-                self.changed(Scope::Observed(node.clone()), key, &gone);
+        for (raw, version) in &before {
+            if !now.contains_key(raw) {
+                let (code, key) = split_key(raw);
+                self.changed_parts(
+                    Scope::Observed(node.clone()),
+                    code,
+                    key,
+                    version.stamp,
+                    true,
+                    &[],
+                );
             }
         }
-        for (key, version) in &now {
-            if before.get(key) != Some(version) {
-                self.changed(Scope::Observed(node.clone()), key, version);
+        for (raw, version) in &now {
+            if before.get(raw) != Some(version) {
+                let (code, key) = split_key(raw);
+                self.changed_parts(
+                    Scope::Observed(node.clone()),
+                    code,
+                    key,
+                    version.stamp,
+                    version.deleted,
+                    &version.value,
+                );
             }
         }
         if !now.is_empty() {
@@ -538,8 +750,17 @@ impl Store {
         self.observed
             .get(node)
             .into_iter()
-            .flat_map(|slice| slice.iter())
-            .map(|(key, version)| record(key, version))
+            .flat_map(Table::iter)
+            .map(|(raw, version)| record_of(raw, version))
+    }
+
+    /// Zero-clone borrowed view of everything `node` observes, by class and key.
+    pub fn observed_slice_entries(&self, node: &NodeName) -> impl Iterator<Item = RecordEntry<'_>> {
+        self.observed
+            .get(node)
+            .into_iter()
+            .flat_map(Table::iter)
+            .map(|(raw, version)| entry_of(raw, version))
     }
 
     /// What `node` observes of `class` under `prefix`, by key.
@@ -549,12 +770,12 @@ impl Store {
         class: RecordClass,
         prefix: &'a str,
     ) -> impl Iterator<Item = Record> + 'a {
+        let code = class.code();
         self.observed
             .get(node)
             .into_iter()
-            .flat_map(move |slice| slice.range((class.code(), prefix.to_owned())..))
-            .take_while(move |(key, _)| key.0 == class.code() && key.1.starts_with(prefix))
-            .map(|(key, version)| record(key, version))
+            .flat_map(move |slice| table_range(slice, code, prefix))
+            .map(move |(key, version)| record_of_parts(code, key, version))
     }
 
     /// What every node observes of `class` under `prefix`: each record with the node that

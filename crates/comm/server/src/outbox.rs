@@ -62,6 +62,10 @@ impl Outbox {
         frame.clear();
         frame.extend_from_slice(&self.bytes[self.head..end]);
         self.head = end;
+        if self.frames.is_empty() {
+            self.bytes.clear();
+            self.head = 0;
+        }
         fds.clear();
         fds.extend(self.fds.drain(..usize::from(count)));
         true

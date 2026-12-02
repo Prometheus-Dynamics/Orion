@@ -211,7 +211,6 @@ pub struct Sessions {
     live: u32,
     pub(crate) limits: Limits,
     scratch: Vec<u8>,
-    payload: Vec<u8>,
     /// Requests that made a service panic: each cost its session, and no other.
     panics: u64,
 }
@@ -238,7 +237,6 @@ impl Sessions {
             live: 0,
             limits,
             scratch: vec![0; limits.max_frame as usize + 8],
-            payload: Vec::new(),
             panics: 0,
         }
     }
@@ -385,7 +383,8 @@ impl Sessions {
         )
     }
 
-    /// Encodes a body with `encode` into the session's buffer, and sends it.
+    /// Encodes a body with `encode` directly into `self.scratch`'s payload area, then frames
+    /// and queues it in place with zero extra payload copy.
     fn send_encoded(
         &mut self,
         session: SessionId,
@@ -394,12 +393,8 @@ impl Sessions {
         fds: impl IntoIterator<Item = OwnedFd>,
         delivery: Delivery,
     ) -> Result<(), Error> {
-        let mut payload = std::mem::take(&mut self.payload);
-        payload.resize(self.limits.max_frame as usize, 0);
-        let sent = encode(&mut payload)
-            .and_then(|len| self.send_frame(session, kind, &payload[..len], fds, delivery));
-        self.payload = payload;
-        sent
+        let payload_len = encode(frame::payload_area(&mut self.scratch))?;
+        self.finish_send(session, kind, None, payload_len, fds, delivery)
     }
 
     /// Sends a frame of `kind` whose payload is already encoded: a body passed on as it came.
@@ -412,6 +407,18 @@ impl Sessions {
         session: SessionId,
         kind: u8,
         payload: &[u8],
+        fds: impl IntoIterator<Item = OwnedFd>,
+        delivery: Delivery,
+    ) -> Result<(), Error> {
+        self.finish_send(session, kind, Some(payload), payload.len(), fds, delivery)
+    }
+
+    fn finish_send(
+        &mut self,
+        session: SessionId,
+        kind: u8,
+        payload: Option<&[u8]>,
+        payload_len: usize,
         fds: impl IntoIterator<Item = OwnedFd>,
         delivery: Delivery,
     ) -> Result<(), Error> {
@@ -433,13 +440,14 @@ impl Sessions {
         if fds.peek().is_some() && !entry.info.passes_descriptors {
             return Err(Error::Unsupported);
         }
-        let header = FrameHeader::new(kind, entry.out_seq);
-        let len =
-            frame::encode(header, payload, &mut self.scratch).map_err(|_| Error::BufferTooSmall)?;
-        if len > entry.info.max_frame as usize {
+        let Some(len) = payload_len.checked_add(frame::FRAME_OVERHEAD) else {
+            return Err(Error::BufferTooSmall);
+        };
+        if len > entry.info.max_frame as usize || len > self.scratch.len() {
             return Err(Error::BufferTooSmall);
         }
-        if !entry.outbox.push(&self.scratch[..len], fds, limit) {
+        // Check outbox room before computing CRC-32C so dropped frames pay zero checksum work.
+        if entry.outbox.pending() + len > limit {
             match delivery {
                 Delivery::MayDrop => entry.info.dropped += 1,
                 Delivery::Refuse => {}
@@ -457,6 +465,13 @@ impl Sessions {
             entry.wake.notify_one();
             return Err(Error::Busy);
         }
+        let header = FrameHeader::new(kind, entry.out_seq);
+        let encoded = match payload {
+            Some(bytes) => frame::encode(header, bytes, &mut self.scratch),
+            None => frame::encode_in_place(header, payload_len, &mut self.scratch),
+        }
+        .map_err(|_| Error::BufferTooSmall)?;
+        let _ = entry.outbox.push(&self.scratch[..encoded], fds, limit);
         entry.out_seq = entry.out_seq.wrapping_add(1);
         entry.wake.notify_one();
         Ok(())

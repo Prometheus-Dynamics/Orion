@@ -43,18 +43,19 @@ pub struct Records {
     revision: u64,
 }
 
-/// Sends `records` to `session` as answers to `seq`, in as many messages as it takes. With
+/// Sends `entries` to `session` as answers to `seq`, in as many messages as it takes. With
 /// none, one empty message when `always` is set: a read is always answered.
 ///
 /// A record that does not fit a message is an error, and nothing after it is sent.
-fn send(
+#[inline(never)]
+fn send_entries(
     out: &mut dyn Out,
     session: u32,
     seq: u16,
-    records: &[Record],
+    entries: &[RecordEntry<'_>],
     always: bool,
 ) -> Result<(), Error> {
-    if records.is_empty() {
+    if entries.is_empty() {
         if always {
             out.send(
                 session,
@@ -67,26 +68,36 @@ fn send(
         }
         return Ok(());
     }
-    let mut entries: Vec<RecordEntry<'_>> = Vec::new();
+    let mut start = 0;
     let mut bytes = 0;
-    for (index, record) in records.iter().enumerate() {
-        entries.push(record.entry());
-        bytes += record.key.len() + record.version.value.len() + 24;
-        let last = index + 1 == records.len();
+    for (index, entry) in entries.iter().enumerate() {
+        bytes += entry.key.len() + entry.value.0.len() + 24;
+        let last = index + 1 == entries.len();
         if bytes >= PAGE_BYTES || last {
             out.send(
                 session,
                 &Changed {
                     request_seq: seq,
-                    records: List::new(&entries),
+                    records: List::new(&entries[start..=index]),
                     more: !last,
                 },
             )?;
-            entries.clear();
+            start = index + 1;
             bytes = 0;
         }
     }
     Ok(())
+}
+
+fn send_records(
+    out: &mut dyn Out,
+    session: u32,
+    seq: u16,
+    records: &[Record],
+    always: bool,
+) -> Result<(), Error> {
+    let entries: Vec<RecordEntry<'_>> = records.iter().map(Record::entry).collect();
+    send_entries(out, session, seq, &entries, always)
 }
 
 impl Records {
@@ -307,14 +318,15 @@ impl Records {
                     );
                     self.resources.taken(took, session);
                 }
-                let answered = send(out, session, seq, &stored, true);
+                let answered = send_records(out, session, seq, &stored, true);
                 self.publish(out);
                 answered
             }
             kind::GET => {
                 let get: Get<'_> = asked.body()?;
-                let found: Vec<Record> = self.store.list(get.class, get.prefix).collect();
-                send(out, session, seq, &found, true)
+                let found: Vec<RecordEntry<'_>> =
+                    self.store.list_entries(get.class, get.prefix).collect();
+                send_entries(out, session, seq, &found, true)
             }
             kind::WATCH => {
                 let watch: Watch<'_> = asked.body()?;
@@ -330,7 +342,7 @@ impl Records {
                     prefix: watch.prefix.to_owned(),
                 });
                 let newer = self.store.since(watch.class, watch.prefix, watch.after);
-                send(out, session, seq, &newer, false)
+                send_records(out, session, seq, &newer, false)
             }
             _ => Err(Error::Unsupported),
         }
@@ -348,11 +360,8 @@ impl Records {
                 )
             })
         });
-        match (&mut self.for_sync, &taken) {
-            (Some(kept), Some(changes)) => kept.extend(changes.iter().cloned()),
-            (kept, _) => *kept = None,
-        }
         let Some(changes) = taken else {
+            self.for_sync = None;
             // More changed than was kept track of: every watcher is sent what it watches,
             // whole. A version it already has is the same record again.
             self.dirty = true;
@@ -361,7 +370,7 @@ impl Records {
                 let all = self
                     .store
                     .since(watcher.class, &watcher.prefix, HlcTimestamp::ZERO);
-                let _ = send(out, watcher.session, watcher.seq, &all, false);
+                let _ = send_records(out, watcher.session, watcher.seq, &all, false);
             }
             return;
         };
@@ -370,20 +379,31 @@ impl Records {
         }
         self.dirty = true;
         self.revision += changes.len() as u64;
-        let desired: Vec<Record> = changes
-            .into_iter()
-            .filter(|change| change.scope == Scope::Desired)
-            .map(|change| change.record)
-            .collect();
+        // Move `changes` into `self.for_sync` when keeping history for peer sync so neither
+        // `for_sync` nor watcher fan-out clones any `Record`.
+        let mut owned = None;
+        let slice: &[Change] = if let Some(kept) = &mut self.for_sync {
+            let start = kept.len();
+            kept.extend(changes);
+            &kept[start..]
+        } else {
+            owned.insert(changes).as_slice()
+        };
+        if self.watchers.is_empty() {
+            return;
+        }
+        let mut theirs: Vec<RecordEntry<'_>> = Vec::new();
         for watcher in &self.watchers {
-            let theirs: Vec<Record> = desired
-                .iter()
-                .filter(|record| {
-                    record.class == watcher.class && record.key.starts_with(&watcher.prefix)
-                })
-                .cloned()
-                .collect();
-            let _ = send(out, watcher.session, watcher.seq, &theirs, false);
+            theirs.clear();
+            for change in slice {
+                if change.scope == Scope::Desired
+                    && change.record.class == watcher.class
+                    && change.record.key.starts_with(&watcher.prefix)
+                {
+                    theirs.push(change.record.entry());
+                }
+            }
+            let _ = send_entries(out, watcher.session, watcher.seq, &theirs, false);
         }
     }
 }

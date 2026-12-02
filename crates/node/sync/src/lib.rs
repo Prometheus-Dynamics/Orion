@@ -121,8 +121,8 @@ pub struct Sync {
     scratch: Vec<u8>,
 }
 
-fn size(record: &Record) -> usize {
-    record.key.len() + record.version.value.len() + 32
+fn entry_size(entry: &RecordEntry<'_>) -> usize {
+    entry.key.len() + entry.value.0.len() + 32
 }
 
 impl Sync {
@@ -209,44 +209,58 @@ impl Sync {
         }
     }
 
-    /// Sends `records` to `peer` in as many messages as it takes, then a summary.
-    fn data(&mut self, peer: &NodeName, records: &[Record], store: &Store, out: &mut dyn Out) {
-        let (newest, fingerprint) = (store.newest(), store.fingerprint());
-        let mut page: Vec<RecordEntry<'_>> = Vec::new();
-        let mut bytes = 0;
-        let mut flush = |this: &mut Self, page: &mut Vec<RecordEntry<'_>>| {
-            if page.is_empty() {
-                return;
-            }
-            let message = PeerSync {
-                node: this.me.clone(),
-                newest,
-                fingerprint,
-                records: List::new(page),
-            };
-            if this.send(peer, &message, out) {
-                this.counters.data_sent += 1;
-                this.counters.versions_sent += page.len() as u64;
-            } else {
-                this.counters.too_large += page.len() as u64;
-            }
-            page.clear();
+    #[inline(never)]
+    fn send_page(
+        &mut self,
+        peer: &NodeName,
+        newest: HlcTimestamp,
+        fingerprint: u64,
+        page: &[RecordEntry<'_>],
+        out: &mut dyn Out,
+    ) {
+        let message = PeerSync {
+            node: self.me.clone(),
+            newest,
+            fingerprint,
+            records: List::new(page),
         };
-        for record in records {
-            if bytes + size(record) > PAGE_BYTES {
-                flush(self, &mut page);
+        if self.send(peer, &message, out) {
+            self.counters.data_sent += 1;
+            self.counters.versions_sent += page.len() as u64;
+        } else {
+            self.counters.too_large += page.len() as u64;
+        }
+    }
+
+    /// Sends `entries` to `peer` in as many messages as it takes, then a summary.
+    #[inline(never)]
+    fn data(
+        &mut self,
+        peer: &NodeName,
+        entries: &[RecordEntry<'_>],
+        store: &Store,
+        out: &mut dyn Out,
+    ) {
+        let (newest, fingerprint) = (store.newest(), store.fingerprint());
+        let mut start = 0;
+        let mut bytes = 0;
+        for (index, entry) in entries.iter().enumerate() {
+            let sz = entry_size(entry);
+            if bytes + sz > PAGE_BYTES && index > start {
+                self.send_page(peer, newest, fingerprint, &entries[start..index], out);
+                start = index;
                 bytes = 0;
             }
-            bytes += size(record);
-            page.push(record.entry());
+            bytes += sz;
         }
-        flush(self, &mut page);
+        if start < entries.len() {
+            self.send_page(peer, newest, fingerprint, &entries[start..], out);
+        }
         self.summary(peer, store, out);
     }
 
     fn observed(&mut self, peer: &NodeName, store: &Store, out: &mut dyn Out) {
-        let slice: Vec<Record> = store.observed_slice(&self.me).collect();
-        let entries: Vec<RecordEntry<'_>> = slice.iter().map(Record::entry).collect();
+        let entries: Vec<RecordEntry<'_>> = store.observed_slice_entries(&self.me).collect();
         let message = PeerObserved {
             node: self.me.clone(),
             records: List::new(&entries),
@@ -406,13 +420,12 @@ impl Sync {
         }
         peer.differs();
         let pair = (mine, theirs);
-        let newer: Vec<Record> = store
-            .all()
-            .filter(|record| record.version.stamp > newest)
-            .collect();
-        if !newer.is_empty() {
-            self.data(from, &newer, store, out);
-            return false;
+        if store.newest() > newest {
+            let newer: Vec<RecordEntry<'_>> = store.entries_after(newest).collect();
+            if !newer.is_empty() {
+                self.data(from, &newer, store, out);
+                return false;
+            }
         }
         if newest > store.newest() && peer.asked != Some(pair) {
             // The peer is ahead. Told where this node is, it sends what is newer. If they
@@ -457,13 +470,14 @@ impl Sync {
             state.full_due = None;
         }
         self.counters.fulls_sent += 1;
-        let all: Vec<Record> = store.all().collect();
+        let all: Vec<RecordEntry<'_>> = store.iter_entries().collect();
         self.data(peer, &all, store, out);
     }
 
     /// Sends what changed in the store to the peers: desired versions to everyone but the
     /// peer they came from, and this node's observed slice if it changed. Give it what
     /// `Store::take_changes` returned.
+    #[inline(never)]
     pub fn changed(&mut self, store: &Store, changes: &[Change], now_ms: u64, out: &mut dyn Out) {
         let mine = store.fingerprint();
         let observed = changes
@@ -489,12 +503,12 @@ impl Sync {
                 // What changed here brought this node to where the peer said it is.
                 peer.agreed(now_ms);
             }
-            let theirs: Vec<Record> = desired
+            let theirs: Vec<RecordEntry<'_>> = desired
                 .iter()
                 .filter(|record| {
                     !peer.has_heard(record.class.code(), &record.key, record.version.stamp)
                 })
-                .map(|record| (*record).clone())
+                .map(|record| record.entry())
                 .collect();
             peer.forget_heard();
             if !theirs.is_empty() && !stale {
