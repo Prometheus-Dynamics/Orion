@@ -8,6 +8,7 @@ use tokio::net::TcpStream;
 /// Keepalive probes start after this much silence, and repeat this often.
 const KEEPALIVE: Duration = Duration::from_secs(1);
 /// Unanswered probes before the kernel drops the connection.
+#[cfg(not(any(target_os = "windows", target_os = "openbsd", target_os = "redox")))]
 const KEEPALIVE_PROBES: u32 = 3;
 
 /// Turns on TCP keepalive (1 s idle, 1 s interval, 3 probes) and, on Linux, `TCP_USER_TIMEOUT`

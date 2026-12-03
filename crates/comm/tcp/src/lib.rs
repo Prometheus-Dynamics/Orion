@@ -27,15 +27,15 @@
 //! asked to be sent, when it happens.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
-#![cfg(target_os = "linux")]
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use orion_keys::SharedKeys;
-use orion_server::{Carrier, Connection, FdSet, FrameRead, FrameWrite, Principal, Roles, Security};
+use orion_server::{
+    Carrier, Connection, FdSet, FrameRead, FrameWrite, OwnedFd, Principal, Roles, Security,
+};
 use orion_supervise::{Path, State, Status, Supervisor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};

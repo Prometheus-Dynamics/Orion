@@ -7,13 +7,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
 use orion_check::Principal;
 use orion_msg_session::Roles;
-use shm_fdpass::FdSet;
 use tokio::sync::Notify;
+
+use crate::fd::{FdSet, OwnedFd};
 
 use crate::{Carrier, Connection, FrameRead, FrameWrite};
 

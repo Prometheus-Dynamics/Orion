@@ -14,7 +14,7 @@ socket2 = "0.6"
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 tracing.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 orion-broker = { path = "../broker" }
 orion-hello = { path = "../hello" }
 orion-keys = { path = "../keys" }

@@ -21,10 +21,13 @@ const MAX_FRAME: usize = 64 * 1024;
 const RETRY: Duration = Duration::from_secs(1);
 
 pub(crate) fn start(comm: &Comm, node: NodeName, gateway: DeviceGateway) {
+    #[cfg(unix)]
     let principal = Principal::Local {
         uid: rustix::process::getuid().as_raw(),
         gid: rustix::process::getgid().as_raw(),
     };
+    #[cfg(not(unix))]
+    let principal = Principal::Local { uid: 0, gid: 0 };
     let (server, client) = mem::pair(principal, Roles::PROVIDER, 4 * MAX_FRAME);
     comm.attach(server);
     tokio::task::spawn_local(async move {

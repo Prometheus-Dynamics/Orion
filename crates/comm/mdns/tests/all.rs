@@ -5,6 +5,7 @@
 mod alias;
 #[path = "browse.rs"]
 mod browse;
+#[cfg(target_os = "linux")]
 #[path = "namespace.rs"]
 mod namespace;
 #[path = "respond.rs"]

@@ -18,7 +18,6 @@
 //!   longer than the largest frame is refused without being read.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
-#![cfg(target_os = "linux")]
 
 mod sha1;
 mod socket;
@@ -488,7 +487,7 @@ impl FrameRead for WsFrameRead {
 }
 
 impl FrameWrite for WsFrameWrite {
-    async fn send(&mut self, frame: &[u8], fds: &[std::os::fd::OwnedFd]) -> io::Result<()> {
+    async fn send(&mut self, frame: &[u8], fds: &[orion_server::OwnedFd]) -> io::Result<()> {
         if !fds.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

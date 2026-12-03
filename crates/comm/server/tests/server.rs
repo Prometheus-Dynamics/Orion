@@ -364,6 +364,7 @@ fn a_session_that_stops_taking_frames_is_closed_at_its_write_deadline() {
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn descriptors_travel_with_a_request_and_with_its_answer() {
     run(async {

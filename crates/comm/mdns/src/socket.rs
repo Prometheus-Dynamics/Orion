@@ -69,19 +69,35 @@ pub fn interfaces(only: &[String]) -> io::Result<Vec<Interface>> {
 /// # Errors
 ///
 /// What making it failed with.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android")),
+    allow(unused_variables)
+)]
 pub fn open(name: &str, index: u32) -> io::Result<UdpSocket> {
     let fd = rustix::net::socket(AddressFamily::INET, SocketType::DGRAM, Some(ipproto::UDP))?;
     sockopt::set_socket_reuseaddr(&fd, true)?;
+    #[cfg(not(windows))]
     sockopt::set_socket_reuseport(&fd, true)?;
     rustix::net::bind(&fd, &SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT))?;
-    sockopt::set_ip_add_membership_with_ifindex(&fd, &GROUP, &Ipv4Addr::UNSPECIFIED, index)?;
-    sockopt::set_ip_multicast_if_with_ifindex(&fd, &GROUP, &Ipv4Addr::UNSPECIFIED, index)?;
+    #[cfg(not(windows))]
+    {
+        sockopt::set_ip_add_membership_with_ifindex(&fd, &GROUP, &Ipv4Addr::UNSPECIFIED, index)?;
+        sockopt::set_ip_multicast_if_with_ifindex(&fd, &GROUP, &Ipv4Addr::UNSPECIFIED, index)?;
+    }
+    #[cfg(windows)]
+    {
+        // Winsock selects an interface by index when given 0.0.0.<ifindex> in network byte order.
+        let iface = Ipv4Addr::from(index);
+        sockopt::set_ip_add_membership(&fd, &GROUP, &iface)?;
+        sockopt::set_ip_multicast_if(&fd, &iface)?;
+    }
     // RFC 6762 §11: 255, so a receiver can tell it came from the link.
     sockopt::set_ip_multicast_ttl(&fd, 255)?;
     sockopt::set_ip_multicast_loop(&fd, true)?;
     let socket = std::net::UdpSocket::from(fd);
     socket.set_nonblocking(true)?;
     let socket = UdpSocket::from_std(socket)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     socket.bind_device(Some(name.as_bytes()))?;
     Ok(socket)
 }
@@ -91,10 +107,15 @@ pub fn open(name: &str, index: u32) -> io::Result<UdpSocket> {
 /// # Errors
 ///
 /// What making it failed with.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android")),
+    allow(unused_variables)
+)]
 pub fn open_v6(name: &str, index: u32) -> io::Result<UdpSocket> {
     let fd = rustix::net::socket(AddressFamily::INET6, SocketType::DGRAM, Some(ipproto::UDP))?;
     sockopt::set_ipv6_v6only(&fd, true)?;
     sockopt::set_socket_reuseaddr(&fd, true)?;
+    #[cfg(not(windows))]
     sockopt::set_socket_reuseport(&fd, true)?;
     rustix::net::bind(&fd, &SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, PORT, 0, 0))?;
     sockopt::set_ipv6_add_membership(&fd, &GROUP_V6, index)?;
@@ -105,6 +126,7 @@ pub fn open_v6(name: &str, index: u32) -> io::Result<UdpSocket> {
     let socket = std::net::UdpSocket::from(fd);
     socket.set_nonblocking(true)?;
     let socket = UdpSocket::from_std(socket)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     socket.bind_device(Some(name.as_bytes()))?;
     Ok(socket)
 }

@@ -8,7 +8,8 @@ use orion_supervise::contain;
 use orion_types::{Error, NodeName};
 use orion_wire::frame;
 use orion_wire::{Body, Decode, FrameView, INTERFACE_LEVEL, INTERFACE_REVISION, kind};
-use shm_fdpass::FdSet;
+
+use crate::fd::FdSet;
 
 use crate::service::{Cx, Incoming, Service};
 use crate::sessions::{Delivery, Dropped, SessionId, Sessions};

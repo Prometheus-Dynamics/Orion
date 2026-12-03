@@ -752,5 +752,5 @@ fn signed(
     }
 }
 
-#[cfg(all(feature = "tokio", target_os = "linux"))]
+#[cfg(feature = "tokio")]
 mod wait;

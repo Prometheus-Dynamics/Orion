@@ -166,6 +166,13 @@ impl Io {
         }
     }
 
+    #[cfg(all(feature = "tokio", not(target_os = "linux")))]
+    async fn wait_async(&mut self, wait: Duration) -> io::Result<bool> {
+        match self {
+            Self::Piped { read, .. } => read.wait_async(wait).await,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn fd(&self) -> BorrowedFd<'_> {
         match self {
@@ -480,6 +487,14 @@ impl Transport {
             #[cfg(target_os = "linux")]
             Self::Local(stream) => readable(stream.as_fd(), wait),
             Self::Network { io, .. } | Self::Link { io, .. } => io.wait(wait),
+        }
+    }
+
+    /// Waits up to `wait` for something to take inside a tokio runtime.
+    #[cfg(all(feature = "tokio", not(target_os = "linux")))]
+    pub(crate) async fn wait_async(&mut self, wait: Duration) -> io::Result<bool> {
+        match self {
+            Self::Network { io, .. } | Self::Link { io, .. } => io.wait_async(wait).await,
         }
     }
 

@@ -25,6 +25,7 @@
 
 mod carrier;
 mod driver;
+mod fd;
 mod limits;
 pub mod mem;
 mod outbox;
@@ -36,6 +37,7 @@ mod spoken;
 
 pub use carrier::{Carrier, Connection, FrameRead, FrameWrite};
 pub use driver::{Comm, WeakComm};
+pub use fd::{FdSet, OwnedFd};
 pub use limits::{IDLE_FLOOR_MS, Limits};
 pub use orion_check::{Admits, Checked, Grants, Policy, Principal, Security, What};
 pub use orion_msg_session::Roles;
@@ -44,5 +46,4 @@ pub use retry::{Retry, beside_on_ipv6, left_out, may_clear, no_ipv6, open_retryi
 pub use server::{DroppedSession, Stats};
 pub use service::{Cx, Incoming, Service};
 pub use sessions::{Delivery, Dropped, SessionId, SessionInfo, Sessions};
-pub use shm_fdpass::FdSet;
 pub use spoken::{LAYOUT_LEVEL, LEASE_LOST_LEVEL, RESTORING_LEVEL, spoken};

@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use tokio::io::Interest;
+#[cfg(target_os = "linux")]
 use tokio::net::UnixDatagram;
 
 use orion_msg_session::Refusal;
@@ -24,8 +26,11 @@ impl Session {
         // Tokio waits on a duplicate of the session's descriptor. Which kind of socket it
         // is told it has does not matter: it is only ever asked whether there is
         // something to read.
-        let duplicate = self.transport.fd().try_clone_to_owned()?;
-        let waiter = UnixDatagram::from_std(std::os::unix::net::UnixDatagram::from(duplicate))?;
+        #[cfg(target_os = "linux")]
+        let waiter = {
+            let duplicate = self.transport.fd().try_clone_to_owned()?;
+            UnixDatagram::from_std(std::os::unix::net::UnixDatagram::from(duplicate))?
+        };
         let deadline = Instant::now() + wait;
         loop {
             if self.take()? {
@@ -37,18 +42,22 @@ impl Session {
                 return Ok(None);
             }
             let until = self.wake_at(deadline);
-            let ready = tokio::time::timeout(
-                until.saturating_duration_since(now),
-                waiter.ready(Interest::READABLE),
-            )
-            .await;
-            if let Ok(ready) = ready {
-                ready?;
-                // Readiness is forgotten here and asked for again after the next look, so
-                // a frame that is only partly here does not spin.
-                let _ = waiter.try_io(Interest::READABLE, || {
-                    Err::<(), _>(std::io::Error::from(std::io::ErrorKind::WouldBlock))
-                });
+            let step = until.saturating_duration_since(now);
+            #[cfg(target_os = "linux")]
+            {
+                let ready = tokio::time::timeout(step, waiter.ready(Interest::READABLE)).await;
+                if let Ok(ready) = ready {
+                    ready?;
+                    // Readiness is forgotten here and asked for again after the next look, so
+                    // a frame that is only partly here does not spin.
+                    let _ = waiter.try_io(Interest::READABLE, || {
+                        Err::<(), _>(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                    });
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = self.transport.wait_async(step).await?;
             }
         }
     }

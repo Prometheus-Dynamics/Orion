@@ -2,11 +2,11 @@
 
 use std::future::Future;
 use std::io;
-use std::os::fd::OwnedFd;
 
 use orion_check::Principal;
 use orion_msg_session::Roles;
-use shm_fdpass::FdSet;
+
+use crate::fd::{FdSet, OwnedFd};
 
 /// The reading half of a connection.
 pub trait FrameRead {

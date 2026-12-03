@@ -53,6 +53,9 @@ pub(crate) struct Piped {
     /// Rung once for every chunk, so the session has a descriptor to wait on.
     #[cfg(target_os = "linux")]
     bell: std::os::fd::OwnedFd,
+    /// Woken once for every chunk when waiting asynchronously off Linux.
+    #[cfg(all(feature = "tokio", not(target_os = "linux")))]
+    notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Piped {
@@ -63,6 +66,10 @@ impl Piped {
         let (bell, ring) = rustix::pipe::pipe_with(
             rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
         )?;
+        #[cfg(all(feature = "tokio", not(target_os = "linux")))]
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        #[cfg(all(feature = "tokio", not(target_os = "linux")))]
+        let wake = std::sync::Arc::clone(&notify);
         std::thread::Builder::new()
             .name("orion-link-read".into())
             .spawn(move || {
@@ -80,6 +87,8 @@ impl Piped {
                     }
                     #[cfg(target_os = "linux")]
                     let _ = rustix::io::write(&ring, &[1]);
+                    #[cfg(all(feature = "tokio", not(target_os = "linux")))]
+                    wake.notify_one();
                     if end {
                         return;
                     }
@@ -92,6 +101,8 @@ impl Piped {
             failed: None,
             #[cfg(target_os = "linux")]
             bell,
+            #[cfg(all(feature = "tokio", not(target_os = "linux")))]
+            notify,
         })
     }
 
@@ -144,6 +155,30 @@ impl Piped {
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
             Err(mpsc::RecvTimeoutError::Disconnected) => Ok(true),
         }
+    }
+
+    /// Waits up to `wait` for something to read inside a tokio runtime.
+    #[cfg(all(feature = "tokio", not(target_os = "linux")))]
+    pub(crate) async fn wait_async(&mut self, wait: Duration) -> io::Result<bool> {
+        if self.at < self.held.len() || self.failed.is_some() {
+            return Ok(true);
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match self.from.try_recv() {
+            Ok(Ok(chunk)) => {
+                (self.held, self.at) = (chunk, 0);
+                return Ok(true);
+            }
+            Ok(Err(error)) => {
+                self.failed = Some(error);
+                return Ok(true);
+            }
+            Err(TryRecvError::Disconnected) => return Ok(true),
+            Err(TryRecvError::Empty) => {}
+        }
+        Ok(tokio::time::timeout(wait, notified).await.is_ok())
     }
 
     /// The descriptor that is readable when there is something to read.

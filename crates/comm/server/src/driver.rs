@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -11,9 +10,10 @@ use orion_msg_session::{Reject, RejectReason};
 use orion_supervise::ACCESS_RETRY_MS;
 use orion_types::NodeName;
 use orion_wire::encode_body;
-use shm_fdpass::FdSet;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
+
+use crate::fd::{FdSet, OwnedFd};
 
 use crate::server::{DROPS_KEPT, DroppedSession, Flow, Server, Stats};
 use crate::sessions::{Dropped, Popped, SessionId, Sessions};

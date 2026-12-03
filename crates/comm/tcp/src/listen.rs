@@ -155,11 +155,22 @@ pub fn kept(addr: SocketAddr, interface: Option<&str>) -> io::Result<(TcpListene
     };
     socket.set_reuseaddr(true)?;
     let mut index = 0;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(interface) = interface {
         // Before the socket is kept to it: an interface made again after this has another
         // index, and is seen as such.
         index = rustix::net::netdevice::name_to_index(&socket, interface)?;
         socket.bind_device(Some(interface.as_bytes()))?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = &mut index;
+        if interface.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "binding a listener to a named interface is only supported on Linux",
+            ));
+        }
     }
     socket.bind(addr)?;
     Ok((socket.listen(1024)?, index))
@@ -168,8 +179,19 @@ pub fn kept(addr: SocketAddr, interface: Option<&str>) -> io::Result<(TcpListene
 /// Whether the interface `listener` is kept to is still the one named `name`: the one it had
 /// `index` when [`kept`] opened it. One that went, or was made again, is not.
 #[must_use]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android")),
+    allow(unused_variables)
+)]
 pub fn still_kept(listener: &TcpListener, name: &str, index: u32) -> bool {
-    rustix::net::netdevice::name_to_index(listener, name).is_ok_and(|now| now == index)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        rustix::net::netdevice::name_to_index(listener, name).is_ok_and(|now| now == index)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        true
+    }
 }
 
 impl TcpCarrier {

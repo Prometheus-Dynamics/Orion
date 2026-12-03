@@ -174,12 +174,16 @@ fn matches(pattern: &str, name: &str) -> bool {
 
 /// Lets the group read a key made owner-only by an older build, so node logic, in the group,
 /// can act as the node. Anything else about the file's mode is left as it is.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn group_may_read(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    if permissions.mode() & 0o777 == 0o600 {
-        permissions.set_mode(0o640);
-        std::fs::set_permissions(path, permissions)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        if permissions.mode() & 0o777 == 0o600 {
+            permissions.set_mode(0o640);
+            std::fs::set_permissions(path, permissions)?;
+        }
     }
     Ok(())
 }

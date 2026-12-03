@@ -2,7 +2,8 @@
 //! grown to what the session needs.
 
 use std::collections::VecDeque;
-use std::os::fd::OwnedFd;
+
+use crate::fd::OwnedFd;
 
 /// Frames queued for one session, oldest first.
 #[derive(Debug, Default)]
@@ -111,6 +112,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn descriptors_stay_with_their_frame() {
         let file = || OwnedFd::from(std::fs::File::open("/proc/self/exe").expect("file"));

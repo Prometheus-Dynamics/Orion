@@ -4,7 +4,6 @@
 #![allow(dead_code)]
 
 pub use std::cell::RefCell;
-pub use std::os::fd::OwnedFd;
 pub use std::rc::Rc;
 pub use std::time::Duration;
 
@@ -12,8 +11,8 @@ pub use orion_msg_session::{Hello, Ping, Pong, Reject, RejectReason, Welcome};
 pub use orion_server::Dropped;
 pub use orion_server::mem::{self, MemConnection, MemConnector};
 pub use orion_server::{
-    Admits, Checked, Comm, Cx, Delivery, Error, FdSet, Incoming, Limits, Policy, Principal, Roles,
-    Security, Service, SessionId, Sessions, What,
+    Admits, Checked, Comm, Cx, Delivery, Error, FdSet, Incoming, Limits, OwnedFd, Policy,
+    Principal, Roles, Security, Service, SessionId, Sessions, What,
 };
 pub use orion_wire::frame::{self, FrameHeader};
 pub use orion_wire::{Body, Decode, FrameView, encode_body, kind};

@@ -667,7 +667,7 @@ other_systems() {
   done
   timed "no_std groups build as their crates alone" \
     scripts/same-features.py "$CARGO_TARGET_DIR/same-features" --no-default-features "${targets[@]}" -- "${groups[@]}"
-  local clients=orion-connect,orion-topics,orion-records,orion-actions,orion-files,orion-executor,orion-provider,orion-ctl,orion-capi,orion
+  local clients=orion-connect,orion-topics,orion-records,orion-actions,orion-files,orion-executor,orion-provider,orion-ctl,orion-capi,orion-buffers,orion,orion-server,orion-tcp,orion-ws,orion-mdns,orion-discovery,orion-keys,orion-relay,orion-device-gateway,orion-nt4
   local items=() others=(x86_64-pc-windows-msvc x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin)
   for target in "${targets[@]}"; do
     for group in "${groups[@]}"; do
@@ -782,8 +782,9 @@ if compgen -G "crates/*/*/Cargo.toml" > /dev/null; then
   # Every crate with optional features: none, each alone, all.
   lane matrix "feature matrix" 605:1535 scripts/feature-matrix.sh
   # The lane keys' self-test builds nothing: first in a short lane, off the main part's path.
+  # CPU bound raised 157 -> 300: now checks 20 cross-platform crates (client + server/tcp/ws/mdns/discovery/keys/relay/gateway/nt4) across Windows & macOS.
   lane other-systems "the lane keys' self-test" 25:12 keys_self_test -- \
-    "no_std and the client on other systems" 416:157 other_systems
+    "no_std and the client on other systems" 416:300 other_systems
   if [ -x scripts/size-gate.sh ] && [ -d crates/bins/orion-recovery ]; then
     # A new key's builds are made and measured here too, before a push: a size over its limit
     # is the gate's to see first, not CI's (I150). SIZE_GATE_CI_ONLY=1 still leaves them to

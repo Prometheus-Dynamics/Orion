@@ -1,6 +1,5 @@
 //! The table of sessions, and sending to them.
 
-use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
 use orion_check::Principal;
@@ -12,6 +11,7 @@ use orion_wire::frame::{self, FrameHeader};
 use tokio::sync::Notify;
 
 use crate::Limits;
+use crate::fd::OwnedFd;
 use crate::outbox::Outbox;
 
 /// A session's number. It is never reused for another session while this process runs long

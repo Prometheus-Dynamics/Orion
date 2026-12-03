@@ -12,7 +12,7 @@ repository.workspace = true
 # No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
 test = false
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 orion-connect = { path = "../connect" }
 orion-msg-topics = { path = "../../core/msg-topics" }
 shm-ring = { workspace = true }
@@ -21,7 +21,7 @@ shm-ring-holds = { workspace = true }
 orion-topics = { path = "../topics" }
 orion-wire = { path = "../../core/wire" }
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 orion-broker = { path = "../../comm/broker" }
 orion-broker-buffers = { path = "../../comm/broker-buffers" }
 orion-measure = { path = "../../core/measure", features = ["alloc-counter"] }
