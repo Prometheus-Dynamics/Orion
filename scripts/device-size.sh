@@ -181,6 +181,11 @@ for v in can uart; do
     (cd "$firmware" && cargo clippy --quiet --release --target "$g4" --target-dir "$g4_dir/stable" \
         --no-default-features --features "${g4_features[$v]},hw-crc" -- -D warnings)
 done
+g5=thumbv8m.main-none-eabihf
+if grep -qx "$g5" <<<"$installed"; then
+    (cd "$firmware" && cargo clippy --quiet --release --target "$g5" --target-dir "$g4_dir/stable" \
+        --no-default-features --features chip-stm32g5,link-uart,small-mem,hw-crc -- -D warnings)
+fi
 results=()
 for v in "${g4_variants[@]}"; do
     (cd "$firmware" && cargo build --quiet --release --target "$g4" --target-dir "$g4_dir/stable" \

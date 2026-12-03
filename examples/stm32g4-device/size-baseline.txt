@@ -1,5 +1,5 @@
 # variant flash static-ram stack (bytes); written by DEVICE_SIZE_UPDATE=1 scripts/device-size.sh
-can 7160 4 1128
-uart 6480 4 1056
-can-hw-crc 7116 4 1112
-can-builtin-mem 8288 4 1128
+can 7244 4 1136
+uart 6560 4 1072
+can-hw-crc 7192 4 1128
+can-builtin-mem 8332 4 1136

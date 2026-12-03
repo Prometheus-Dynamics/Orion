@@ -23,6 +23,9 @@ link-uart = []
 small-mem = []
 # The frame CRC-32C on the chip's CRC unit instead of the software table.
 hw-crc = ["orion-wire/crc-extern"]
+# Target the STM32G5 family (Cortex-M33, 64 MHz HSI at reset, RCC at 0x4402_0C00, GPIOA on AHB4
+# at 0x4600_0000) instead of STM32G4. Build with `--target thumbv8m.main-none-eabihf`.
+chip-stm32g5 = []
 
 [dependencies]
 # `device`: the firmware supplies the interrupt vectors itself (one unused entry, see main.rs)

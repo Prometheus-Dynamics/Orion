@@ -15,15 +15,24 @@ hundred bytes of driver, not a HAL.
 | Feature | What it does |
 | --- | --- |
 | `link-can` (default) | FDCAN1 on PA11 (RX) and PA12 (TX): CAN FD, 500 kbit/s nominal, 2 Mbit/s data. Address 1 on a bus whose base identifiers are 0x100 and 0x180, so it sends on 0x101 and is sent on 0x181. |
-| `link-uart` | USART2 on PA2 (TX) and PA3 (RX) at 115200 baud: the ST-LINK virtual COM port of a Nucleo-G431. |
-| `small-mem` (default) | Byte-loop `mem*` routines in place of compiler-builtins' unrolled ones: 1,128 bytes less flash. |
-| `hw-crc` | The frame CRC-32C on the chip's CRC unit (`orion-wire` feature `crc-extern`). Not yet verified on silicon. |
+| `link-uart` | USART2 on PA2 (TX) and PA3 (RX) at 115200 baud: the ST-LINK virtual COM port of a Nucleo-G431 or Nucleo-G564RE. |
+| `chip-stm32g5` | Register map and 64 MHz HSI timing for STM32G5 (Cortex-M33, `thumbv8m.main-none-eabihf`, `link-uart`, device name `g5-demo`). |
+| `small-mem` (default) | Byte-loop `mem*` routines in place of compiler-builtins' unrolled ones: 1,088 bytes less flash. |
+| `hw-crc` | The frame CRC-32C on the chip's CRC unit (`orion-wire` feature `crc-extern`). Verified on STM32G564RE silicon. |
 
 ## Build and flash
 
 ```bash
 cargo build --release
 probe-rs run --chip STM32G431KBTx target/thumbv7em-none-eabihf/release/orion-stm32g4-device
+```
+
+For an STM32G564RE (`NUCLEO-G564RE`) over its ST-LINK virtual COM port (`link-uart`, optionally
+with `hw-crc`):
+
+```bash
+cargo build --release --target thumbv8m.main-none-eabihf \
+    --no-default-features --features chip-stm32g5,link-uart,small-mem,hw-crc
 ```
 
 The comm core serves it over its CAN link with the bus `can0=can0:0x100:0x180:1:fd`, and it
@@ -39,10 +48,12 @@ bytes of flash, 32 of RAM or stack) fails until it updates the baseline
 
 | Variant | Flash | Static RAM | Stack bound | RAM in total |
 | --- | ---: | ---: | ---: | ---: |
-| FDCAN (`link-can`, `small-mem`) | 7,040 | 4 | 1,128 | 1,132 |
-| UART (`link-uart`, `small-mem`) | 6,368 | 4 | 1,056 | 1,060 |
-| FDCAN with the CRC unit (`hw-crc`) | 6,996 | 4 | 1,112 | 1,116 |
-| FDCAN with compiler-builtins `mem*` | 8,168 | 4 | 1,128 | 1,132 |
+| FDCAN (`link-can`, `small-mem`) | 7,244 | 4 | 1,136 | 1,140 |
+| UART (`link-uart`, `small-mem`) | 6,560 | 4 | 1,072 | 1,076 |
+| FDCAN with the CRC unit (`hw-crc`) | 7,192 | 4 | 1,128 | 1,132 |
+| FDCAN with compiler-builtins `mem*` | 8,332 | 4 | 1,136 | 1,140 |
+| STM32G564RE UART (`chip-stm32g5`, `link-uart`, `small-mem`) | 6,564 | 4 | 968 measured | 972 measured |
+| STM32G564RE UART with CRC unit (`chip-stm32g5`, `hw-crc`) | 6,500 | 4 | 952 measured | 956 measured |
 
 All sizes are in bytes:
 

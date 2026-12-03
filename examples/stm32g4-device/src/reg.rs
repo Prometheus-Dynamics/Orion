@@ -33,18 +33,40 @@ pub fn field(addr: u32, shift: u32, mask: u32, value: u32) {
 
 /// Reset and clock control.
 pub mod rcc {
+    #[cfg(not(feature = "chip-stm32g5"))]
     const BASE: u32 = 0x4002_1000;
-    #[cfg(feature = "hw-crc")]
+    #[cfg(feature = "chip-stm32g5")]
+    const BASE: u32 = 0x4402_0C00;
+
+    #[cfg(all(feature = "hw-crc", not(feature = "chip-stm32g5")))]
     pub const AHB1ENR: u32 = BASE + 0x48;
-    pub const AHB2ENR: u32 = BASE + 0x4C;
+    #[cfg(all(feature = "hw-crc", feature = "chip-stm32g5"))]
+    pub const AHB1ENR: u32 = BASE + 0x88;
+
+    #[cfg(not(feature = "chip-stm32g5"))]
+    pub const GPIO_ENR: u32 = BASE + 0x4C;
+    #[cfg(feature = "chip-stm32g5")]
+    pub const GPIO_ENR: u32 = BASE + 0x94; // AHB4ENR
+    #[cfg(not(feature = "chip-stm32g5"))]
+    pub const GPIOA_BIT: u32 = 1 << 0;
+    #[cfg(feature = "chip-stm32g5")]
+    pub const GPIOA_BIT: u32 = 1 << 9;
+
+    #[cfg(not(feature = "chip-stm32g5"))]
     pub const APB1ENR1: u32 = BASE + 0x58;
-    #[cfg(feature = "link-can")]
+    #[cfg(feature = "chip-stm32g5")]
+    pub const APB1ENR1: u32 = BASE + 0x9C; // APB1LENR
+
+    #[cfg(all(feature = "link-can", not(feature = "chip-stm32g5")))]
     pub const CCIPR: u32 = BASE + 0x88;
 }
 
 /// GPIO port A.
 pub mod gpioa {
+    #[cfg(not(feature = "chip-stm32g5"))]
     const BASE: u32 = 0x4800_0000;
+    #[cfg(feature = "chip-stm32g5")]
+    const BASE: u32 = 0x4600_0000;
     pub const MODER: u32 = BASE;
     pub const AFRL: u32 = BASE + 0x20;
     pub const AFRH: u32 = BASE + 0x24;

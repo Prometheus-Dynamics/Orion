@@ -62,7 +62,7 @@ impl Fdcan {
     /// Clocks FDCAN1 from PCLK1 (16 MHz HSI after reset), routes PA11/PA12, and sets 500 kbit/s
     /// nominal and 2 Mbit/s data rate with one filter for `ids.host_to_device`.
     pub fn new(ids: Ids) -> Self {
-        reg::set(rcc::AHB2ENR, 1 << 0); // GPIOA
+        reg::set(rcc::GPIO_ENR, rcc::GPIOA_BIT); // GPIOA
         reg::set(rcc::APB1ENR1, 1 << 25); // FDCAN
         reg::field(rcc::CCIPR, 24, 0b11, 0b10); // FDCAN kernel clock = PCLK1
         gpioa::alternate(11, 9);

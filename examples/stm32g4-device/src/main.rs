@@ -15,6 +15,8 @@
 
 #[cfg(all(feature = "link-can", feature = "link-uart"))]
 compile_error!("choose one link: feature `link-can` or `link-uart`");
+#[cfg(all(feature = "chip-stm32g5", feature = "link-can"))]
+compile_error!("feature `chip-stm32g5` currently supports `link-uart` only");
 
 #[cfg(feature = "hw-crc")]
 mod crc;
@@ -31,13 +33,20 @@ mod usart;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use cortex_m_rt::{entry, exception};
-use orion_device_core::{DeviceConfig, Link};
+use orion_device_core::DeviceConfig;
 use orion_device_topics::{Field, FieldType, TopicSpec, Topics};
 
 /// Receive and transmit frame buffers: the largest frame each way.
 const RX: usize = 128;
 const TX: usize = 128;
+#[cfg(not(feature = "chip-stm32g5"))]
 const NAME: &str = "g4-demo";
+#[cfg(feature = "chip-stm32g5")]
+const NAME: &str = "g5-demo";
+#[cfg(not(feature = "chip-stm32g5"))]
+const TICKS_PER_MS: u32 = 16_000;
+#[cfg(feature = "chip-stm32g5")]
+const TICKS_PER_MS: u32 = 64_000;
 
 const LOOP: usize = 0;
 const STACK: usize = 1;
@@ -79,7 +88,7 @@ struct Clock {
 
 impl Clock {
     fn start() -> Self {
-        reg::write(reg::systick::RVR, 16_000 - 1); // 1 ms at 16 MHz
+        reg::write(reg::systick::RVR, TICKS_PER_MS - 1); // 1 ms at reset clock
         reg::write(reg::systick::CVR, 0);
         reg::write(reg::systick::CSR, 0b111); // processor clock, interrupt, enable
         Self { last: 0, high: 0 }
@@ -219,16 +228,6 @@ mod link {
     }
 }
 
-/// Publishes the stack's numbers. One that the link has no room for waits for the next second.
-fn publish_stack(app: &mut App, link: &mut Link<TX>, time_ns: u64) {
-    let _ = app
-        .topics
-        .publish_i64(link, STACK, 0, time_ns, i64::from(stack::high_water()));
-    let _ = app
-        .topics
-        .publish_i64(link, STACK, 1, time_ns, i64::from(stack::size()));
-}
-
 #[entry]
 fn main() -> ! {
     stack::paint();
@@ -241,8 +240,10 @@ fn main() -> ! {
     };
 
     let mut iterations: u32 = 0;
-    let mut next_sample = 0;
-    let mut next_status = 0;
+    let mut next_sample = SAMPLE_MS;
+    // Offset from `next_sample` so the 1 s stack report never collides with a 100 ms loop frame.
+    let mut next_status = SAMPLE_MS / 2;
+    let mut send_size = false;
     loop {
         let (now, millis) = clock.now_ms();
         port.service(&mut app, now);
@@ -254,14 +255,30 @@ fn main() -> ! {
         if millis >= next_sample {
             next_sample = millis + SAMPLE_MS;
             if app.topics.subscribers(LOOP) > 0 {
-                let value = i64::from(iterations);
-                let _ = app.topics.publish_i64(port.link(), LOOP, 0, time_ns, value);
+                let _ =
+                    app.topics
+                        .publish_i64(port.link(), LOOP, 0, time_ns, i64::from(iterations));
             }
             iterations = 0;
         }
-        if millis >= next_status {
+        // `Link` holds one outbound frame at a time, so `size` goes on a following turn once
+        // `high_water` has left. Scanning the stack only once a second keeps UART polling fast.
+        let stack_sample = if millis >= next_status {
             next_status = millis + STATUS_MS;
-            publish_stack(&mut app, port.link(), time_ns);
+            send_size = false;
+            Some((0u16, stack::high_water()))
+        } else if send_size {
+            Some((1u16, stack::size()))
+        } else {
+            None
+        };
+        if let Some((field, value)) = stack_sample
+            && app
+                .topics
+                .publish_i64(port.link(), STACK, field, time_ns, i64::from(value))
+                .is_ok()
+        {
+            send_size = field == 0;
         }
     }
 }

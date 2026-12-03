@@ -21,6 +21,8 @@ const CR_RUN: u32 = 1 | (0b01 << 5) | (1 << 7);
 /// Clocks the CRC unit and sets the polynomial. Call before the session sends anything.
 pub fn init() {
     reg::set(rcc::AHB1ENR, 1 << 12);
+    #[cfg(feature = "chip-stm32g5")]
+    let _ = reg::read(rcc::AHB1ENR);
     reg::write(POL, CASTAGNOLI);
 }
 

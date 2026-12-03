@@ -14,17 +14,24 @@ const ISR_ORE: u32 = 1 << 3;
 const ISR_RXNE: u32 = 1 << 5;
 const ISR_TXE: u32 = 1 << 7;
 
+#[cfg(not(feature = "chip-stm32g5"))]
+const BRR_115200: u32 = 139; // 16 MHz HSI / 115200
+#[cfg(feature = "chip-stm32g5")]
+const BRR_115200: u32 = 556; // 64 MHz HSI / 115200
+
 /// The link's USART2 driver.
 pub struct Usart;
 
 impl Usart {
-    /// Clocks USART2 from PCLK1 (16 MHz HSI after reset) and routes PA2/PA3.
+    /// Clocks USART2 from PCLK1 (16 MHz HSI on G4, 64 MHz HSI on G5) and routes PA2/PA3.
     pub fn new() -> Self {
-        reg::set(rcc::AHB2ENR, 1 << 0); // GPIOA
+        reg::set(rcc::GPIO_ENR, rcc::GPIOA_BIT); // GPIOA
         reg::set(rcc::APB1ENR1, 1 << 17); // USART2
+        #[cfg(feature = "chip-stm32g5")]
+        let _ = reg::read(rcc::GPIO_ENR);
         gpioa::alternate(2, 7);
         gpioa::alternate(3, 7);
-        reg::write(BRR, 139); // 16 MHz / 115200
+        reg::write(BRR, BRR_115200);
         reg::write(CR1, (1 << 3) | (1 << 2) | 1); // TE, RE, UE
         Self
     }
