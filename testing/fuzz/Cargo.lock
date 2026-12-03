@@ -266,7 +266,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "shm-sample-time"
 version = "2.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=e37e50c2e2a3145b6aeca74930ab82ad99169025#e37e50c2e2a3145b6aeca74930ab82ad99169025"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=8ddd1693dac864c943b9f770a470044c2c2c376e#8ddd1693dac864c943b9f770a470044c2c2c376e"
 dependencies = [
  "libc",
  "serde",
