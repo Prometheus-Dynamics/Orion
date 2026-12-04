@@ -490,3 +490,123 @@ fn a_mapping_that_does_not_hold_together_is_refused() {
         Ok(None)
     );
 }
+
+#[test]
+fn server_gateway_mapping_reconfigures_and_resets_live() {
+    let board = Board::start("reconfig");
+    let orion = Orion::connect(&Address::Local(board.socket.clone()), "ctl").expect("connect");
+
+    // Initial boot state reported accurately.
+    let initial = orion.nt4_config().expect("ask initial");
+    assert_eq!(initial.mode, "server");
+    assert!(initial.connected);
+    assert!(!initial.overridden);
+    assert_eq!(initial.publish.len(), 6);
+    assert_eq!(initial.accept.len(), 2);
+
+    // Setting nt4.server while nt4.listen is active is refused without disturbing live state.
+    let err = orion
+        .set_nt4_config(&orion::node::Nt4ConfigUpdate {
+            server: Some("10.0.0.2"),
+            ..Default::default()
+        })
+        .expect_err("cannot set server in listen mode");
+    assert!(err.to_string().contains("nt4.listen"), "{err}");
+
+    // Subscribe to the unchanged accepted topic before reconfiguring to verify ring reuse.
+    let mut sub = orion.subscribe("panel.setpoint").expect("subscribe");
+    let mut pub_extra = orion
+        .declare(&TopicDecl {
+            name: "extra.metric",
+            fields: &fields![val: Float],
+            history: 4,
+            expiry_ms: 0,
+            max_payload: 8,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare extra");
+    pub_extra
+        .publish(FieldId(0), SampleTime::now(), &9.25_f64.to_le_bytes())
+        .expect("publish extra");
+
+    // Reconfigure live: replace publish list with extra.metric, keep panel.setpoint and add
+    // panel.mode.
+    let updated = orion
+        .set_nt4_config(&orion::node::Nt4ConfigUpdate {
+            server: None,
+            name: None,
+            period_ms: Some(10),
+            max_payload: Some(256),
+            publish: &["extra.metric:val=double@/Extra/val"],
+            accept: &[
+                "panel.setpoint:value=double@/Panel/setpoint",
+                "panel.mode:text=string@/Panel/mode",
+            ],
+        })
+        .expect("reconfigure");
+    assert_eq!(updated.mode, "server");
+    assert!(updated.overridden);
+    assert_eq!(updated.publish, ["extra.metric:val=double@/Extra/val"]);
+    assert_eq!(updated.accept.len(), 2);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let client = connect(board.nt4, "robot").await;
+        let everything = SubscribeOptions {
+            prefix: true,
+            ..Default::default()
+        };
+        let mut topics = client
+            .handle()
+            .subscribe(&["/"], everything)
+            .expect("subscribe");
+        until(&mut topics, |event| {
+            (value_of(event, "/Extra/val") == Some(&Value::Double(9.25))).then_some(())
+        })
+        .await;
+
+        // Write both unchanged and newly accepted topics from NT4.
+        let sp = client
+            .handle()
+            .publish("/Panel/setpoint", "double")
+            .expect("pub sp");
+        sp.set(Value::Double(42.0)).expect("set sp");
+        let mode = client
+            .handle()
+            .publish("/Panel/mode", "string")
+            .expect("pub mode");
+        mode.set(Value::String("auto".into())).expect("set mode");
+
+        let mut mode_sub = orion.subscribe("panel.mode").expect("sub mode");
+        let deadline = std::time::Instant::now() + WAIT;
+        let (mut got_sp, mut got_mode) = (false, false);
+        while !(got_sp && got_mode) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for NT4->Orion"
+            );
+            orion.pump(Duration::from_millis(5)).expect("pump");
+            if let Some(sample) = sub.latest(FieldId(0))
+                && sample.payload == 42.0_f64.to_le_bytes()
+            {
+                got_sp = true;
+            }
+            if let Some(sample) = mode_sub.latest(FieldId(0))
+                && sample.payload == b"auto"
+            {
+                got_mode = true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    // Reset restores boot mapping and clears the override flag.
+    let reset = orion.reset_nt4_config().expect("reset");
+    assert_eq!(reset.mode, "server");
+    assert!(!reset.overridden);
+    assert_eq!(reset.publish.len(), 6);
+    assert_eq!(reset.accept.len(), 2);
+}

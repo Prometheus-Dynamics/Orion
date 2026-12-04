@@ -38,6 +38,7 @@
 mod args;
 mod files;
 mod name;
+mod nt4;
 mod operator;
 mod value;
 mod workload;
@@ -62,6 +63,9 @@ usage: orion [--address A] [--name N] [--timeout MS] [--key FILE] <concept> <ver
   node      show | peers | time | sync | forgive PEER | boards
             offer-time [--stratum N] [--for MS]   (this computer's clock, while it runs)
   name      set NAME | clear | show   (the host name, NAME.local; not the node's name)
+  nt4       show | reset
+            set [--server HOST[:PORT] | --off] [--client-name NAME] [--period-ms MS]
+                [--max-payload BYTES] [--publish RULE]... [--accept RULE]...
   resource  list [PREFIX] | show NAME
   topic     read TOPIC | watch TOPIC [--count N] [--for MS] [--back MS]
             publish TOPIC NAME:TYPE=VALUE... [--hold MS]
@@ -195,6 +199,9 @@ fn command(words: &[String], out: &mut dyn Write) -> Done {
         ("name", "set") => name::set,
         ("name", "clear") => name::clear,
         ("name", "show") => name::show,
+        ("nt4", "show") => nt4::show,
+        ("nt4", "set") => nt4::set,
+        ("nt4", "reset") => nt4::reset,
         ("resource", "list") => resource_list,
         ("resource", "show") => resource_show,
         ("topic", "read") => topic_read,

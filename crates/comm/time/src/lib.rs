@@ -186,6 +186,7 @@ impl StatusTopic {
 pub struct FarClock {
     status: Rc<RefCell<TimeStatus>>,
     topic: Rc<RefCell<Option<StatusTopic>>>,
+    nt4_host: Rc<RefCell<Option<String>>>,
 }
 
 impl FarClock {
@@ -196,6 +197,11 @@ impl FarClock {
         if let Some(topic) = &mut *self.topic.borrow_mut() {
             topic.publish(&self.status.borrow());
         }
+    }
+
+    /// Updates the host asked by the `nt4` NTP source when `nt4.server` changes at runtime.
+    pub fn set_host(&self, host: Option<String>) {
+        *self.nt4_host.borrow_mut() = host;
     }
 }
 
@@ -370,9 +376,11 @@ impl TimeSync {
         };
         let mut disciplined = None;
         let shared_topic = Rc::new(RefCell::new(None));
+        let nt4_host = Rc::new(RefCell::new(config.nt4_host.clone()));
         let far = FarClock {
             status: status.clone(),
             topic: shared_topic.clone(),
+            nt4_host: nt4_host.clone(),
         };
         if config.mode != TimeMode::Off {
             *shared_topic.borrow_mut() = match topics {
@@ -408,17 +416,19 @@ impl TimeSync {
             let mut syncer = Syncer::new(config, clock.clone(), served, saved_time, timesyncd);
             status.borrow_mut().clone_from(&syncer.status);
             disciplined = syncer.disciplining.then_some(clock);
-            let (comm, operator, shared) = (comm.clone(), operator.clone(), status.clone());
+            let (comm, operator, shared, nt4_host) =
+                (comm.clone(), operator.clone(), status.clone(), nt4_host);
             tasks.push(tokio::task::spawn_local(async move {
                 syncer.restore_saved_time();
                 loop {
+                    let live_nt4_host = nt4_host.borrow().clone();
                     let result = best_sample(
                         &syncer.config.servers,
                         &operator,
                         Some(&comm),
                         syncer.saved_ms,
                         syncer.but.as_deref(),
-                        syncer.config.nt4_host.as_deref(),
+                        live_nt4_host.as_deref(),
                     )
                     .await;
                     syncer.apply(result);

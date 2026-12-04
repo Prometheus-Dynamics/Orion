@@ -17,13 +17,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use orion_broker::Topics;
 use orion_config::{ConfigError, Source};
 use orion_nt4::{
-    Client, ClientConfig, ClientEvent, ClientHandle, Publisher, SubscribeOptions, TopicEvent, Value,
+    Client, ClientConfig, ClientEvent, ClientHandle, Publisher, SubscribeOptions, Subscription,
+    TopicEvent, Value,
 };
-use orion_nt4_gateway::{Counters, Entry, Far, Mapped, Mapping};
+pub use orion_nt4_gateway::{Counters, Entry as MappingEntry, Mapping};
+use orion_nt4_gateway::{Entry, Far, Mapped, NoFar};
+use orion_server::Sessions;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
@@ -40,8 +45,12 @@ pub struct Nt4ClientConfig {
     pub mapping: Mapping,
 }
 
-/// `host`, `host:port`, `[v6]` or `[v6]:port`.
-fn host_and_port(text: &str) -> Result<(String, u16), String> {
+/// Parses `host`, `host:port`, `[v6]` or `[v6]:port` (defaulting to port 5810).
+///
+/// # Errors
+///
+/// If the host is empty, the port is invalid, or IPv6 brackets are malformed.
+pub fn host_and_port(text: &str) -> Result<(String, u16), String> {
     let port = |text: &str| {
         text.parse::<u16>()
             .map_err(|_| format!("{text:?} is not a port"))
@@ -152,28 +161,166 @@ impl Far for Publications {
 
 /// The gateway. Dropping it stops it and leaves the server.
 pub struct ClientGateway {
-    state: Rc<RefCell<Shared>>,
+    inner: RefCell<Inner>,
+}
+
+struct Inner {
+    mapped: Rc<RefCell<Mapped>>,
+    told: Rc<dyn Fn(Option<FarClock>)>,
+    live: Option<Live>,
+}
+
+struct Live {
+    config: Nt4ClientConfig,
+    connected: Rc<Cell<bool>>,
+    far: Rc<RefCell<Publications>>,
+    pending_sub: Rc<RefCell<Option<Option<Subscription>>>>,
+    period: Rc<Cell<Duration>>,
+    wake: Rc<Notify>,
     task: JoinHandle<()>,
 }
 
-struct Shared {
-    mapped: Mapped,
-    connected: bool,
-}
-
-impl std::fmt::Debug for ClientGateway {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ClientGateway(connected: {})", self.connected())
-    }
-}
-
-impl Drop for ClientGateway {
+impl Drop for Live {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
+impl std::fmt::Debug for ClientGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ClientGateway(active: {}, connected: {})",
+            self.active(),
+            self.connected()
+        )
+    }
+}
+
+fn spawn_live(
+    mapped: &Rc<RefCell<Mapped>>,
+    config: Nt4ClientConfig,
+    told: Rc<dyn Fn(Option<FarClock>)>,
+) -> std::io::Result<Live> {
+    let fields = config.mapping.publish.len();
+    let mut client_config = ClientConfig::new(config.host.clone(), config.name.clone());
+    client_config.port = config.port;
+    let mut client = Client::start(client_config);
+    let handle = client.handle();
+    let names: Vec<&str> = config
+        .mapping
+        .accept
+        .iter()
+        .map(|entry| entry.nt_name.as_str())
+        .collect();
+    let mut accepted = if names.is_empty() {
+        None
+    } else {
+        Some(
+            handle
+                .subscribe(&names, SubscribeOptions::default())
+                .map_err(std::io::Error::other)?,
+        )
+    };
+    let connected = Rc::new(Cell::new(false));
+    let base_us = Rc::new(Cell::new(None));
+    let far = Rc::new(RefCell::new(Publications {
+        handle,
+        published: (0..fields).map(|_| None).collect(),
+        base_us: base_us.clone(),
+    }));
+    let pending_sub: Rc<RefCell<Option<Option<Subscription>>>> = Rc::new(RefCell::new(None));
+    let period = Rc::new(Cell::new(config.mapping.period));
+    let wake = Rc::new(Notify::new());
+
+    let task_mapped = mapped.clone();
+    let task_connected = connected.clone();
+    let task_far = far.clone();
+    let task_pending_sub = pending_sub.clone();
+    let task_period = period.clone();
+    let task_wake = wake.clone();
+    let (host, port) = (config.host.clone(), config.port);
+    let task = tokio::task::spawn_local(async move {
+        let mut interval = tokio::time::interval(task_period.get());
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    task_mapped.borrow_mut().turn(&mut *task_far.borrow_mut());
+                }
+                _ = task_wake.notified() => {
+                    if let Some(next_sub) = task_pending_sub.borrow_mut().take() {
+                        accepted = next_sub;
+                    }
+                    interval = tokio::time::interval(task_period.get());
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    task_mapped.borrow_mut().turn(&mut *task_far.borrow_mut());
+                }
+                event = async {
+                    match &mut accepted {
+                        Some(accepted) => accepted.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => match event {
+                    Some(TopicEvent::Value { name, value, .. }) => {
+                        task_mapped.borrow_mut().take(&name, &value);
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
+                event = client.next_event() => match event {
+                    Some(ClientEvent::Connected) => {
+                        info!("nt4: joined the server at {host}:{port}");
+                        task_connected.set(true);
+                    }
+                    Some(ClientEvent::TimeSync { offset_us, rtt_us }) => {
+                        // The client's own clock and the board's both only go forward
+                        // together: the difference between them is read here, once.
+                        let offset_us = offset_us + orion_nt4::now_micros() - sample_clock_us();
+                        base_us.set(Some(offset_us));
+                        told(Some(FarClock { offset_us, rtt_us }));
+                    }
+                    Some(ClientEvent::Disconnected { reason }) => {
+                        if base_us.take().is_some() {
+                            told(None);
+                        }
+                        if task_connected.replace(false) {
+                            info!("nt4: lost the server at {host}:{port}: {reason}");
+                        } else {
+                            debug!("nt4: no server at {host}:{port}: {reason}");
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
+            }
+        }
+    });
+    Ok(Live {
+        config,
+        connected,
+        far,
+        pending_sub,
+        period,
+        wake,
+        task,
+    })
+}
+
 impl ClientGateway {
+    /// Creates an idle gateway with no connection and no declared topics yet, ready to be
+    /// activated later via [`ClientGateway::reconfigure`].
+    #[must_use]
+    pub fn idle(topics: &Rc<RefCell<Topics>>, told: impl Fn(Option<FarClock>) + 'static) -> Self {
+        Self {
+            inner: RefCell::new(Inner {
+                mapped: Rc::new(RefCell::new(Mapped::empty(topics))),
+                told: Rc::new(told),
+                live: None,
+            }),
+        }
+    }
+
     /// Starts the NT4 client and the mapping. Call it inside the comm core's task set. The
     /// server need not be there yet: the client keeps trying.
     ///
@@ -195,101 +342,152 @@ impl ClientGateway {
         config: Nt4ClientConfig,
         told: impl Fn(Option<FarClock>) + 'static,
     ) -> std::io::Result<Self> {
+        let gateway = Self::idle(topics, told);
+        gateway.reconfigure(config)?;
+        Ok(gateway)
+    }
+
+    /// Applies a new server address, client name, and/or mapping live without restarting the
+    /// comm core.
+    ///
+    /// When `host`, `port`, and `name` are unchanged on an active session, the WebSocket
+    /// connection and clock sync stay up while removed topics are unpublished, subscriptions
+    /// are updated, and the mapping is swapped in place. When the server or client name
+    /// changes, the old session is cleanly closed and a fresh client connects to the new
+    /// server.
+    ///
+    /// # Errors
+    ///
+    /// If the new mapping is invalid or collides with an existing topic name; on error, the
+    /// active session and mapping are left untouched.
+    pub fn reconfigure(&self, config: Nt4ClientConfig) -> std::io::Result<()> {
+        self.reconfigure_inner(config, None)
+    }
+
+    /// As [`ClientGateway::reconfigure`], notifying active/waiting subscribers and watchers on
+    /// `sessions` when accepted internal topics change.
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientGateway::reconfigure`].
+    pub fn reconfigure_telling(
+        &self,
+        config: Nt4ClientConfig,
+        sessions: &mut Sessions,
+    ) -> std::io::Result<()> {
+        self.reconfigure_inner(config, Some(sessions))
+    }
+
+    fn reconfigure_inner(
+        &self,
+        config: Nt4ClientConfig,
+        sessions: Option<&mut Sessions>,
+    ) -> std::io::Result<()> {
         config.mapping.check().map_err(std::io::Error::other)?;
-        let Mapping {
-            period,
-            publish,
-            accept,
-            max_payload,
-        } = config.mapping;
-        let fields = publish.len();
-        let mapped = Mapped::new(topics, publish, &accept, max_payload)?;
-        let mut client_config = ClientConfig::new(config.host.clone(), config.name);
-        client_config.port = config.port;
-        let mut client = Client::start(client_config);
-        let handle = client.handle();
-        // The accepted topics, each by its own name.
-        let names: Vec<&str> = accept.iter().map(|entry| entry.nt_name.as_str()).collect();
-        let mut accepted = if names.is_empty() {
-            None
-        } else {
-            Some(
-                handle
-                    .subscribe(&names, SubscribeOptions::default())
-                    .map_err(std::io::Error::other)?,
-            )
-        };
-        let state = Rc::new(RefCell::new(Shared {
-            mapped,
-            connected: false,
-        }));
-        let running = state.clone();
-        let (host, port) = (config.host, config.port);
-        let task = tokio::task::spawn_local(async move {
-            let base_us = Rc::new(Cell::new(None));
-            let mut far = Publications {
-                handle,
-                published: (0..fields).map(|_| None).collect(),
-                base_us: base_us.clone(),
-            };
-            let mut period = tokio::time::interval(period);
-            period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = period.tick() => running.borrow_mut().mapped.turn(&mut far),
-                    event = async {
-                        match &mut accepted {
-                            Some(accepted) => accepted.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => match event {
-                        Some(TopicEvent::Value { name, value, .. }) => {
-                            running.borrow_mut().mapped.take(&name, &value);
-                        }
-                        Some(_) => {}
-                        None => break,
-                    },
-                    event = client.next_event() => match event {
-                        Some(ClientEvent::Connected) => {
-                            info!("nt4: joined the server at {host}:{port}");
-                            running.borrow_mut().connected = true;
-                        }
-                        Some(ClientEvent::TimeSync { offset_us, rtt_us }) => {
-                            // The client's own clock and the board's both only go forward
-                            // together: the difference between them is read here, once.
-                            let offset_us = offset_us + orion_nt4::now_micros() - sample_clock_us();
-                            base_us.set(Some(offset_us));
-                            told(Some(FarClock { offset_us, rtt_us }));
-                        }
-                        Some(ClientEvent::Disconnected { reason }) => {
-                            if base_us.take().is_some() {
-                                told(None);
-                            }
-                            if std::mem::take(&mut running.borrow_mut().connected) {
-                                info!("nt4: lost the server at {host}:{port}: {reason}");
-                            } else {
-                                debug!("nt4: no server at {host}:{port}: {reason}");
-                            }
-                        }
-                        Some(_) => {}
-                        None => break,
-                    },
-                }
-            }
+        let inner = &mut *self.inner.borrow_mut();
+        let same_server = inner.live.as_ref().is_some_and(|live| {
+            live.config.host == config.host
+                && live.config.port == config.port
+                && live.config.name == config.name
         });
-        Ok(Self { state, task })
+        if same_server && let Some(live) = inner.live.as_mut() {
+            let new_publish_len = config.mapping.publish.len();
+            let mut far = live.far.borrow_mut();
+            inner.mapped.borrow_mut().reconfigure(
+                config.mapping.publish.clone(),
+                &config.mapping.accept,
+                config.mapping.max_payload,
+                &mut *far,
+                sessions,
+            )?;
+            far.published = (0..new_publish_len).map(|_| None).collect();
+            let names: Vec<&str> = config
+                .mapping
+                .accept
+                .iter()
+                .map(|entry| entry.nt_name.as_str())
+                .collect();
+            let next_sub = if names.is_empty() {
+                None
+            } else {
+                Some(
+                    far.handle
+                        .subscribe(&names, SubscribeOptions::default())
+                        .map_err(std::io::Error::other)?,
+                )
+            };
+            drop(far);
+            *live.pending_sub.borrow_mut() = Some(next_sub);
+            live.period.set(config.mapping.period);
+            live.config = config;
+            live.wake.notify_one();
+            return Ok(());
+        }
+        // Server or client identity changed (or starting from idle): validate and swap the
+        // broker-side mapping before tearing down the existing connection.
+        inner.mapped.borrow_mut().reconfigure(
+            config.mapping.publish.clone(),
+            &config.mapping.accept,
+            config.mapping.max_payload,
+            &mut NoFar,
+            sessions,
+        )?;
+        if inner.live.take().is_some() {
+            (inner.told)(None);
+        }
+        let live = spawn_live(&inner.mapped, config, inner.told.clone())?;
+        inner.live = Some(live);
+        Ok(())
+    }
+
+    /// Stops any active NT4 connection and withdraws all accepted internal topics.
+    pub fn stop(&self) {
+        self.stop_inner(None);
+    }
+
+    /// As [`ClientGateway::stop`], notifying subscribers and watchers on `sessions`.
+    pub fn stop_telling(&self, sessions: &mut Sessions) {
+        self.stop_inner(Some(sessions));
+    }
+
+    fn stop_inner(&self, sessions: Option<&mut Sessions>) {
+        let inner = &mut *self.inner.borrow_mut();
+        if inner.live.take().is_some() {
+            (inner.told)(None);
+        }
+        inner.mapped.borrow_mut().clear(&mut NoFar, sessions);
+    }
+
+    /// Whether the gateway is currently configured to talk to a server.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.inner.borrow().live.is_some()
+    }
+
+    /// The active configuration, or `None` when idle.
+    #[must_use]
+    pub fn config(&self) -> Option<Nt4ClientConfig> {
+        self.inner
+            .borrow()
+            .live
+            .as_ref()
+            .map(|live| live.config.clone())
     }
 
     /// Whether the server is there.
     #[must_use]
     pub fn connected(&self) -> bool {
-        self.state.borrow().connected
+        self.inner
+            .borrow()
+            .live
+            .as_ref()
+            .is_some_and(|live| live.connected.get())
     }
 
     /// What has been counted.
     #[must_use]
     pub fn counters(&self) -> Counters {
-        self.state.borrow().mapped.counters()
+        self.inner.borrow().mapped.borrow().counters()
     }
 }
 

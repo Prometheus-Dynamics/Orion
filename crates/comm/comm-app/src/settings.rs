@@ -106,6 +106,10 @@ pub struct CommSettings {
     /// somewhere else. `None` unless `nt4.server` is said.
     #[cfg(feature = "nt4-client")]
     pub nt4_client: Option<orion_nt4_client_gateway::Nt4ClientConfig>,
+    /// `nt4.uids`: the users, by name or number, whose programs on the board may reconfigure
+    /// the NT4 gateway live (`nt4_control.rs`). Root may; operators need the grant `nt4.set`.
+    #[cfg(any(feature = "nt4", feature = "nt4-client"))]
+    pub nt4_uids: Vec<String>,
     /// `peer.nodes`: where the other nodes are, each `name=address:port`. A topic of one of
     /// them can be subscribed to here.
     #[cfg(feature = "topic-peers")]
@@ -357,6 +361,8 @@ impl CommSettings {
             nt4: orion_nt4_gateway::Nt4Config::from_source(source)?,
             #[cfg(feature = "nt4-client")]
             nt4_client: orion_nt4_client_gateway::Nt4ClientConfig::from_source(source)?,
+            #[cfg(any(feature = "nt4", feature = "nt4-client"))]
+            nt4_uids: source.list("nt4.uids")?,
             #[cfg(feature = "topic-peers")]
             peer_nodes: source.list("peer.nodes")?,
             #[cfg(feature = "link-serial")]

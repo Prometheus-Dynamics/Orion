@@ -351,3 +351,40 @@ fn a_level_10_board_is_never_asked_its_host_name_or_to_set_it() {
         assert!(error.to_string().contains("level 11"), "{error}");
     }
 }
+
+/// A board one level below live NT4 config is never asked for it or to set it.
+#[test]
+fn a_level_11_board_is_never_asked_for_or_sent_nt4_config() {
+    let dir = orion_scratch::Scratch::new("older-level-11");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 11,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    let update = orion::node::Nt4ConfigUpdate {
+        server: Some("10.0.0.2"),
+        ..Default::default()
+    };
+    for error in [
+        orion.nt4_config().expect_err("ask"),
+        orion.set_nt4_config(&update).expect_err("set"),
+        orion.reset_nt4_config().expect_err("reset"),
+    ] {
+        assert!(
+            matches!(
+                &error,
+                Error::Client(ClientError::Level {
+                    feature: Feature::Nt4Config,
+                    needs: 12,
+                    node: 11
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("level 12"), "{error}");
+    }
+}

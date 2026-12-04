@@ -8,10 +8,11 @@ use orion_msg_files::{
 };
 use orion_msg_peers::{
     CLOCK_MONOTONIC, EnrollChallenge, EnrollConfirm, EnrollHello, EnrollRole, GrantedAction,
-    HostName, HostNameAsk, HostNameSet, OperatorEnroll, OperatorEntry, OperatorList, OperatorState,
-    OperatorWelcome, Operators, PeerForgive, PeerObserved, PeerRevoke, PeerState, PeerStates,
-    PeerStatus, PeerSync, PrecheckLine, SecurityPrecheck, SecurityPrechecked, SecurityTo,
-    SyncState, TimeOffer, TimeReply, TimeRequest, TimeTurn,
+    HostName, HostNameAsk, HostNameSet, Nt4ConfigAsk, Nt4ConfigSet, Nt4ConfigState, Nt4Rule,
+    OperatorEnroll, OperatorEntry, OperatorList, OperatorState, OperatorWelcome, Operators,
+    PeerForgive, PeerObserved, PeerRevoke, PeerState, PeerStates, PeerStatus, PeerSync,
+    PrecheckLine, SecurityPrecheck, SecurityPrechecked, SecurityTo, SyncState, TimeOffer,
+    TimeReply, TimeRequest, TimeTurn,
 };
 use orion_msg_records::{Changed, Get, Label, NodeRecord, Put, RecordClass, RecordEntry, Watch};
 use orion_msg_session::{
@@ -713,4 +714,42 @@ fn peers(out: &mut Vec<Sample>) {
         }
     );
     sample!(out, HostNameAsk {});
+    let nt4_pub = [Nt4Rule {
+        entry: "tank.level:litres=double@/Tank/level",
+    }];
+    let nt4_acc = [Nt4Rule {
+        entry: "machine.state:enabled=boolean@/Machine/enabled",
+    }];
+    sample!(
+        out,
+        Nt4ConfigSet {
+            server: "10.0.0.2:5810",
+            name: "orion",
+            period_ms: 20,
+            max_payload: 1024,
+            publish: List::new(&nt4_pub),
+            accept: List::new(&nt4_acc),
+            reset: false,
+        }
+    );
+    sample!(
+        out,
+        Nt4ConfigState {
+            request_seq: 10,
+            mode: "client",
+            server: "10.0.0.2:5810",
+            name: "orion",
+            period_ms: 20,
+            max_payload: 1024,
+            connected: true,
+            overridden: true,
+            publish: List::new(&nt4_pub),
+            accept: List::new(&nt4_acc),
+            sent: 1,
+            taken: 2,
+            expired: 0,
+            refused: 0,
+        }
+    );
+    sample!(out, Nt4ConfigAsk {});
 }

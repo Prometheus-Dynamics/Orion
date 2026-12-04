@@ -21,6 +21,9 @@ mod interfaces;
 #[cfg(all(feature = "announce", feature = "self-status", feature = "offers"))]
 #[path = "link_local.rs"]
 mod link_local;
+#[cfg(feature = "nt4-client")]
+#[path = "nt4_cli.rs"]
+mod nt4_cli;
 #[cfg(all(feature = "offers", feature = "recovery"))]
 #[path = "own_files.rs"]
 mod own_files;

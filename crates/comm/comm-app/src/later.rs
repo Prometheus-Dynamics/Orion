@@ -39,19 +39,27 @@ impl Later {
     }
 
     /// From now, `orion/state` has a line that says what `text` gives when it is read.
-    #[cfg(any(feature = "tcp", feature = "announce"))]
+    #[cfg(any(
+        feature = "tcp",
+        feature = "announce",
+        all(feature = "offers", any(feature = "nt4", feature = "nt4-client"))
+    ))]
     pub(crate) fn line(&self, text: impl Fn() -> String + 'static) {
         self.0.borrow_mut().lines.push(Box::new(text));
     }
 
-    /// The lines of `orion/state` as they are now, each ending in a newline.
+    /// The lines of `orion/state` as they are now, each ending in a newline. Empty lines are
+    /// skipped so inactive optional parts add no noise.
     #[cfg(feature = "offers")]
     pub(crate) fn lines(&self) -> String {
         self.0
             .borrow()
             .lines
             .iter()
-            .map(|text| text() + "\n")
+            .filter_map(|text| {
+                let line = text();
+                (!line.is_empty()).then(|| line + "\n")
+            })
             .collect()
     }
 }

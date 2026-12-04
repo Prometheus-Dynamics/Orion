@@ -453,3 +453,290 @@ fn a_board_is_a_server_or_a_client_of_one() {
     assert!(parse("nt4.server = host:port").is_err());
     assert!(parse("nt4.server = 10.0.0.2\nnt4.publish = nonsense").is_err());
 }
+
+/// Starts a comm core in `dir` with custom extra settings (no `nt4.server` by default).
+struct LiveBoard {
+    socket: PathBuf,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveBoard {
+    fn start(dir: &Path, more: &str) -> Self {
+        let text = format!(
+            "node.name = board\nsocket = {0}/orion.sock\nstate.dir = {0}/state\n{more}",
+            dir.display()
+        );
+        let mut source = Source::parse(&text, Vec::new()).expect("source");
+        let settings = CommSettings::from_source(&mut source).expect("settings");
+        assert!(source.warnings().is_empty(), "{:?}", source.warnings());
+        let (ready, started) = mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            tokio::task::LocalSet::new().block_on(&runtime, async move {
+                let core = CommCore::start(settings)
+                    .await
+                    .expect("the comm core starts");
+                ready.send(core.socket().to_owned()).expect("ready");
+                let _ = stopped.await;
+            });
+        });
+        Self {
+            socket: started.recv().expect("the board starts"),
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for LiveBoard {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn wait_nt4_value(host: &ServerHandle, name: &str, want: Value) {
+    let tried = Instant::now();
+    loop {
+        if host.value(name) == Some(want.clone()) {
+            return;
+        }
+        assert!(
+            tried.elapsed() < WAIT,
+            "NT4 topic {name} never became {want:?} (got {:?})",
+            host.value(name)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_nt4_absent(host: &ServerHandle, name: &str) {
+    let tried = Instant::now();
+    loop {
+        if host.topic(name).is_none() {
+            return;
+        }
+        assert!(
+            tried.elapsed() < WAIT,
+            "NT4 topic {name} was never unpublished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn client_gateway_reconfigures_server_and_mappings_live_and_persists() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let server_a = server(0).await;
+        let port_a = server_a.local_addr().port();
+        let host_a = server_a.handle();
+        let server_b = server(0).await;
+        let port_b = server_b.local_addr().port();
+        let host_b = server_b.handle();
+
+        let dir = Scratch::new("nt4-cgw-live");
+        let board = LiveBoard::start(dir.path(), "");
+        let orion = Orion::connect(&Address::Local(board.socket.clone()), "ctl").expect("connect");
+
+        // Starts off when nt4.server is absent from boot config.
+        let initial = orion.nt4_config().expect("ask initial");
+        assert_eq!(initial.mode, "off");
+        assert!(!initial.overridden);
+        assert!(!initial.connected);
+
+        let mut tank = orion
+            .declare(&TopicDecl {
+                name: "tank.level",
+                fields: &fields![litres: Float "l"],
+                history: 4,
+                expiry_ms: 0,
+                max_payload: 8,
+                on_subscribe: Default::default(),
+            })
+            .expect("declare tank");
+        let mut alarm = orion
+            .declare(&TopicDecl {
+                name: "tank.alarm",
+                fields: &fields![text: Text],
+                history: 4,
+                expiry_ms: 0,
+                max_payload: 32,
+                on_subscribe: Default::default(),
+            })
+            .expect("declare alarm");
+
+        // 1. Activate live against Server A.
+        let addr_a = format!("127.0.0.1:{port_a}");
+        let state = orion
+            .set_nt4_config(&orion::node::Nt4ConfigUpdate {
+                server: Some(&addr_a),
+                name: Some("coproc"),
+                period_ms: Some(10),
+                max_payload: Some(256),
+                publish: &["tank.level:litres=double@/Tank/level"],
+                accept: &["robot.state:enabled=boolean@/Robot/enabled"],
+            })
+            .expect("set server A");
+        assert_eq!(state.mode, "client");
+        assert_eq!(state.server, addr_a);
+        assert_eq!(state.name, "coproc");
+        assert!(state.overridden);
+
+        tank.publish(FieldId(0), SampleTime::now(), &3.5_f64.to_le_bytes())
+            .expect("pub tank");
+        wait_nt4_value(&host_a, "/Tank/level", Value::Double(3.5)).await;
+
+        let mut sub_state = orion.subscribe("robot.state").expect("sub robot.state");
+        host_a
+            .publish("/Robot/enabled", "boolean", Properties::new())
+            .expect("pub enabled");
+        host_a
+            .set_value("/Robot/enabled", Value::Boolean(true))
+            .expect("set enabled");
+        let tried = Instant::now();
+        loop {
+            orion.pump(Duration::from_millis(5)).expect("pump");
+            if let Some(s) = sub_state.latest(FieldId(0))
+                && s.payload == [1]
+            {
+                break;
+            }
+            assert!(tried.elapsed() < WAIT, "robot.state never arrived from A");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 2. Hot-reload mappings on Server A (same host/port/name): drop tank.level, add
+        // tank.alarm, keep robot.state (reusing its SHM ring!) and add robot.mode.
+        orion
+            .set_nt4_config(&orion::node::Nt4ConfigUpdate {
+                server: Some(&addr_a),
+                name: Some("coproc"),
+                period_ms: Some(10),
+                max_payload: Some(256),
+                publish: &["tank.alarm:text=string@/Tank/alarm"],
+                accept: &[
+                    "robot.state:enabled=boolean@/Robot/enabled",
+                    "robot.mode:mode=string@/Robot/mode",
+                ],
+            })
+            .expect("hot reload A");
+        wait_nt4_absent(&host_a, "/Tank/level").await;
+        alarm
+            .publish(FieldId(0), SampleTime::now(), b"warm")
+            .expect("pub alarm");
+        wait_nt4_value(&host_a, "/Tank/alarm", Value::String("warm".into())).await;
+
+        // Existing subscriber on unchanged robot.state keeps receiving without re-subscribing.
+        host_a
+            .set_value("/Robot/enabled", Value::Boolean(false))
+            .expect("set enabled false");
+        let mut sub_mode = orion.subscribe("robot.mode").expect("sub robot.mode");
+        host_a
+            .publish("/Robot/mode", "string", Properties::new())
+            .expect("pub mode");
+        host_a
+            .set_value("/Robot/mode", Value::String("teleop".into()))
+            .expect("set mode");
+        let tried = Instant::now();
+        let (mut got_state, mut got_mode) = (false, false);
+        while !(got_state && got_mode) {
+            orion.pump(Duration::from_millis(5)).expect("pump");
+            if let Some(s) = sub_state.latest(FieldId(0))
+                && s.payload == [0]
+            {
+                got_state = true;
+            }
+            if let Some(s) = sub_mode.latest(FieldId(0))
+                && s.payload == b"teleop"
+            {
+                got_mode = true;
+            }
+            assert!(tried.elapsed() < WAIT, "hot-reloaded accepts did not flow");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 3. Switch live to Server B (e.g. team number / IP changed).
+        let addr_b = format!("127.0.0.1:{port_b}");
+        let switched = orion
+            .set_nt4_config(&orion::node::Nt4ConfigUpdate {
+                server: Some(&addr_b),
+                name: Some("coproc-b"),
+                period_ms: Some(10),
+                max_payload: Some(256),
+                publish: &["tank.level:litres=double@/Tank/level"],
+                accept: &["robot.state:enabled=boolean@/Robot/enabled"],
+            })
+            .expect("switch to server B");
+        assert_eq!(switched.server, addr_b);
+        tank.publish(FieldId(0), SampleTime::now(), &7.25_f64.to_le_bytes())
+            .expect("pub tank B");
+        wait_nt4_value(&host_b, "/Tank/level", Value::Double(7.25)).await;
+        assert!(
+            host_a.topic("/Tank/level").is_none(),
+            "old server A must not receive Server B's topic"
+        );
+
+        // 4. Invalid / colliding update is refused atomically without breaking Server B.
+        assert!(
+            orion
+                .set_nt4_config(&orion::node::Nt4ConfigUpdate {
+                    server: Some(&addr_b),
+                    accept: &["tank.level:litres=double@/Clash"],
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        tank.publish(FieldId(0), SampleTime::now(), &8.0_f64.to_le_bytes())
+            .expect("pub tank B after error");
+        wait_nt4_value(&host_b, "/Tank/level", Value::Double(8.0)).await;
+
+        // 5. Persisted override survives a full CommCore restart.
+        drop((sub_state, sub_mode, tank, alarm, orion, board));
+        let board2 = LiveBoard::start(dir.path(), "");
+        let orion2 =
+            Orion::connect(&Address::Local(board2.socket.clone()), "ctl2").expect("connect 2");
+        let after_restart = orion2.nt4_config().expect("ask after restart");
+        assert_eq!(after_restart.mode, "client");
+        assert_eq!(after_restart.server, addr_b);
+        assert_eq!(after_restart.name, "coproc-b");
+        assert!(after_restart.overridden);
+        let mut tank2 = orion2
+            .declare(&TopicDecl {
+                name: "tank.level",
+                fields: &fields![litres: Float "l"],
+                history: 4,
+                expiry_ms: 0,
+                max_payload: 8,
+                on_subscribe: Default::default(),
+            })
+            .expect("declare tank 2");
+        tank2
+            .publish(FieldId(0), SampleTime::now(), &11.5_f64.to_le_bytes())
+            .expect("pub tank 2");
+        wait_nt4_value(&host_b, "/Tank/level", Value::Double(11.5)).await;
+
+        // 6. Turn off live, then reset to boot settings (removes state.dir/nt4.conf).
+        let off = orion2
+            .set_nt4_config(&orion::node::Nt4ConfigUpdate::default())
+            .expect("turn off");
+        assert_eq!(off.mode, "off");
+        assert!(off.overridden);
+        assert!(dir.path().join("state/nt4.conf").exists());
+
+        let reset = orion2.reset_nt4_config().expect("reset");
+        assert_eq!(reset.mode, "off");
+        assert!(!reset.overridden);
+        assert!(!dir.path().join("state/nt4.conf").exists());
+    });
+}

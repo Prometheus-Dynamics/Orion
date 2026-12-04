@@ -68,8 +68,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6715000
-CAPI_HOST=766000
+ORION_HOST=6783000
+CAPI_HOST=770000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
@@ -227,10 +227,20 @@ CAPI_HOST=766000
 #   aarch64 musl:   orion-recovery 2,778,384 (limit 2,783,000); orion 5,641,120 (limit 5,646,000)
 #   armv7 musl:     orion-recovery 2,732,104 (limit 2,810,000); orion 5,477,376 (limit 5,485,000)
 #   riscv64gc musl: orion-recovery 2,883,080 (limit 3,040,000); orion 5,735,224 (limit 5,745,000)
+# Raised for live runtime NT4 gateway configuration (level 12: NT4_CONFIG_SET/ASK/NT4_CONFIG,
+# orion-broker internal-topic withdrawal & live re-declare, Gateway/ClientGateway hot-reload &
+# server reconnect, Nt4Control service + <state.dir>/nt4.conf persistence + nt4.uids policy,
+# orion-time dynamic nt4 NTP host, Orion client API, and `orion nt4` CLI), after cutting 10-12 KB
+# by de-monomorphizing `Mapped::reconfigure(&mut dyn Far)` and deduplicating `nt4_control`
+# config formatting. Held under the 4,000-byte margin rule (orion-recovery limits unchanged):
+#   x86_64 gnu:     orion 6,777,808 (limit 6,783,000); liborion_c.so 765,720 (limit 770,000)
+#   aarch64 musl:   orion 5,693,904 (limit 5,699,000)
+#   armv7 musl:     orion 5,530,992 (limit 5,536,000)
+#   riscv64gc musl: orion 5,792,400 (limit 5,798,000)
 BOARDS=(
-    "aarch64-unknown-linux-musl     2783000          5646000   every     release"
-    "armv7-unknown-linux-musleabihf 2810000          5485000   release"
-    "riscv64gc-unknown-linux-musl   3040000          5745000   release"
+    "aarch64-unknown-linux-musl     2783000          5699000   every     release"
+    "armv7-unknown-linux-musleabihf 2810000          5536000   release"
+    "riscv64gc-unknown-linux-musl   3040000          5798000   release"
 )
 
 # judge <label> <size> <limit> <static> <how>: holds a size to its limit, and a board's file

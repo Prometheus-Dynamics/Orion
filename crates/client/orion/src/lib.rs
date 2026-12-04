@@ -494,6 +494,57 @@ impl Orion {
         Ok(node::host_name(&self.client, &self.node, None)?)
     }
 
+    /// The board's live NT4 gateway configuration and status, changing nothing. Programs on the
+    /// board and operators may ask without a grant.
+    ///
+    /// # Errors
+    ///
+    /// [`orion_connect::ClientError::Level`] from a node below
+    /// [`orion_connect::Feature::Nt4Config`]'s level, and nothing is sent.
+    pub fn nt4_config(&self) -> Result<node::Nt4ConfigNow, Error> {
+        Ok(node::nt4_config(
+            &self.client,
+            &self.node,
+            node::Nt4Action::Ask,
+        )?)
+    }
+
+    /// Updates the board's live NT4 gateway configuration (`nt4.server`, `nt4.name`,
+    /// `nt4.period_ms`, `nt4.max_payload`, `nt4.publish`, `nt4.accept`), persisting it to
+    /// `<state.dir>/nt4.conf` and applying it without restarting the comm core.
+    ///
+    /// # Errors
+    ///
+    /// [`orion_connect::ClientError::Level`] from a node below
+    /// [`orion_connect::Feature::Nt4Config`]'s level, `denied` without `nt4.set` (an operator)
+    /// or `nt4.uids` (a non-root local user), `malformed` for invalid rules, server address, or
+    /// setting `nt4.server` while `nt4.listen` is active, or `already exists` if an accepted
+    /// topic name collides.
+    pub fn set_nt4_config(
+        &self,
+        update: &node::Nt4ConfigUpdate<'_>,
+    ) -> Result<node::Nt4ConfigNow, Error> {
+        Ok(node::nt4_config(
+            &self.client,
+            &self.node,
+            node::Nt4Action::Set(update),
+        )?)
+    }
+
+    /// Removes any persisted runtime NT4 override (`<state.dir>/nt4.conf`) and restores the
+    /// boot `orion.conf` NT4 settings live.
+    ///
+    /// # Errors
+    ///
+    /// As [`Orion::set_nt4_config`].
+    pub fn reset_nt4_config(&self) -> Result<node::Nt4ConfigNow, Error> {
+        Ok(node::nt4_config(
+            &self.client,
+            &self.node,
+            node::Nt4Action::Reset,
+        )?)
+    }
+
     /// Asks the board to enrol `public_key` as an operator called `name`.
     ///
     /// Who may ask: an administrator on the board (root, on the board's own socket), for any

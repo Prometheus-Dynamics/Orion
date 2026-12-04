@@ -139,6 +139,9 @@ decoders! {
     HOST_NAME_SET => peers::HostNameSet,
     HOST_NAME => peers::HostName,
     HOST_NAME_ASK => peers::HostNameAsk,
+    NT4_CONFIG_SET => peers::Nt4ConfigSet,
+    NT4_CONFIG => peers::Nt4ConfigState,
+    NT4_CONFIG_ASK => peers::Nt4ConfigAsk,
 }
 
 /// List elements decode separately from their bodies, so they get their own turn.
@@ -169,14 +172,14 @@ fn decode_elements(concept: Concept, bytes: &[u8]) {
             exercise::<peers::OperatorEntry>(bytes);
         }
         Concept::Security => exercise::<peers::PrecheckLine>(bytes),
+        Concept::Board => exercise::<peers::Nt4Rule>(bytes),
         Concept::Session
         | Concept::Files
         | Concept::Actions
         | Concept::Time
         | Concept::Shell
         | Concept::Link
-        | Concept::Node
-        | Concept::Board => {}
+        | Concept::Node => {}
     }
 }
 

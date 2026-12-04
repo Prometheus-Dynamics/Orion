@@ -28,17 +28,20 @@ pub mod convert;
 mod mapped;
 mod mapping;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::time::Duration;
 
 use orion_broker::Topics;
 use orion_nt4::{Properties, Server, ServerConfig, ServerEvent, ServerHandle};
+use orion_server::Sessions;
+use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
-pub use mapped::{Counters, Far, Mapped};
+pub use mapped::{Counters, Far, Mapped, NoFar};
 pub use mapping::{Entry, Mapping, Nt4Config, Nt4Listen, field_type};
 pub use orion_nt4::{SUBPROTOCOL_V4_0, SUBPROTOCOL_V4_1};
 
@@ -73,7 +76,12 @@ impl Far for Table {
 /// The gateway. Dropping it stops it and closes its NT4 server.
 pub struct Gateway {
     state: Rc<RefCell<Mapped>>,
+    mapping: RefCell<Mapping>,
+    listen: Nt4Listen,
     local_addr: SocketAddr,
+    host: ServerHandle,
+    period: Rc<Cell<Duration>>,
+    wake: Rc<Notify>,
     task: JoinHandle<()>,
     /// Kept so that it serves for as long as the gateway lives.
     server: Server,
@@ -100,6 +108,7 @@ impl Gateway {
     /// declared: its name is taken.
     pub async fn start(topics: &Rc<RefCell<Topics>>, config: Nt4Config) -> std::io::Result<Self> {
         config.mapping.check().map_err(std::io::Error::other)?;
+        let current_mapping = config.mapping.clone();
         let Mapping {
             period,
             publish,
@@ -126,14 +135,24 @@ impl Gateway {
         let host = server.handle();
         let mut events = host.events();
         let state = Rc::new(RefCell::new(mapped));
+        let period_cell = Rc::new(Cell::new(period));
+        let wake = Rc::new(Notify::new());
         let running = state.clone();
+        let task_host = host.clone();
+        let task_period = period_cell.clone();
+        let task_wake = wake.clone();
         let task = tokio::task::spawn_local(async move {
-            let mut table = Table(host);
-            let mut period = tokio::time::interval(period);
-            period.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut table = Table(task_host);
+            let mut interval = tokio::time::interval(task_period.get());
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    _ = period.tick() => running.borrow_mut().turn(&mut table),
+                    _ = interval.tick() => running.borrow_mut().turn(&mut table),
+                    _ = task_wake.notified() => {
+                        interval = tokio::time::interval(task_period.get());
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        running.borrow_mut().turn(&mut table);
+                    }
                     event = events.recv() => match event {
                         Ok(ServerEvent::ValueChanged { name, value, client: Some(_), .. }) => {
                             running.borrow_mut().take(&name, &value);
@@ -158,10 +177,72 @@ impl Gateway {
         });
         Ok(Self {
             state,
+            mapping: RefCell::new(current_mapping),
+            listen: config.listen,
             local_addr,
+            host,
+            period: period_cell,
+            wake,
             task,
             server,
         })
+    }
+
+    /// Replaces the live mapping (`nt4.publish`, `nt4.accept`, `nt4.period_ms`,
+    /// `nt4.max_payload`) while keeping connected NT4 clients attached.
+    ///
+    /// # Errors
+    ///
+    /// If the new mapping is invalid or collides with an existing topic name; on error, the
+    /// active mapping is left untouched.
+    pub fn reconfigure(&self, mapping: Mapping) -> std::io::Result<()> {
+        self.reconfigure_inner(mapping, None)
+    }
+
+    /// As [`Gateway::reconfigure`], notifying active/waiting subscribers and watchers on
+    /// `sessions` when accepted internal topics change.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gateway::reconfigure`].
+    pub fn reconfigure_telling(
+        &self,
+        mapping: Mapping,
+        sessions: &mut Sessions,
+    ) -> std::io::Result<()> {
+        self.reconfigure_inner(mapping, Some(sessions))
+    }
+
+    fn reconfigure_inner(
+        &self,
+        mapping: Mapping,
+        sessions: Option<&mut Sessions>,
+    ) -> std::io::Result<()> {
+        mapping.check().map_err(std::io::Error::other)?;
+        let mut table = Table(self.host.clone());
+        self.state.borrow_mut().reconfigure(
+            mapping.publish.clone(),
+            &mapping.accept,
+            mapping.max_payload,
+            &mut table,
+            sessions,
+        )?;
+        self.period.set(mapping.period);
+        *self.mapping.borrow_mut() = mapping;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The mapping currently in force.
+    #[must_use]
+    pub fn mapping(&self) -> Mapping {
+        self.mapping.borrow().clone()
+    }
+
+    /// How clients reach this gateway (`Port` or `Ws`).
+    #[must_use]
+    pub const fn listen(&self) -> Nt4Listen {
+        self.listen
     }
 
     /// Where NT4 clients connect. With `nt4.listen = ws`, the address is not one.

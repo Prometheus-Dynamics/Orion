@@ -405,6 +405,24 @@ each topic's last value with it, and the accepted topics are subscribed to again
 that expires stops being published there until its next sample. `nt4.server` and
 `nt4.listen` together are refused: a board is a server or a client of one.
 
+### Changing the NT4 gateway live
+
+`nt4.server`, `nt4.name`, `nt4.period_ms`, `nt4.max_payload`, `nt4.publish` and `nt4.accept` can
+be changed live over a session without restarting the comm core: `Orion::set_nt4_config`,
+`Orion::nt4_config`, `Orion::reset_nt4_config`, and `orion nt4 show | set | reset` (`Nt4ConfigSet`,
+`Nt4ConfigAsk`, level 12).
+
+- **Who may:** an operator granted `nt4.set`, and on the board root and the users `nt4.uids`
+  lists. With security off, anyone. Anyone on the board or any operator may ask without a grant.
+- **Kept** atomically in `<state.dir>/nt4.conf` and reloaded on start so changes survive a reboot.
+  `reset` removes the file and restores the boot `orion.conf` settings.
+- **Hot reload:** updating mappings on the same `nt4.server` (or in `nt4.listen` server mode)
+  unpublishes removed NT4 topics, updates subscriptions, and reuses unchanged `nt4.accept`
+  shared-memory rings without disrupting subscribers or dropping the WebSocket connection.
+  Changing `nt4.server` cleanly closes the old client session, clears any stale clock offset, and
+  connects to the new server (also updating the `nt4` NTP source host if configured). Invalid
+  mappings or colliding topic names are refused before mutating live state.
+
 **The server's clock is a shared base.** NT4 gives each client the server's clock, in
 microseconds, and every value a time on it. That clock is not a date: on a controller it
 counts from when the controller started. It is what two boards and the controller can compare

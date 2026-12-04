@@ -263,7 +263,12 @@ back ([`comm.md`](comm.md), "The host name, set over a session"). The answer
 (`node::HostNameNow`) has the name now, the one the board had from its image (still answered),
 and what was not done, in words. It needs `name.set` with security on, and a node at level 11
 (`Feature::HostName`). `host_name()` asks the same answer and changes nothing: no grant is
-needed to read it. A node below level 11 is not asked either way (`Error::Level`).
+needed to read it. A node below level 11 is not asked either way (`Error::Level`). `nt4_config()`,
+`set_nt4_config(&update)` and `reset_nt4_config()` read, update and reset the board's live NT4
+gateway configuration ([`comm.md`](comm.md), "Changing the NT4 gateway live"), persisted in
+`<state.dir>/nt4.conf` and applied without restarting the comm core. Setting or resetting needs
+`nt4.set` with security on (or root / `nt4.uids` on the board); reading needs no grant. A node
+below level 12 is not asked (`Error::Level`, `Feature::Nt4Config`).
 
 **There is one way back.** A call that fails with an error for which `is_lost` is true means
 the connection broke or the comm core went quiet. `reconnect` connects again to the same

@@ -416,6 +416,62 @@ impl Topics {
         Ok(id)
     }
 
+    /// As [`Topics::declare_internal`], also handing the ring to any waiting subscribers,
+    /// telling prefix watchers, and informing topic watchers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Topics::declare_internal`].
+    pub fn declare_internal_telling(
+        &mut self,
+        name: &TopicName,
+        declare: &[u8],
+        spec: &Spec,
+        sessions: &mut Sessions,
+    ) -> Result<TopicId, Error> {
+        let id = self.declare_internal(name, declare, spec)?;
+        if let Some(topic) = self.get(id) {
+            crate::service::mirror_declared(topic, false, sessions);
+        }
+        crate::names::announce(self, sessions, id, true);
+        self.tell(id, |watcher, topic| watcher.declared(topic, sessions));
+        Ok(id)
+    }
+
+    /// Withdraws an internal topic, releasing its ring and freeing its slot if unused.
+    pub fn withdraw_internal(&mut self, id: TopicId) {
+        self.withdraw_internal_inner(id, None);
+    }
+
+    /// As [`Topics::withdraw_internal`], also telling active subscribers that the publisher is
+    /// gone and notifying prefix watchers.
+    pub fn withdraw_internal_telling(&mut self, id: TopicId, sessions: &mut Sessions) {
+        self.withdraw_internal_inner(id, Some(sessions));
+    }
+
+    fn withdraw_internal_inner(&mut self, id: TopicId, sessions: Option<&mut Sessions>) {
+        let freed = {
+            let Some(topic) = self.get_mut(id) else {
+                return;
+            };
+            if !topic.internal {
+                return;
+            }
+            let freed = topic.bytes();
+            topic.internal = false;
+            topic.ring = None;
+            topic.declare.clear();
+            topic.epoch += 1;
+            if let Some(sessions) = sessions {
+                crate::service::mirror_lost(topic, sessions);
+                crate::names::announce(self, sessions, id, false);
+            }
+            freed
+        };
+        self.bytes = self.bytes.saturating_sub(freed);
+        self.remove_if_unused(id);
+    }
+
     /// Declares the local copy of another node's topic: gives it a ring of the shape the
     /// declaration says, and hands that ring to everyone here who was waiting for it. Called
     /// by what carries the topic across, with the declaration as the other node sent it.

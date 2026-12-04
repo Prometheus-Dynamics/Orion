@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use orion_broker::{LocalPublisher, TopicId, Topics};
 use orion_msg_topics::{Declare, FieldType};
+use orion_server::Sessions;
+use orion_types::TopicName;
 use orion_wire::Decode;
 use shm_ring::{FieldId, Reader, SampleTime};
 use tracing::warn;
@@ -184,12 +186,39 @@ struct In {
     said: bool,
 }
 
+/// One topic declared by the gateway for values coming from NT4, with the schema it was declared
+/// under so a live reconfigure can reuse its ring unchanged when the schema matches.
+struct Declared {
+    name: TopicName,
+    fields: Vec<(String, FieldType)>,
+    max_payload: u32,
+    publisher: LocalPublisher,
+}
+
+/// A no-op NT4 side, used when tearing down or preparing a mapping whose connection is replaced.
+pub struct NoFar;
+
+impl Far for NoFar {
+    fn set(
+        &mut self,
+        _at: usize,
+        _entry: &Entry,
+        _value: orion_nt4::Value,
+        _at_ns: u64,
+        _first: bool,
+    ) -> bool {
+        false
+    }
+
+    fn withdraw(&mut self, _at: usize, _entry: &Entry) {}
+}
+
 /// The mapping at work: the fields that go to NT4 and the topics that come from it.
 pub struct Mapped {
     topics: Rc<RefCell<Topics>>,
     out: Vec<Out>,
     accept: Vec<In>,
-    publishers: Vec<LocalPublisher>,
+    publishers: Vec<Declared>,
     payload: Vec<u8>,
     max_payload: usize,
     counters: Counters,
@@ -211,6 +240,20 @@ fn now() -> SampleTime {
 }
 
 impl Mapped {
+    /// An empty mapping with no topics declared yet.
+    #[must_use]
+    pub fn empty(topics: &Rc<RefCell<Topics>>) -> Self {
+        Self {
+            topics: topics.clone(),
+            out: Vec::new(),
+            accept: Vec::new(),
+            publishers: Vec::new(),
+            payload: Vec::new(),
+            max_payload: 1024,
+            counters: Counters::default(),
+        }
+    }
+
     /// Declares the topics that come from NT4, each with the fields mapped to it, and gets
     /// ready to read the ones that go there.
     ///
@@ -223,43 +266,153 @@ impl Mapped {
         accepted: &[Entry],
         max_payload: u32,
     ) -> std::io::Result<Self> {
+        let mut mapped = Self::empty(topics);
+        mapped.reconfigure(publish, accepted, max_payload, &mut NoFar, None)?;
+        Ok(mapped)
+    }
+
+    /// Replaces the mapped fields and accepted topics live. Unchanged accepted topics keep their
+    /// shared-memory rings without disrupting subscribers; removed or changed ones are withdrawn
+    /// cleanly; previously live outgoing NT4 topics are withdrawn on `far`.
+    ///
+    /// Validates every accepted type and external topic-name collision before mutating live state.
+    ///
+    /// # Errors
+    ///
+    /// If an accepted type is unsupported or a newly accepted topic name is already declared by
+    /// another publisher.
+    pub fn reconfigure(
+        &mut self,
+        publish: Vec<Entry>,
+        accepted: &[Entry],
+        max_payload: u32,
+        far: &mut dyn Far,
+        mut sessions: Option<&mut Sessions>,
+    ) -> std::io::Result<()> {
+        struct Desired {
+            name: TopicName,
+            fields: Vec<(String, FieldType)>,
+            entries: Vec<Entry>,
+        }
         let max_payload = max_payload.max(8);
-        let mut publishers = Vec::new();
-        let mut accept: Vec<In> = Vec::new();
-        let mut names: Vec<&orion_types::TopicName> = Vec::new();
+        let mut desired: Vec<Desired> = Vec::new();
         for entry in accepted {
-            if !names.contains(&&entry.topic) {
-                names.push(&entry.topic);
+            let ty = field_type(&entry.nt_type).ok_or_else(|| {
+                std::io::Error::other(format!("{} has no type here", entry.nt_type))
+            })?;
+            match desired.iter_mut().find(|item| item.name == entry.topic) {
+                Some(item) => {
+                    item.fields.push((entry.field.clone(), ty));
+                    item.entries.push(entry.clone());
+                }
+                None => desired.push(Desired {
+                    name: entry.topic.clone(),
+                    fields: vec![(entry.field.clone(), ty)],
+                    entries: vec![entry.clone()],
+                }),
             }
         }
-        for name in names {
-            let mut fields = Vec::new();
-            for entry in accepted.iter().filter(|entry| &entry.topic == name) {
-                let ty = field_type(&entry.nt_type).ok_or_else(|| {
-                    std::io::Error::other(format!("{} has no type here", entry.nt_type))
-                })?;
+        // Check external name collisions before withdrawing or mutating anything live.
+        {
+            let topics = self.topics.borrow();
+            for item in &desired {
+                if self.publishers.iter().any(|decl| decl.name == item.name) {
+                    continue;
+                }
+                if let Some(topic) = topics.find(&item.name).and_then(|id| topics.get(id))
+                    && (topic.ring.is_some() || topic.publisher.is_some())
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("nt4.accept {}: AlreadyExists", item.name),
+                    ));
+                }
+            }
+        }
+        // Withdraw every live outgoing NT4 publication before replacing the outgoing list.
+        for (at, field) in self.out.iter_mut().enumerate() {
+            if field.live {
+                far.withdraw(at, &field.entry);
+                field.live = false;
+            }
+        }
+        // Partition existing accepted publishers: reuse those whose schema is identical, and
+        // withdraw the rest before declaring replacements.
+        let mut reused: Vec<Option<Declared>> = Vec::new();
+        for decl in std::mem::take(&mut self.publishers) {
+            let keep = desired.iter().any(|item| {
+                item.name == decl.name
+                    && item.fields == decl.fields
+                    && decl.max_payload == max_payload
+            });
+            if keep {
+                reused.push(Some(decl));
+            } else if let Some(sessions) = sessions.as_deref_mut() {
+                decl.publisher.withdraw(sessions);
+            }
+        }
+        let mut publishers = Vec::with_capacity(desired.len());
+        let mut accept = Vec::with_capacity(accepted.len());
+        for Desired {
+            name,
+            fields,
+            entries,
+        } in desired
+        {
+            let publisher_index = publishers.len();
+            for (field_idx, (entry, (_, ty))) in entries.into_iter().zip(&fields).enumerate() {
                 accept.push(In {
-                    entry: entry.clone(),
-                    publisher: publishers.len(),
-                    field: FieldId(fields.len() as u16),
-                    ty,
+                    entry,
+                    publisher: publisher_index,
+                    field: FieldId(field_idx as u16),
+                    ty: *ty,
                     said: false,
                 });
-                fields.push((entry.field.as_str(), ty, ""));
             }
-            let publisher = LocalPublisher::declare(topics, name.as_str(), &fields, 8, max_payload)
-                .map_err(|error| std::io::Error::other(format!("nt4.accept {name}: {error:?}")))?;
-            publishers.push(publisher);
+            let existing = reused.iter_mut().find_map(|slot| {
+                slot.as_ref()
+                    .is_some_and(|decl| decl.name == name)
+                    .then(|| slot.take())
+                    .flatten()
+            });
+            let declared = match existing {
+                Some(decl) => decl,
+                None => {
+                    let specs: Vec<(&str, FieldType, &str)> = fields
+                        .iter()
+                        .map(|(field, ty)| (field.as_str(), *ty, ""))
+                        .collect();
+                    let publisher = LocalPublisher::declare_telling(
+                        &self.topics,
+                        name.as_str(),
+                        &specs,
+                        8,
+                        max_payload,
+                        sessions.as_deref_mut(),
+                    )
+                    .map_err(|error| {
+                        std::io::Error::other(format!("nt4.accept {name}: {error:?}"))
+                    })?;
+                    Declared {
+                        name,
+                        fields,
+                        max_payload,
+                        publisher,
+                    }
+                }
+            };
+            publishers.push(declared);
         }
-        Ok(Self {
-            topics: topics.clone(),
-            out: publish.into_iter().map(Out::new).collect(),
-            accept,
-            publishers,
-            payload: Vec::new(),
-            max_payload: max_payload as usize,
-            counters: Counters::default(),
-        })
+        self.out = publish.into_iter().map(Out::new).collect();
+        self.accept = accept;
+        self.publishers = publishers;
+        self.max_payload = max_payload as usize;
+        Ok(())
+    }
+
+    /// Withdraws all outgoing NT4 topics on `far` and all accepted internal topics.
+    pub fn clear(&mut self, far: &mut dyn Far, sessions: Option<&mut Sessions>) {
+        let _ = self.reconfigure(Vec::new(), &[], 1024, far, sessions);
     }
 
     /// One period: every field that goes to NT4 is looked at, set on `far` if it has a
@@ -297,6 +450,7 @@ impl Mapped {
             && self.payload.len() <= self.max_payload;
         let published = fits
             && self.publishers[accepted.publisher]
+                .publisher
                 .publish(now(), &[(accepted.field, &self.payload)])
                 .is_ok();
         if published {

@@ -1,6 +1,7 @@
 //! Which topics go to NT4 and which come back, and under what names and types. All of it is
 //! configuration: nothing here knows what any name means.
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -24,6 +25,16 @@ pub struct Entry {
     pub nt_type: String,
     /// The NT4 topic's name.
     pub nt_name: String,
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}={}@{}",
+            self.topic, self.field, self.nt_type, self.nt_name
+        )
+    }
 }
 
 impl FromStr for Entry {

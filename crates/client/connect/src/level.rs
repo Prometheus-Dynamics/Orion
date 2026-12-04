@@ -47,11 +47,13 @@ pub enum Feature {
     StoppedWorkload,
     /// The board's host name set over the session.
     HostName,
+    /// The board's NT4 gateway configured live over the session.
+    Nt4Config,
 }
 
 impl Feature {
     /// Every feature, for tables and tests.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::SubscribeFromLatest,
         Self::Shell,
         Self::SignedLink,
@@ -66,6 +68,7 @@ impl Feature {
         Self::TopicWatch,
         Self::StoppedWorkload,
         Self::HostName,
+        Self::Nt4Config,
     ];
 
     /// The lowest level that has it.
@@ -86,6 +89,7 @@ impl Feature {
             Self::TopicWatch => 9,
             Self::StoppedWorkload => 10,
             Self::HostName => 11,
+            Self::Nt4Config => 12,
         }
     }
 
@@ -107,6 +111,7 @@ impl Feature {
             Self::TopicWatch => "the names of the topics under a prefix",
             Self::StoppedWorkload => "a workload kept and not run",
             Self::HostName => "the board's host name",
+            Self::Nt4Config => "live NT4 gateway configuration",
         }
     }
 }

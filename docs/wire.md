@@ -51,7 +51,7 @@ without a word.) A client ignores kinds it doesn't know.
 | `0x90` to `0x9F` | Link: a signed session on a link, and its sealed frames |
 | `0xA0` to `0xAF` | Node: what the comm core tells node logic of a session, beyond the full session range (`NODE_QUIET`) |
 | `0xB0` to `0xBF` | Security: the board's security switch (`SECURITY_PRECHECK`) |
-| `0xC0` to `0xCF` | Board: the board's own identity as it is changed live, its host name (`HOST_NAME_SET`, `HOST_NAME_ASK`); later, what else names the board itself, as a serial or a model |
+| `0xC0` to `0xCF` | Board: live board identity and gateway configuration (`HOST_NAME_SET`, `HOST_NAME_ASK`, `NT4_CONFIG_SET`, `NT4_CONFIG_ASK`) |
 
 ## Bodies
 
@@ -109,6 +109,7 @@ safely ignore have no level.
 | 9 | `TopicWatch`: `TOPIC_WATCH` (`0x4D`), answered `TOPIC_ANNOUNCE` (`0x4E`) and `TopicState` | Not answer |
 | 10 | `StoppedWorkload`: `WorkloadPut.stopped`, `WorkloadState::Stopped` (8) | Run the workload, though the writer said to keep it stopped |
 | 11 | `HostName`: `HOST_NAME_SET` (`0xC0`) and `HOST_NAME_ASK` (`0xC2`), each answered `HOST_NAME` (`0xC1`) | Not answer |
+| 12 | `Nt4Config`: `NT4_CONFIG_SET` (`0xC3`) and `NT4_CONFIG_ASK` (`0xC5`), each answered `NT4_CONFIG` (`0xC4`) | Not answer |
 
 **Errors have levels too.** An error code added after level 1 is told only to a session that said
 it is at that code's level or above. A session below it is told what it was told before the code
@@ -145,6 +146,8 @@ does not read; one that stops or starts a workload is not sent at all (`ClientEr
 because that node would run it.
 **Level 11** only adds requests: a level-11 client never sends `HostNameSet` or `HostNameAsk` to
 a node below it (`ClientError::Level`), and a level-10 client never sends either at all.
+**Level 12** only adds requests: a level-12 client never sends `Nt4ConfigSet` or `Nt4ConfigAsk` to
+a node below it (`ClientError::Level`), and a level-11 client never sends either at all.
 `orion_server::spoken` is the one place this is decided, for the comm core's own refusals and
 for node logic's. Words sent with a refusal go only with the code they were written for: a
 session told the older code is told that code's own words.

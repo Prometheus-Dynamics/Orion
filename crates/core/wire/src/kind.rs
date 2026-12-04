@@ -191,6 +191,9 @@ kinds! {
         HOST_NAME_SET = 0xC0,
         HOST_NAME = 0xC1,
         HOST_NAME_ASK = 0xC2,
+        NT4_CONFIG_SET = 0xC3,
+        NT4_CONFIG = 0xC4,
+        NT4_CONFIG_ASK = 0xC5,
     }
 }
 

@@ -15,7 +15,7 @@ pub(crate) type Told = orion_time::FarClock;
 
 /// No time sync built: nowhere.
 #[cfg(not(feature = "time"))]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Told {}
 
 /// Starts the gateway, telling `far` the server's clock each time it is measured anew, and
@@ -26,6 +26,17 @@ pub(crate) fn start(
     far: Option<Told>,
 ) -> Result<ClientGateway, StartError> {
     let server = format!("nt4.server {}:{}", config.host, config.port);
+    let host = config.host.clone();
+    set_host(&far, Some(host));
+    let gateway = idle(topics, far);
+    gateway
+        .reconfigure(config)
+        .map_err(|error| failed(server, error))?;
+    Ok(gateway)
+}
+
+/// An idle client gateway (no connection yet), ready to be activated live at runtime.
+pub(crate) fn idle(topics: &Rc<RefCell<Topics>>, far: Option<Told>) -> ClientGateway {
     let told = move |clock: Option<FarClock>| {
         #[cfg(feature = "time")]
         if let Some(far) = &far {
@@ -33,5 +44,15 @@ pub(crate) fn start(
         }
         let _ = (&far, clock);
     };
-    ClientGateway::start_telling(topics, config, told).map_err(|error| failed(server, error))
+    ClientGateway::idle(topics, told)
+}
+
+/// Updates the host used by the `nt4` NTP source in `orion-time` when `nt4.server` changes.
+pub(crate) fn set_host(far: &Option<Told>, host: Option<String>) {
+    #[cfg(feature = "time")]
+    if let Some(far) = far {
+        far.set_host(host);
+    }
+    #[cfg(not(feature = "time"))]
+    let _ = (far, host);
 }

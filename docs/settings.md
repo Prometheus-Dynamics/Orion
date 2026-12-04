@@ -95,6 +95,7 @@ The name in brackets is the cargo feature that carries the part.
 | `nt4.publish` | none | the fields that go to NT4, each `topic:field=type@name` |
 | `nt4.accept` | none | the NT4 topics whose values are published here, in the same form |
 | `nt4.max_payload` | 1024 | the longest text, bytes or array taken from NT4 |
+| `nt4.uids` | none | the users, by name or number, whose programs on the board may reconfigure the NT4 gateway live (`orion nt4 set`; `docs/comm.md`, "Changing the NT4 gateway live"). Root always may; an operator needs the grant `nt4.set` |
 | `peer.nodes` | none | where other nodes are, `name=address:port`, for subscribing to their topics (`topic-peers`) |
 | `cluster`, `enrollment.key`, `operators.*` | | whom the node trusts; a `cluster` longer than 252 bytes is more than the mDNS announcement carries, and `_orion._tcp` is then not announced (the log and `orion/state` say so) |
 | `status.interval_ms` | 1000 | how often vital signs are read while watched (`self-status`) |

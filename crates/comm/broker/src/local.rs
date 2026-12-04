@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use orion_msg_topics::{Declare, Field, FieldType, OnSubscribe};
-use orion_server::Error;
+use orion_server::{Error, Sessions};
 use orion_types::TopicName;
 use orion_wire::List;
 use orion_wire::body::encode_fields;
@@ -77,12 +77,23 @@ impl Writing {
     }
 }
 
-/// A topic the comm core publishes itself.
+/// A topic the comm core publishes itself. Dropping it withdraws the topic and frees its ring.
 #[derive(Debug)]
 pub struct LocalPublisher {
     topics: Rc<RefCell<Topics>>,
     id: TopicId,
     writing: Option<Writing>,
+    withdrawn: bool,
+}
+
+impl Drop for LocalPublisher {
+    fn drop(&mut self) {
+        if !self.withdrawn {
+            self.withdrawn = true;
+            self.writing = None;
+            self.topics.borrow_mut().withdraw_internal(self.id);
+        }
+    }
 }
 
 impl LocalPublisher {
@@ -93,6 +104,7 @@ impl LocalPublisher {
             topics,
             id,
             writing: None,
+            withdrawn: false,
         }
     }
 
@@ -108,6 +120,23 @@ impl LocalPublisher {
         fields: &[(&str, FieldType, &str)],
         history: u32,
         max_payload: u32,
+    ) -> Result<Self, Error> {
+        Self::declare_telling(topics, name, fields, history, max_payload, None)
+    }
+
+    /// As [`LocalPublisher::declare`], notifying waiting subscribers and watchers when
+    /// `sessions` is given.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalPublisher::declare`].
+    pub fn declare_telling(
+        topics: &Rc<RefCell<Topics>>,
+        name: &str,
+        fields: &[(&str, FieldType, &str)],
+        history: u32,
+        max_payload: u32,
+        sessions: Option<&mut Sessions>,
     ) -> Result<Self, Error> {
         let name: TopicName = name.parse()?;
         let fields: Vec<Field<'_>> = fields
@@ -135,10 +164,29 @@ impl LocalPublisher {
             max_payload,
             expiry_ms: 0,
         };
-        let id = topics
-            .borrow_mut()
-            .declare_internal(&name, &bytes[..len], &spec)?;
+        let id = match sessions {
+            Some(sessions) => topics.borrow_mut().declare_internal_telling(
+                &name,
+                &bytes[..len],
+                &spec,
+                sessions,
+            )?,
+            None => topics
+                .borrow_mut()
+                .declare_internal(&name, &bytes[..len], &spec)?,
+        };
         Ok(Self::new(topics.clone(), id))
+    }
+
+    /// Withdraws this topic and tells active subscribers and prefix watchers.
+    pub fn withdraw(mut self, sessions: &mut Sessions) {
+        if !self.withdrawn {
+            self.withdrawn = true;
+            self.writing = None;
+            self.topics
+                .borrow_mut()
+                .withdraw_internal_telling(self.id, sessions);
+        }
     }
 
     /// The topic.
@@ -180,5 +228,49 @@ impl LocalPublisher {
         }
         writing.wake();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BrokerConfig;
+
+    #[test]
+    fn dropping_a_local_publisher_frees_its_ring_and_allows_redeclare() {
+        let topics = Rc::new(RefCell::new(Topics::new(
+            "board".parse().expect("node"),
+            BrokerConfig::default(),
+        )));
+        let first =
+            LocalPublisher::declare(&topics, "nt4.in", &[("a", FieldType::Float, "")], 4, 8)
+                .expect("first declare");
+        assert!(topics.borrow().bytes() > 0);
+        // While held, redeclaring the same name fails with AlreadyExists.
+        assert_eq!(
+            LocalPublisher::declare(&topics, "nt4.in", &[("a", FieldType::Float, "")], 4, 8)
+                .unwrap_err(),
+            Error::AlreadyExists
+        );
+        drop(first);
+        assert_eq!(topics.borrow().bytes(), 0);
+        assert!(
+            topics
+                .borrow()
+                .find(&"nt4.in".parse().expect("name"))
+                .is_none()
+        );
+        // Redeclaring with a new schema succeeds cleanly.
+        let mut second = LocalPublisher::declare(
+            &topics,
+            "nt4.in",
+            &[("a", FieldType::Bool, ""), ("b", FieldType::Int, "")],
+            4,
+            16,
+        )
+        .expect("redeclare");
+        second
+            .publish(SampleTime::now(), &[(FieldId(0), &[1])])
+            .expect("publish after redeclare");
     }
 }

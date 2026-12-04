@@ -33,6 +33,8 @@ pub mod login_helper;
 mod network;
 #[cfg(feature = "nt4-client")]
 mod nt4_client;
+#[cfg(any(feature = "nt4", feature = "nt4-client"))]
+mod nt4_control;
 #[cfg(feature = "nt4")]
 mod nt4_ws;
 #[cfg(feature = "offers")]
@@ -104,10 +106,10 @@ pub struct CommCore {
     ssh: Option<SshServer>,
     /// The NT4 gateway, if it runs.
     #[cfg(feature = "nt4")]
-    nt4: Option<orion_nt4_gateway::Gateway>,
-    /// The NT4 gateway in its client form, if it runs.
+    nt4: Option<Rc<orion_nt4_gateway::Gateway>>,
+    /// The NT4 gateway in its client form, kept even while idle so it can be activated live.
     #[cfg(feature = "nt4-client")]
-    nt4_client: Option<orion_nt4_client_gateway::ClientGateway>,
+    nt4_client: Option<Rc<orion_nt4_client_gateway::ClientGateway>>,
     /// Kept for the same reason.
     #[cfg(feature = "topic-peers")]
     _topic_peers: orion_topic_peers::TopicPeers,
@@ -395,10 +397,31 @@ impl CommCore {
             None => None,
         };
 
+        // Live NT4 override (if any) from `<state.dir>/nt4.conf`.
+        #[cfg(any(feature = "nt4", feature = "nt4-client"))]
+        let nt4_server_mode = {
+            #[cfg(feature = "nt4")]
+            {
+                settings.nt4.is_some()
+            }
+            #[cfg(not(feature = "nt4"))]
+            {
+                false
+            }
+        };
+        #[cfg(any(feature = "nt4", feature = "nt4-client"))]
+        let nt4_loaded = nt4_control::load_override(&settings.config.state_dir, nt4_server_mode);
+
         // The NT4 gateway: its own port, and a reader of the topics its mapping names.
         #[cfg(feature = "nt4")]
+        let nt4_server_slot: Rc<RefCell<Option<Rc<orion_nt4_gateway::Gateway>>>> =
+            Rc::new(RefCell::new(None));
+        #[cfg(feature = "nt4")]
         let nt4 = match settings.nt4.clone() {
-            Some(config) => {
+            Some(mut config) => {
+                if let Some(mapping) = nt4_loaded.server_mapping {
+                    config.mapping = mapping;
+                }
                 parts.push("nt4");
                 let listen = config.listen;
                 #[cfg(feature = "ws")]
@@ -408,6 +431,7 @@ impl CommCore {
                     parts.push("nt4 on the websocket");
                 }
                 let on = topics.clone();
+                let slot = nt4_server_slot.clone();
                 ways::now_or_later(
                     "the NT4 way in",
                     format!("{listen:?}"),
@@ -415,9 +439,14 @@ impl CommCore {
                     &mut tasks,
                     move || {
                         let (on, config) = (on.clone(), config.clone());
-                        async move { orion_nt4_gateway::Gateway::start(&on, config).await }
+                        async move {
+                            orion_nt4_gateway::Gateway::start(&on, config)
+                                .await
+                                .map(Rc::new)
+                        }
                     },
                     move |gateway| {
+                        *slot.borrow_mut() = Some(Rc::clone(gateway));
                         #[cfg(feature = "ws")]
                         return incoming.map(|incoming| nt4_ws::forward(gateway, incoming));
                         #[cfg(not(feature = "ws"))]
@@ -433,19 +462,57 @@ impl CommCore {
             None => None,
         };
 
-        // The same mapping against an NT4 server somewhere else.
+        // The same mapping against an NT4 server somewhere else. Kept idle when not configured
+        // at boot (and not in server mode) so it can be enabled live without a restart.
         #[cfg(feature = "nt4-client")]
-        let nt4_client = match settings.nt4_client.clone() {
-            Some(config) => {
-                parts.push("nt4 client");
-                #[cfg(feature = "time")]
-                let far = time.as_ref().map(orion_time::TimeSync::far_clock);
-                #[cfg(not(feature = "time"))]
-                let far = None;
-                Some(nt4_client::start(&topics, config, far)?)
-            }
-            None => None,
+        let (nt4_client, nt4_far) = {
+            #[cfg(feature = "time")]
+            let far = time.as_ref().map(orion_time::TimeSync::far_clock);
+            #[cfg(not(feature = "time"))]
+            let far = None;
+            let effective = match nt4_loaded.client {
+                Some(overridden) => overridden,
+                None => settings.nt4_client.clone(),
+            };
+            let client = if nt4_server_mode {
+                None
+            } else {
+                match effective {
+                    Some(config) => {
+                        parts.push("nt4 client");
+                        Some(Rc::new(nt4_client::start(&topics, config, far.clone())?))
+                    }
+                    None => Some(Rc::new(nt4_client::idle(&topics, far.clone()))),
+                }
+            };
+            (client, far)
         };
+
+        #[cfg(any(feature = "nt4", feature = "nt4-client"))]
+        {
+            let runtime = Rc::new(RefCell::new(nt4_control::Nt4Runtime {
+                #[cfg(feature = "nt4")]
+                boot_server: settings.nt4.clone(),
+                #[cfg(feature = "nt4")]
+                server: nt4_server_slot,
+                #[cfg(feature = "nt4-client")]
+                boot_client: settings.nt4_client.clone(),
+                #[cfg(feature = "nt4-client")]
+                client: nt4_client.clone(),
+                #[cfg(feature = "nt4-client")]
+                far: nt4_far,
+                file: settings.config.state_dir.join("nt4.conf"),
+                overridden: nt4_loaded.overridden,
+                uids: nt4_control::uids(&settings.nt4_uids, Path::new("/etc/passwd")),
+                security,
+            }));
+            #[cfg(feature = "offers")]
+            {
+                let shown = runtime.clone();
+                later.line(move || shown.borrow().line());
+            }
+            comm.add_service(nt4_control::Nt4Control(runtime));
+        }
         #[cfg(feature = "discovery")]
         let discovery = match (settings.discovery, peer_addr) {
             (true, Some(addr)) => {

@@ -11,6 +11,8 @@ mod host_name;
 mod linking;
 #[path = "modes.rs"]
 mod modes;
+#[path = "nt4_config.rs"]
+mod nt4_config;
 #[path = "receivers.rs"]
 mod receivers;
 #[path = "roots.rs"]

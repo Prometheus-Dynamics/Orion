@@ -13,6 +13,7 @@ orion-broker = { path = "../../comm/broker" }
 orion-config = { path = "../../core/config" }
 orion-msg-topics = { path = "../../core/msg-topics" }
 orion-nt4 = { path = "../nt4", default-features = false, features = ["server"] }
+orion-server = { path = "../../comm/server" }
 orion-ws = { path = "../../comm/ws" }
 shm-ring = { workspace = true }
 orion-types = { path = "../../core/types" }

@@ -156,6 +156,17 @@ impl Shared {
     }
 }
 
+/// Aborts the background connection task once the client and every handle have been dropped, so
+/// an in-flight TCP connect to an unreachable server stops immediately.
+#[derive(Debug)]
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A running client. Owns the connection-event stream; use [`ClientHandle`] for commands.
 pub struct Client {
     handle: ClientHandle,
@@ -169,9 +180,13 @@ impl Client {
         let shared = Arc::new(Shared::default());
         let (cmd_tx, cmd_rx) = mailbox::channel(CONTROL_CAPACITY);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        tokio::spawn(session::run(config, Arc::clone(&shared), cmd_rx, event_tx));
+        let task = tokio::spawn(session::run(config, Arc::clone(&shared), cmd_rx, event_tx));
         Self {
-            handle: ClientHandle { tx: cmd_tx, shared },
+            handle: ClientHandle {
+                tx: cmd_tx,
+                shared,
+                _task: Arc::new(AbortOnDrop(task.abort_handle())),
+            },
             events: event_rx,
         }
     }
@@ -198,6 +213,7 @@ impl Client {
 pub struct ClientHandle {
     tx: mailbox::Sender<u32, Command>,
     shared: Arc<Shared>,
+    _task: Arc<AbortOnDrop>,
 }
 
 impl ClientHandle {

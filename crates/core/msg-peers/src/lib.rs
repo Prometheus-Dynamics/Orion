@@ -347,3 +347,76 @@ body! {
     pub struct HostNameAsk = kind::HOST_NAME_ASK {
     }
 }
+
+body! {
+    /// One NT4 mapping rule in the form `topic:field=type@name`.
+    pub struct Nt4Rule<'a> {
+        /// The rule string (`topic:field=type@name`).
+        pub entry: &'a str,
+    }
+}
+
+body! {
+    /// Sets or resets the board's live NT4 gateway configuration (`nt4.server`, `nt4.name`,
+    /// `nt4.period_ms`, `nt4.max_payload`, `nt4.publish`, `nt4.accept`), persisted and applied
+    /// without restarting the comm core. Answered with [`Nt4ConfigState`].
+    pub struct Nt4ConfigSet<'a> = kind::NT4_CONFIG_SET {
+        /// `nt4.server` (`host` or `host:port`), or empty to stop client mode (or keep server
+        /// mode when `nt4.listen` is active).
+        pub server: &'a str,
+        /// `nt4.name`, or empty for the default (`"orion"`).
+        pub name: &'a str,
+        /// `nt4.period_ms`, or 0 for the default (20 ms).
+        pub period_ms: u32,
+        /// `nt4.max_payload`, or 0 for the default (1024 B).
+        pub max_payload: u32,
+        /// `nt4.publish` rules (`topic:field=type@name`).
+        pub publish: List<'a, Nt4Rule<'a>>,
+        /// `nt4.accept` rules (`topic:field=type@name`).
+        pub accept: List<'a, Nt4Rule<'a>>,
+        /// When `true`, removes the persisted override and restores boot settings.
+        pub reset: bool,
+    }
+}
+
+body! {
+    /// Asks for the board's live NT4 gateway configuration and status, changing nothing.
+    /// Answered with [`Nt4ConfigState`].
+    pub struct Nt4ConfigAsk = kind::NT4_CONFIG_ASK {
+    }
+}
+
+body! {
+    /// Answers [`Nt4ConfigSet`] or [`Nt4ConfigAsk`]: the NT4 gateway configuration and status
+    /// now in force.
+    pub struct Nt4ConfigState<'a> = kind::NT4_CONFIG {
+        /// The `seq` of the [`Nt4ConfigSet`] or [`Nt4ConfigAsk`].
+        pub request_seq: u16,
+        /// `"off"`, `"client"`, or `"server"`.
+        pub mode: &'a str,
+        /// Active `host:port` (client), listen address or `"ws"` (server), or empty (`"off"`).
+        pub server: &'a str,
+        /// Client identity (`nt4.name`), or empty when not in client mode.
+        pub name: &'a str,
+        /// Poll period in milliseconds (0 when off).
+        pub period_ms: u32,
+        /// Max accepted payload in bytes (0 when off).
+        pub max_payload: u32,
+        /// Whether the client is connected to the server (or `true` when server mode is running).
+        pub connected: bool,
+        /// Whether a persisted runtime override is in force.
+        pub overridden: bool,
+        /// Active `nt4.publish` rules.
+        pub publish: List<'a, Nt4Rule<'a>>,
+        /// Active `nt4.accept` rules.
+        pub accept: List<'a, Nt4Rule<'a>>,
+        /// Values set in NT4 from topics here.
+        pub sent: u64,
+        /// Values from NT4 published here.
+        pub taken: u64,
+        /// NT4 topics withdrawn on expiry.
+        pub expired: u64,
+        /// Values refused because of type or size.
+        pub refused: u64,
+    }
+}

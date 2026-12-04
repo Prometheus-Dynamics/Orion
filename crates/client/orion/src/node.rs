@@ -8,14 +8,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use orion_connect::{Client, ClientError, Cx, Handler, Incoming};
 use orion_identity::{fingerprint, hello, proof, random};
 use orion_msg_peers::{
-    CLOCK_REALTIME, HostName, HostNameAsk, HostNameSet, OperatorEnroll, OperatorWelcome,
-    PeerForgive, PeerStates, PeerStatus, SecurityPrecheck, SecurityPrechecked, TimeOffer,
-    TimeReply, TimeRequest, TimeTurn,
+    CLOCK_REALTIME, HostName, HostNameAsk, HostNameSet, Nt4ConfigAsk, Nt4ConfigSet, Nt4ConfigState,
+    Nt4Rule, OperatorEnroll, OperatorWelcome, PeerForgive, PeerStates, PeerStatus,
+    SecurityPrecheck, SecurityPrechecked, TimeOffer, TimeReply, TimeRequest, TimeTurn,
 };
 pub use orion_msg_peers::{OperatorState, SecurityTo, SyncState};
 use orion_msg_session::Identify;
 use orion_types::NodeName;
-use orion_wire::{Bytes, kind};
+use orion_wire::{Bytes, List, kind};
 
 /// One fact about a board, as some program on it published it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +171,7 @@ pub(crate) struct State {
     welcome: Option<Enrollment>,
     prechecked: Option<(u16, Vec<String>)>,
     named: Option<(u16, HostNameNow)>,
+    nt4: Option<(u16, Nt4ConfigNow)>,
     /// Whether this program offers its clock: it answers the board's `TimeRequest`.
     offering: bool,
     /// The board's answer to the offer: its `seq`, and how often it will ask.
@@ -188,6 +189,7 @@ impl Handler for State {
             kind::OPERATOR_WELCOME,
             kind::SECURITY_PRECHECKED,
             kind::HOST_NAME,
+            kind::NT4_CONFIG,
             kind::TIME_REQUEST,
             kind::TIME_TURN,
         ]
@@ -224,6 +226,34 @@ impl Handler for State {
                 said: answer.said.to_owned(),
             };
             self.named = Some((answer.request_seq, now));
+        } else if frame.kind() == kind::NT4_CONFIG {
+            let answer: Nt4ConfigState<'_> = frame.body()?;
+            let now = Nt4ConfigNow {
+                mode: answer.mode.to_owned(),
+                server: answer.server.to_owned(),
+                name: answer.name.to_owned(),
+                period_ms: answer.period_ms,
+                max_payload: answer.max_payload,
+                connected: answer.connected,
+                overridden: answer.overridden,
+                publish: answer
+                    .publish
+                    .iter()
+                    .flatten()
+                    .map(|rule| rule.entry.to_owned())
+                    .collect(),
+                accept: answer
+                    .accept
+                    .iter()
+                    .flatten()
+                    .map(|rule| rule.entry.to_owned())
+                    .collect(),
+                sent: answer.sent,
+                taken: answer.taken,
+                expired: answer.expired,
+                refused: answer.refused,
+            };
+            self.nt4 = Some((answer.request_seq, now));
         } else if frame.kind() == kind::PEER_STATES {
             let states: PeerStates<'_> = frame.body()?;
             let peers = states
@@ -425,6 +455,110 @@ pub(crate) fn host_name(
         answered == Some(seq)
     })?;
     let (_, now) = state.borrow_mut().named.take().ok_or(ClientError::Lost)?;
+    Ok(now)
+}
+
+/// A live NT4 gateway configuration update passed to [`crate::Orion::set_nt4_config`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Nt4ConfigUpdate<'a> {
+    /// `nt4.server` (`host` or `host:port`), or `None`/empty to stop client mode (or keep
+    /// server mode when `nt4.listen` is active).
+    pub server: Option<&'a str>,
+    /// `nt4.name`, or `None`/empty for the default (`"orion"`).
+    pub name: Option<&'a str>,
+    /// `nt4.period_ms`, or `None`/0 for the default (20 ms).
+    pub period_ms: Option<u32>,
+    /// `nt4.max_payload`, or `None`/0 for the default (1024 B).
+    pub max_payload: Option<u32>,
+    /// `nt4.publish` rules (`topic:field=type@name`).
+    pub publish: &'a [&'a str],
+    /// `nt4.accept` rules (`topic:field=type@name`).
+    pub accept: &'a [&'a str],
+}
+
+/// The board's NT4 gateway configuration and live status, as [`crate::Orion::nt4_config`],
+/// [`crate::Orion::set_nt4_config`], or [`crate::Orion::reset_nt4_config`] returned it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nt4ConfigNow {
+    /// `"off"`, `"client"`, or `"server"`.
+    pub mode: String,
+    /// Active `host:port` (client), listen address or `"ws"` (server), or empty (`"off"`).
+    pub server: String,
+    /// Client identity (`nt4.name`), or empty when not in client mode.
+    pub name: String,
+    /// Poll period in milliseconds (0 when off).
+    pub period_ms: u32,
+    /// Max accepted payload in bytes (0 when off).
+    pub max_payload: u32,
+    /// Whether the client is connected to the server (or `true` when server mode is running).
+    pub connected: bool,
+    /// Whether a persisted runtime override (`<state.dir>/nt4.conf`) is in force.
+    pub overridden: bool,
+    /// Active `nt4.publish` rules (`topic:field=type@name`).
+    pub publish: Vec<String>,
+    /// Active `nt4.accept` rules (`topic:field=type@name`).
+    pub accept: Vec<String>,
+    /// Values set in NT4 from topics here.
+    pub sent: u64,
+    /// Values from NT4 published here.
+    pub taken: u64,
+    /// NT4 topics withdrawn on expiry.
+    pub expired: u64,
+    /// Values refused because of type or size.
+    pub refused: u64,
+}
+
+pub(crate) enum Nt4Action<'a> {
+    Ask,
+    Set(&'a Nt4ConfigUpdate<'a>),
+    Reset,
+}
+
+pub(crate) fn nt4_config(
+    client: &Client,
+    state: &Rc<RefCell<State>>,
+    action: Nt4Action<'_>,
+) -> Result<Nt4ConfigNow, ClientError> {
+    client.needs(orion_connect::Feature::Nt4Config)?;
+    state.borrow_mut().nt4 = None;
+    let seq = match action {
+        Nt4Action::Ask => client.send(&Nt4ConfigAsk {})?,
+        Nt4Action::Reset => client.send(&Nt4ConfigSet {
+            server: "",
+            name: "",
+            period_ms: 0,
+            max_payload: 0,
+            publish: List::new(&[]),
+            accept: List::new(&[]),
+            reset: true,
+        })?,
+        Nt4Action::Set(update) => {
+            let publish: Vec<Nt4Rule<'_>> = update
+                .publish
+                .iter()
+                .map(|entry| Nt4Rule { entry })
+                .collect();
+            let accept: Vec<Nt4Rule<'_>> = update
+                .accept
+                .iter()
+                .map(|entry| Nt4Rule { entry })
+                .collect();
+            client.send(&Nt4ConfigSet {
+                server: update.server.unwrap_or_default(),
+                name: update.name.unwrap_or_default(),
+                period_ms: update.period_ms.unwrap_or(0),
+                max_payload: update.max_payload.unwrap_or(0),
+                publish: List::new(&publish),
+                accept: List::new(&accept),
+                reset: false,
+            })?
+        }
+    };
+    client.answered(seq, || {
+        let answered = state.borrow().nt4.as_ref().map(|(seq, _)| *seq);
+        answered == Some(seq)
+    })?;
+    let (_, now) = state.borrow_mut().nt4.take().ok_or(ClientError::Lost)?;
     Ok(now)
 }
 

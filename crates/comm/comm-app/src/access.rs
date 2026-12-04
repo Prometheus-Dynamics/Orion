@@ -80,15 +80,17 @@ impl CommCore {
     /// The NT4 gateway, if it runs.
     #[cfg(feature = "nt4")]
     #[must_use]
-    pub const fn nt4(&self) -> Option<&orion_nt4_gateway::Gateway> {
-        self.nt4.as_ref()
+    pub fn nt4(&self) -> Option<&orion_nt4_gateway::Gateway> {
+        self.nt4.as_deref()
     }
 
     /// The NT4 gateway in its client form, if it runs.
     #[cfg(feature = "nt4-client")]
     #[must_use]
-    pub const fn nt4_client(&self) -> Option<&orion_nt4_client_gateway::ClientGateway> {
-        self.nt4_client.as_ref()
+    pub fn nt4_client(&self) -> Option<&orion_nt4_client_gateway::ClientGateway> {
+        self.nt4_client
+            .as_deref()
+            .filter(|gateway| gateway.active())
     }
 
     /// The board's status topics.
