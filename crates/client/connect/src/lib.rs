@@ -150,6 +150,15 @@ impl std::fmt::Debug for Cx<'_> {
     }
 }
 
+/// Advances a 16-bit sequence number, skipping 0 (which denotes unsolicited server pushes).
+const fn next_seq(seq: &mut u16) -> u16 {
+    *seq = seq.wrapping_add(1);
+    if *seq == 0 {
+        *seq = 1;
+    }
+    *seq
+}
+
 impl Cx<'_> {
     /// The node's additive level, as it said at hello.
     #[must_use]
@@ -176,12 +185,12 @@ impl Cx<'_> {
         body: &B,
         fds: &[BorrowedFd<'_>],
     ) -> Result<u16, ClientError> {
-        *self.seq = self.seq.wrapping_add(1);
+        let seq = next_seq(self.seq);
         let limit = self.limit.min(self.outbox.len());
-        let len = encode_body(body, *self.seq, &mut self.outbox[..limit])
-            .map_err(|_| ClientError::TooLarge)?;
+        let len =
+            encode_body(body, seq, &mut self.outbox[..limit]).map_err(|_| ClientError::TooLarge)?;
         self.transport.send(&self.outbox[..len], fds)?;
-        Ok(*self.seq)
+        Ok(seq)
     }
 
     /// Takes descriptor `index` of those that came with the frame.
@@ -455,14 +464,14 @@ impl Session {
         encode: &dyn Fn(&mut [u8]) -> Result<usize, orion_wire::types::Error>,
         fds: &[BorrowedFd<'_>],
     ) -> Result<u16, ClientError> {
-        self.seq = self.seq.wrapping_add(1);
+        let seq = next_seq(&mut self.seq);
         let limit = (self.welcomed.max_frame as usize).min(self.outbox.len());
         let out = &mut self.outbox[..limit];
         let used = encode(frame::payload_area(out)).map_err(|_| ClientError::TooLarge)?;
-        let len = frame::encode_in_place(frame::FrameHeader::new(kind, self.seq), used, out)
+        let len = frame::encode_in_place(frame::FrameHeader::new(kind, seq), used, out)
             .map_err(|_| ClientError::TooLarge)?;
         self.transport.send(&self.outbox[..len], fds)?;
-        Ok(self.seq)
+        Ok(seq)
     }
 
     /// Sends a frame of `kind` whose payload is already encoded, with descriptors attached.
@@ -476,13 +485,13 @@ impl Session {
         payload: &[u8],
         fds: &[BorrowedFd<'_>],
     ) -> Result<u16, ClientError> {
-        self.seq = self.seq.wrapping_add(1);
+        let seq = next_seq(&mut self.seq);
         let limit = (self.welcomed.max_frame as usize).min(self.outbox.len());
-        let header = frame::FrameHeader::new(kind, self.seq);
+        let header = frame::FrameHeader::new(kind, seq);
         let len = frame::encode(header, payload, &mut self.outbox[..limit])
             .map_err(|_| ClientError::TooLarge)?;
         self.transport.send(&self.outbox[..len], fds)?;
-        Ok(self.seq)
+        Ok(seq)
     }
 
     /// Waits up to `wait` for the next frame that is the program's to look at. `None` when

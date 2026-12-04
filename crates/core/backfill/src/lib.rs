@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use orion_msg_topics::SampleFlags;
-use shm_ring::{Next, Reader, SampleTime};
+use shm_ring::{Mem, Next, Reader, SampleTime};
 
 /// What a subscriber asked of what was published before it subscribed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,6 +104,18 @@ const fn cost(payload: usize) -> usize {
 #[inline(never)]
 pub fn plan(
     reader: &mut Reader,
+    ask: &Ask,
+    boot: u64,
+    now: SampleTime,
+    room: usize,
+) -> Option<Backfill> {
+    plan_in(reader, ask, boot, now, room)
+}
+
+/// As [`plan`], for a reader over any [`Mem`] backing (for example a heap ring on platforms
+/// without shared-memory mappings).
+pub fn plan_in<M: Mem>(
+    reader: &mut Reader<M>,
     ask: &Ask,
     boot: u64,
     now: SampleTime,

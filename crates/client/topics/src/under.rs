@@ -43,6 +43,13 @@ pub enum Under<'a> {
 struct Watch {
     prefix: String,
     heard: VecDeque<(String, bool)>,
+    /// Reconnect generation at which this watch was last registered with the comm core.
+    restored_at: u64,
+    /// Present topics announced during the most recent post-reconnect `TopicWatch`, used to
+    /// emit `Under::Gone` for any previously-live topic that vanished while disconnected.
+    snapshot: Option<Vec<String>>,
+    /// True only while `reask_watch` is collecting the initial `TopicWatch` snapshot.
+    recording: bool,
 }
 
 /// This session's watches: the part that takes in what the comm core says of names.
@@ -58,6 +65,12 @@ impl Handler for Watches {
         let announce: TopicAnnounce<'_> = frame.body()?;
         for watch in self.0.iter_mut().flatten() {
             if announce.name.starts_with(watch.prefix.as_str()) {
+                if announce.present
+                    && watch.recording
+                    && let Some(snapshot) = &mut watch.snapshot
+                {
+                    snapshot.push(announce.name.to_owned());
+                }
                 watch
                     .heard
                     .push_back((announce.name.to_owned(), announce.present));
@@ -65,6 +78,40 @@ impl Handler for Watches {
         }
         Ok(())
     }
+}
+
+/// Re-registers watch `index` after a reconnect, clearing stale pre-reconnect queue entries
+/// and recording the new present-topic snapshot for `TopicsUnder::again` to reconcile.
+fn reask_watch(
+    topics: &Topics,
+    watches: &Rc<RefCell<Watches>>,
+    index: usize,
+    now: u64,
+) -> Result<(), ClientError> {
+    let prefix = {
+        let mut list = watches.borrow_mut();
+        let Some(watch) = list.0.get_mut(index).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        if watch.restored_at == now {
+            return Ok(());
+        }
+        watch.heard.clear();
+        watch.snapshot = Some(Vec::new());
+        watch.recording = true;
+        watch.prefix.clone()
+    };
+    let result = ask(topics, &prefix);
+    let mut list = watches.borrow_mut();
+    if let Some(watch) = list.0.get_mut(index).and_then(Option::as_mut) {
+        watch.recording = false;
+        if result.is_ok() {
+            watch.restored_at = now;
+        } else {
+            watch.snapshot = None;
+        }
+    }
+    result
 }
 
 /// The session's watches, added as a part on the first watch.
@@ -75,12 +122,31 @@ fn watches(topics: &Topics) -> Rc<RefCell<Watches>> {
     }
     let watches = Rc::new(RefCell::new(Watches::default()));
     topics.client.add(watches.clone());
-    topics.state.borrow_mut().watches = Some(watches.clone() as Rc<dyn Any>);
+    let mut state = topics.state.borrow_mut();
+    state.watches = Some(watches.clone() as Rc<dyn Any>);
+    let restoring = watches.clone();
+    state.restore_watches = Some(Box::new(move |topics| {
+        let now = topics.client.session(|session| session.reconnects());
+        let indices: Vec<usize> = restoring
+            .borrow()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, watch)| watch.as_ref().map(|_| i))
+            .collect();
+        for index in indices {
+            reask_watch(topics, &restoring, index, now)?;
+        }
+        Ok(())
+    }));
     watches
 }
 
 /// Asks the comm core for a watch on `prefix` and waits for its answer.
 fn ask(topics: &Topics, prefix: &str) -> Result<(), ClientError> {
+    // Clear any prior `answered` sequence (which could match `seq` after reconnect resets
+    // `session.seq` to 1) before waiting for this watch's answer.
+    topics.state.borrow_mut().answered = 0;
     let seq = topics.client.send(&TopicWatch { prefix, end: false })?;
     topics
         .client
@@ -125,16 +191,19 @@ impl Topics {
     pub fn watch(&self, prefix: &str) -> Result<TopicsUnder, TopicError> {
         self.client.needs(Feature::TopicWatch)?;
         let watches = watches(self);
+        let asked = self.client.session(|session| session.reconnects());
         // Kept before asking: the names come before the answer.
         let index = {
             let mut list = watches.borrow_mut();
             list.0.push(Some(Watch {
                 prefix: prefix.to_owned(),
                 heard: VecDeque::new(),
+                restored_at: asked,
+                snapshot: None,
+                recording: false,
             }));
             list.0.len() - 1
         };
-        let asked = self.client.session(|session| session.reconnects());
         if let Err(error) = ask(self, prefix) {
             watches.borrow_mut().0[index] = None;
             return Err(error.into());
@@ -193,15 +262,25 @@ impl TopicsUnder {
     }
 
     /// Asks for the watch again if the session was made again since it was asked for: a comm
-    /// core that restarted, or a new session, knows nothing of it.
+    /// core that restarted, or a new session, knows nothing of it. Reconciles any previously
+    /// present topics that vanished while disconnected so `Under::Gone` is emitted cleanly.
     fn again(&mut self) -> Result<(), ClientError> {
         let now = self.topics.client.session(|session| session.reconnects());
         if now != self.asked {
-            let prefix = match &self.watches.borrow().0[self.index] {
-                Some(watch) => watch.prefix.clone(),
-                None => return Ok(()),
-            };
-            ask(&self.topics, &prefix)?;
+            reask_watch(&self.topics, &self.watches, self.index, now)?;
+            let snapshot = self.watches.borrow_mut().0[self.index]
+                .as_mut()
+                .and_then(|watch| watch.snapshot.take());
+            if let Some(present_now) = snapshot {
+                let mut list = self.watches.borrow_mut();
+                if let Some(watch) = list.0[self.index].as_mut() {
+                    for topic in &self.under {
+                        if topic.present && !present_now.iter().any(|name| name == &topic.name) {
+                            watch.heard.push_front((topic.name.clone(), false));
+                        }
+                    }
+                }
+            }
             self.asked = now;
         }
         Ok(())

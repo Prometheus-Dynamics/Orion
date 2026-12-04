@@ -43,6 +43,28 @@ const LINK_FRAME: usize = 8192;
 /// How long a send waits for the other end to make room before the session counts as lost.
 const SEND_WAIT: Duration = Duration::from_secs(5);
 
+/// Enables TCP keepalive so a half-open network drop surfaces promptly instead of hanging.
+fn tune_tcp(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::net::sockopt;
+        let _ = sockopt::set_socket_keepalive(stream, true);
+        let _ = sockopt::set_tcp_keepidle(stream, Duration::from_secs(2));
+        let _ = sockopt::set_tcp_keepintvl(stream, Duration::from_secs(1));
+        let _ = sockopt::set_tcp_keepcnt(stream, 3);
+        let _ = sockopt::set_tcp_user_timeout(stream, 15_000);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(2))
+            .with_interval(Duration::from_secs(1));
+        #[cfg(not(windows))]
+        let keepalive = keepalive.with_retries(3);
+        let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    }
+}
+
 /// A handshake read or write that failed: its time ran out when the kernel says "try again",
 /// which is what a socket's own timeout returns.
 fn hello_late(error: io::Error) -> io::Error {
@@ -386,6 +408,7 @@ impl Transport {
         }
         let mut stream = connected.ok_or(last)?;
         stream.set_nodelay(true)?;
+        tune_tcp(&stream);
         // The handshake is a few fixed messages: a deadline on each is a deadline on it.
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;

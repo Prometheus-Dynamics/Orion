@@ -70,7 +70,13 @@ impl Dialer {
             host: address.to_owned(),
             key,
         };
-        Session::connect(&address, &format!("{what}:{}", self.me), options)
+        let session = Session::connect(&address, &format!("{what}:{}", self.me), options)?;
+        if session.welcomed().node != *node {
+            return Err(ClientError::Denied(
+                "another node answered at that peer's address",
+            ));
+        }
+        Ok(session)
     }
 }
 

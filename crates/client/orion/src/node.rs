@@ -113,6 +113,38 @@ impl Node {
         self.fact_text("settings_unread")
     }
 
+    /// A text fact by name (e.g. `"family"`, `"serial"`, `"model"`, `"name"`).
+    #[must_use]
+    pub fn fact(&self, name: &str) -> Option<&str> {
+        self.fact_text(name)
+    }
+
+    /// The board or controller family, if published (`hello.family`).
+    #[must_use]
+    pub fn family(&self) -> Option<&str> {
+        self.fact_text("family")
+    }
+
+    /// The board or controller hardware serial, if published (`hello.serial`).
+    #[must_use]
+    pub fn serial(&self) -> Option<&str> {
+        self.fact_text("serial")
+    }
+
+    /// The board or controller model, if published (`hello.model`).
+    #[must_use]
+    pub fn model(&self) -> Option<&str> {
+        self.fact_text("model")
+    }
+
+    /// Human-readable display name: `hello.name` when non-empty, otherwise [`Node::name`].
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.fact_text("name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.name)
+    }
+
     fn fact_text(&self, name: &str) -> Option<&str> {
         self.facts
             .iter()

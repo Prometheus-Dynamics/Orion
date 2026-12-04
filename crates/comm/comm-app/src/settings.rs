@@ -19,6 +19,10 @@ pub struct CommSettings {
     /// `hello.state`: what the hello document says the board is: `running`, or `flasher` for
     /// a flasher image.
     pub board_state: orion_hello::BoardState,
+    /// `hello.family`, `hello.serial`, `hello.model`, `hello.name`: optional static identity
+    /// metadata carried in the signed hello document and `_orion._tcp` mDNS TXT (overridden by
+    /// a live `hello.<fact>` topic if one is published).
+    pub hello_facts: Vec<(String, String)>,
     /// `comm.*`: the server's limits.
     pub limits: Limits,
     /// `topics.*`: the broker's limits.
@@ -271,10 +275,21 @@ impl CommSettings {
                 ));
             }
         };
+        let mut hello_facts = Vec::new();
+        for key in ["family", "serial", "model", "name"] {
+            if let Some(value) = source
+                .text(&format!("hello.{key}"))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                hello_facts.push((key.to_owned(), value.to_owned()));
+            }
+        }
         // Changed after only where a shell is built in.
         #[cfg_attr(not(feature = "shell"), allow(unused_mut))]
         let mut settings = Self {
             board_state,
+            hello_facts,
             state_require_mount: source.get("state.require_mount", false)?,
             limits: Limits::from_source(source)?,
             broker: BrokerConfig::from_source(source)?,

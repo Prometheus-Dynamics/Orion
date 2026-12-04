@@ -140,6 +140,29 @@ struct Fact {
     told_too_long: bool,
 }
 
+/// Reads the newest UTF-8 text value published on `hello.<name>`, if any.
+#[must_use]
+pub fn read_text_fact(topics: &Topics, name: &str) -> Option<String> {
+    let full = format!("{FACT_PREFIX}{name}");
+    let topic = topics.iter().find(|topic| topic.name.as_str() == full)?;
+    let ring = topic.ring.as_ref()?;
+    let declare = Declare::decode(&topic.declare).ok()?;
+    let field = declare.fields.iter().next()?.ok()?;
+    if field.ty.code() != TEXT {
+        return None;
+    }
+    let mut reader = ring.reader().ok()?;
+    let sample = reader.latest(FieldId(0))?;
+    if sample.payload.is_empty() || sample.payload.len() > MAX_FACT_BYTES {
+        return None;
+    }
+    std::str::from_utf8(sample.payload)
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// The hello service.
 pub struct Hello {
     node: NodeName,
@@ -153,6 +176,9 @@ pub struct Hello {
     unread: Option<String>,
     /// The `clock` fact as it is when asked, if told.
     clock: Option<Box<dyn Fn() -> Option<&'static str>>>,
+    /// Configured static text facts (e.g. `family`, `serial`, `model`, `name`): carried in the
+    /// hello document unless overridden by a live `hello.<fact>` topic.
+    static_facts: Vec<(String, String)>,
     payload: Vec<u8>,
 }
 
@@ -176,8 +202,32 @@ impl Hello {
             security: None,
             unread: None,
             clock: None,
+            static_facts: Vec::new(),
             payload: Vec::new(),
         }
+    }
+
+    /// Adds a static text fact (such as `family`, `serial`, `model`, `name`) to carry in the
+    /// hello document whenever no live `hello.<name>` topic publishes a value for it. Reserved
+    /// Orion fact names and empty values are ignored; values longer than [`MAX_FACT_BYTES`] are
+    /// truncated cleanly on a character boundary.
+    #[must_use]
+    pub fn with_fact(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        let mut value = value.into();
+        if name.is_empty() || value.is_empty() || OWN_FACTS.contains(&name.as_str()) {
+            return self;
+        }
+        let mut end = value.len().min(MAX_FACT_BYTES);
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        value.truncate(end);
+        self.static_facts.retain(|(existing, _)| existing != &name);
+        if self.static_facts.len() < MAX_FACTS {
+            self.static_facts.push((name, value));
+        }
+        self
     }
 
     /// The same, saying the board is `state` from the first answer.
@@ -371,6 +421,20 @@ impl Service for Hello {
                     value: Bytes(&fact.value),
                 }),
         );
+        // Configured static facts fill in any name not currently published as a live topic.
+        for (name, value) in &self.static_facts {
+            let live = self
+                .facts
+                .iter()
+                .any(|fact| fact.name == *name && !fact.value.is_empty());
+            if !live {
+                fields.push(IdentityField {
+                    name,
+                    ty: TEXT,
+                    value: Bytes(value.as_bytes()),
+                });
+            }
+        }
         // In name order, Orion's with the rest.
         fields.sort_by(|a, b| a.name.cmp(b.name));
         let keys = self.keys.lock();

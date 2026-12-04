@@ -350,6 +350,7 @@ impl Topics {
     ///
     /// If the comm core refuses something it took before, or the connection broke again.
     pub fn restore(&self) -> Result<(), TopicError> {
+        self.state.borrow_mut().reset_for_restore();
         let shares = self.client.session(|session| session.passes_descriptors());
         // Publishers first: a ring is handed back before anyone asks to read it.
         let publishers = self.state.borrow().publishers_to_restore();
@@ -396,6 +397,14 @@ impl Topics {
             self.state.borrow_mut().resubscribed(index, seq);
             self.client
                 .answered(seq, || self.state.borrow().subscriber_answered(index))?;
+        }
+        // Re-register any active prefix watches immediately so announcements arrive even if
+        // the caller only pumps the session before polling `TopicsUnder`.
+        let restore_watches = self.state.borrow_mut().restore_watches.take();
+        if let Some(restore) = restore_watches {
+            let result = restore(self);
+            self.state.borrow_mut().restore_watches = Some(restore);
+            result?;
         }
         Ok(())
     }

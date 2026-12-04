@@ -320,7 +320,8 @@ impl State {
                     continue;
                 }
                 let now_pending = sessions.pending(carried.session);
-                let room = now_pending + sample.payload.len() + 32 <= limits.max_bytes;
+                let needed = sample.payload.len() + 32;
+                let room = now_pending + needed <= limits.max_bytes;
                 let sent = room
                     && send(sessions, carried.session, carried.topic, &sample, marks) == Ok(());
                 if sent {
@@ -331,9 +332,14 @@ impl State {
                     counters.dropped += 1;
                     // What depends on it is of no use now: on to the next independent one.
                     carried.skipping |= carried.keyed & field;
-                    carried.blocked_at = Some(now_pending);
-                    if !sweep_full {
-                        break;
+                    // Only mark the session blocked when there is actually queued data waiting to
+                    // drain; an individual sample larger than `limits.max_bytes` can never fit
+                    // and must not throttle smaller samples behind it.
+                    if now_pending > 0 {
+                        carried.blocked_at = Some(now_pending);
+                        if !sweep_full {
+                            break;
+                        }
                     }
                 }
             }

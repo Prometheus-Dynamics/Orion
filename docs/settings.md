@@ -32,6 +32,10 @@ comm core stays up meanwhile.
 | `state.dir` | `/var/lib/orion` | the identity, the trust store, the saved time |
 | `keys.dir` | `state.dir` | where the node's key and the trust file are |
 | `hello.state` | `running` | what the hello document says the board is doing: `running`, or `flasher` for a flasher image |
+| `hello.family` | none | optional board/controller family included in signed `Identity` and `_orion._tcp` TXT (`ORION_HELLO_FAMILY`; overridden by a live `hello.family` topic) |
+| `hello.serial` | none | optional serial number included in signed `Identity` and `_orion._tcp` TXT (`ORION_HELLO_SERIAL`; overridden by a live `hello.serial` topic) |
+| `hello.model` | none | optional hardware model included in signed `Identity` and `_orion._tcp` TXT (`ORION_HELLO_MODEL`; overridden by a live `hello.model` topic) |
+| `hello.name` | none | optional display name included in signed `Identity` and `_orion._tcp` TXT (`ORION_HELLO_NAME`; overridden by a live `hello.name` topic) |
 | `state.require_mount` | `false` | the comm core refuses to start when `state.dir` or `keys.dir` would be on the root file system (for boards updated by slot) |
 
 The comm core keeps its SSH host key and saved time in `state.dir`, and its identity and trust

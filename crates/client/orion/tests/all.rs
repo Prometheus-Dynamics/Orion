@@ -13,5 +13,8 @@ mod kept;
 #[cfg(feature = "full")]
 #[path = "older.rs"]
 mod older;
+#[cfg(feature = "topics")]
+#[path = "reconnect.rs"]
+mod reconnect;
 #[path = "under.rs"]
 mod under;

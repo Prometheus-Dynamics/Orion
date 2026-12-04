@@ -57,7 +57,7 @@ impl Clock {
     }
 }
 
-/// What `_orion._tcp`'s TXT strings are made of, but the clock.
+/// What `_orion._tcp`'s TXT strings are made of, plus the live sources that can update them.
 struct TxtParts {
     node: String,
     key: [u8; 32],
@@ -65,10 +65,47 @@ struct TxtParts {
     port: u16,
     state: &'static str,
     security: &'static str,
+    static_facts: Vec<(String, String)>,
+}
+
+/// Dynamic TXT fields checked on each responder tick (`FOLLOW`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DynamicTxt {
+    clock: Option<&'static str>,
+    host: Option<String>,
+    family: Option<String>,
+    serial: Option<String>,
+    model: Option<String>,
 }
 
 impl TxtParts {
-    fn txt(&self, clock: Option<&str>) -> Result<Vec<Vec<u8>>, String> {
+    fn static_fact(&self, key: &str) -> Option<String> {
+        self.static_facts
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    }
+
+    fn dynamic(
+        &self,
+        topics: &std::rc::Rc<std::cell::RefCell<orion_broker::Topics>>,
+        names: &std::rc::Rc<std::cell::RefCell<host_name::Names>>,
+        clock: Option<&Clock>,
+    ) -> DynamicTxt {
+        let topics_ref = topics.borrow();
+        let fact = |key: &str| {
+            orion_hello::read_text_fact(&topics_ref, key).or_else(|| self.static_fact(key))
+        };
+        DynamicTxt {
+            clock: clock.and_then(Clock::word),
+            host: names.borrow().set_name().or_else(|| fact("name")),
+            family: fact("family"),
+            serial: fact("serial"),
+            model: fact("model"),
+        }
+    }
+
+    fn txt(&self, dyn_txt: &DynamicTxt) -> Result<Vec<Vec<u8>>, String> {
         orion_mdns::orion_txt(&OrionTxt {
             node: &self.node,
             key: &self.key,
@@ -79,30 +116,34 @@ impl TxtParts {
             port: self.port,
             state: self.state,
             security: self.security,
-            clock,
+            clock: dyn_txt.clock,
+            host: dyn_txt.host.as_deref(),
+            family: dyn_txt.family.as_deref(),
+            serial: dyn_txt.serial.as_deref(),
+            model: dyn_txt.model.as_deref(),
         })
     }
 }
 
-/// The TXT strings again whenever the clock's word is no longer `said`.
-#[cfg(feature = "time")]
-fn follow(parts: TxtParts, clock: Clock, mut said: Option<&'static str>) -> Retell {
+/// Rebuilds `_orion._tcp`'s TXT strings whenever clock, hostname, or board identity facts change.
+fn follow(
+    parts: TxtParts,
+    topics: std::rc::Rc<std::cell::RefCell<orion_broker::Topics>>,
+    names: std::rc::Rc<std::cell::RefCell<host_name::Names>>,
+    clock: Option<Clock>,
+    mut said: DynamicTxt,
+) -> Retell {
     Retell {
         kind: orion_mdns::ORION,
         txt: Box::new(move || {
-            let now = clock.word();
+            let now = parts.dynamic(&topics, &names, clock.as_ref());
             if now == said {
                 return None;
             }
             said = now;
-            parts.txt(now).ok()
+            parts.txt(&said).ok()
         }),
     }
-}
-
-#[cfg(not(feature = "time"))]
-fn follow(_: TxtParts, clock: Clock, _: Option<&'static str>) -> Retell {
-    match clock {}
 }
 
 /// Why `_orion._tcp` is not announced, as the settings are: a cluster name too long for one.
@@ -122,21 +163,22 @@ pub(crate) fn withheld(settings: &CommSettings) -> Option<String> {
 /// Each way in is announced only on the interfaces it can be reached on: one listening on the
 /// loopback address alone is not announced at all.
 pub(crate) fn start(settings: &CommSettings, core: &mut crate::CommCore, later: &Later) {
-    core.announcing = started(settings, core, later);
-    if core.announcing.is_some() {
-        core.parts.push("mdns");
-    }
-    // The host name, set over a session: with the responder when there is one, and the
-    // kernel's through the login helper either way.
+    // Start host-name state first so `_orion._tcp` TXT includes any persisted host name
+    // immediately, then attach the responder's `Named` handle once it starts.
     let names = host_name::Names::start(
         &settings.config.state_dir,
         settings.config.node_name.to_string(),
         host_name::uids(&settings.name_uids, std::path::Path::new("/etc/passwd")),
         settings.config.security,
         kernel(settings),
-        core.announcing.as_ref().map(|on| on.named.clone()),
+        None,
     );
     let names = std::rc::Rc::new(std::cell::RefCell::new(names));
+    core.announcing = started(settings, core, later, &names);
+    if let Some(announcing) = &core.announcing {
+        core.parts.push("mdns");
+        names.borrow_mut().attach_named(announcing.named.clone());
+    }
     let shown = names.clone();
     later.line(move || shown.borrow().line());
     core.comm.add_service(host_name::HostNames(names));
@@ -159,7 +201,12 @@ fn kernel(_: &CommSettings) -> host_name::SetKernel {
     Box::new(|_| Err("no login helper".to_owned()))
 }
 
-fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Option<Announcing> {
+fn started(
+    settings: &CommSettings,
+    core: &crate::CommCore,
+    later: &Later,
+    names: &std::rc::Rc<std::cell::RefCell<host_name::Names>>,
+) -> Option<Announcing> {
     if !settings.mdns {
         return None;
     }
@@ -194,11 +241,18 @@ fn started(settings: &CommSettings, core: &crate::CommCore, later: &Later) -> Op
             port: peer.port(),
             state: settings.board_state.word(),
             security: security(&settings.config.security_view),
+            static_facts: settings.hello_facts.clone(),
         };
-        let word = clock.as_ref().and_then(Clock::word);
-        let told = parts.txt(word);
-        if let (Ok(_), Some(clock)) = (&told, clock) {
-            retell = Some(follow(parts, clock, word));
+        let initial = parts.dynamic(&core.topics, names, clock.as_ref());
+        let told = parts.txt(&initial);
+        if told.is_ok() {
+            retell = Some(follow(
+                parts,
+                core.topics.clone(),
+                names.clone(),
+                clock,
+                initial,
+            ));
         }
         match told {
             Ok(txt) => services.push(Service {

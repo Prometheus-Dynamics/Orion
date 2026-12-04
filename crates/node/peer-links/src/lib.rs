@@ -34,8 +34,8 @@ use tracing::{info, warn};
 const IDLE: Duration = Duration::from_secs(1);
 /// The first wait before connecting again.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
-/// The longest.
-const LAST_RETRY: Duration = Duration::from_secs(30);
+/// The longest wait before connecting again (failure rule: capped at 5 to 10 s).
+const LAST_RETRY: Duration = Duration::from_secs(10);
 
 /// What a helper heard.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +67,7 @@ struct Link {
     commands: Sender<Command>,
     bell: UnixDatagram,
     up: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -79,7 +80,9 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        // Not waited for: it may be in the middle of connecting.
+        // Mark stopped before ringing so a helper currently inside `dial()` exits quietly
+        // instead of emitting stale `Up`/`Down` events for a replaced link.
+        self.stopped.store(true, Ordering::Release);
         self.tell(Command::Stop);
     }
 }
@@ -167,6 +170,7 @@ impl PeerLinks {
         helper_bell.set_nonblocking(true)?;
         let (commands, waiting) = mpsc::channel();
         let up = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
         let helper = Helper {
             node: node.clone(),
             address: address.to_owned(),
@@ -177,6 +181,7 @@ impl PeerLinks {
             tell: self.tell.clone(),
             ringer: self.ringer.try_clone()?,
             up: up.clone(),
+            stopped: stopped.clone(),
         };
         std::thread::Builder::new()
             .name("orion-peer-link".into())
@@ -186,6 +191,7 @@ impl PeerLinks {
             commands,
             bell,
             up,
+            stopped,
         })
     }
 
@@ -225,6 +231,7 @@ struct Helper {
     tell: Sender<Heard>,
     ringer: UnixDatagram,
     up: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 /// Why a session ended.
@@ -254,11 +261,17 @@ impl Helper {
         let mut retry = FIRST_RETRY;
         let mut said = false;
         loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
             match self
                 .dialer
                 .dial(&self.node, &self.address, "sync", Roles::CLIENT)
             {
                 Ok(session) => {
+                    if self.stopped.load(Ordering::Acquire) {
+                        return;
+                    }
                     info!("connected to {} to sync with it", self.node);
                     retry = FIRST_RETRY;
                     said = false;
@@ -266,13 +279,18 @@ impl Helper {
                     self.heard(Heard::Up(self.node.clone()));
                     let ended = self.serve(session);
                     self.up.store(false, Ordering::Release);
-                    self.heard(Heard::Down(self.node.clone()));
+                    if !self.stopped.load(Ordering::Acquire) {
+                        self.heard(Heard::Down(self.node.clone()));
+                    }
                     match ended {
                         Ended::Stopped => return,
                         Ended::Lost(why) => warn!("the session to {} is gone: {why}", self.node),
                     }
                 }
                 Err(error) => {
+                    if self.stopped.load(Ordering::Acquire) {
+                        return;
+                    }
                     if !said {
                         warn!(
                             "{} cannot be reached at {} to sync: {error}",
@@ -282,7 +300,7 @@ impl Helper {
                     }
                 }
             }
-            if self.idle(retry) {
+            if self.idle(retry) || self.stopped.load(Ordering::Acquire) {
                 return;
             }
             retry = (retry * 2).min(LAST_RETRY);
@@ -290,7 +308,13 @@ impl Helper {
     }
 
     fn serve(&self, mut session: Session) -> Ended {
+        let poll_wait = (session.welcomed().heartbeat / 2)
+            .min(IDLE)
+            .max(Duration::from_millis(20));
         loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return Ended::Stopped;
+            }
             // Everything that came is handled before waiting again.
             loop {
                 match session.next(Duration::ZERO) {
@@ -328,7 +352,7 @@ impl Helper {
                 PollFd::new(&self.bell, PollFlags::IN),
                 PollFd::from_borrowed_fd(session.as_fd(), PollFlags::IN),
             ];
-            let _ = poll(&mut fds, Some(&timespec(IDLE)));
+            let _ = poll(&mut fds, Some(&timespec(poll_wait)));
         }
     }
 }

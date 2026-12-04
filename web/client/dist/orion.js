@@ -509,9 +509,16 @@ export class Orion {
         this.asked.set(seq, subscription);
         this.subscriptions.push(subscription);
         return new Promise((resolve, reject) => {
+            const fail = (error) => {
+                this.asked.delete(seq);
+                const at = this.subscriptions.indexOf(subscription);
+                if (at >= 0)
+                    this.subscriptions.splice(at, 1);
+                reject(error);
+            };
             // Answered by `Opened` or by `TopicState`; either says it was taken.
-            this.waiting.set(seq, { resolve: () => resolve(subscription), reject });
-            this.ceiling(reject, () => this.waiting.delete(seq));
+            this.waiting.set(seq, { resolve: () => resolve(subscription), reject: fail });
+            this.ceiling(fail, () => this.waiting.delete(seq));
         });
     }
     /** @internal */
@@ -604,6 +611,8 @@ export class Orion {
     }
     send(kind, payload) {
         this.seq = (this.seq + 1) & 0xffff;
+        if (this.seq === 0)
+            this.seq = 1;
         if (this.socket.readyState === WebSocket.OPEN) {
             this.socket.send(frame(kind, this.seq, payload));
         }
@@ -667,18 +676,27 @@ export class Orion {
             case 66 /* Kind.TopicOpened */: {
                 const seq = reader.uint();
                 const handle = reader.uint();
-                const subscription = this.asked.get(seq) ?? this.subscriptions.find((known) => known.handle === handle);
-                if (subscription !== undefined) {
+                const asked = this.asked.get(seq);
+                const primary = asked ?? this.subscriptions.find((known) => known.handle === handle);
+                if (primary !== undefined) {
                     this.asked.delete(seq);
-                    subscription.handle = handle;
                     // Then whether memory came with it and the ring's size, unused here; appended, the
                     // board's boot, which a board too old to say leaves 0.
                     reader.bool();
                     reader.big();
-                    subscription.boot = reader.rest > 0 ? reader.big() : 0n;
-                    subscription.declaration = this.declared;
+                    const boot = reader.rest > 0 ? reader.big() : 0n;
+                    const declaration = this.declared;
                     this.declared = null;
-                    this.status(subscription, Status.Live);
+                    for (const subscription of this.subscriptions) {
+                        if (subscription === primary ||
+                            subscription.handle === handle ||
+                            subscription.topic === primary.topic) {
+                            subscription.handle = handle;
+                            subscription.boot = boot;
+                            subscription.declaration = declaration;
+                            this.status(subscription, Status.Live);
+                        }
+                    }
                 }
                 this.answered(seq, new Reader(payload));
                 break;
@@ -690,11 +708,17 @@ export class Orion {
                 const seq = reader.uint();
                 const handle = reader.uint();
                 const status = reader.u8();
-                const subscription = this.asked.get(seq) ?? this.subscriptions.find((known) => known.handle === handle);
-                if (subscription !== undefined) {
+                const primary = this.asked.get(seq) ?? this.subscriptions.find((known) => known.handle === handle);
+                if (primary !== undefined) {
                     // A topic that waits has a handle already: the declaration follows under it.
-                    subscription.handle = handle;
-                    this.status(subscription, status);
+                    for (const subscription of this.subscriptions) {
+                        if (subscription === primary ||
+                            subscription.handle === handle ||
+                            subscription.topic === primary.topic) {
+                            subscription.handle = handle;
+                            this.status(subscription, status);
+                        }
+                    }
                 }
                 this.answered(seq, new Reader(payload));
                 break;

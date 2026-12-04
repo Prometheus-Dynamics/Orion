@@ -133,6 +133,9 @@ fn identity(fd: &OwnedFd) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+pub(crate) type RestoreWatches =
+    Box<dyn Fn(&crate::Topics) -> Result<(), orion_connect::ClientError>>;
+
 #[derive(Default)]
 pub(crate) struct State {
     publishers: Vec<Option<PublisherState>>,
@@ -142,6 +145,8 @@ pub(crate) struct State {
     /// The session's watches, once it has one: kept as `Any`, so that a program that never
     /// watches links none of their code.
     pub(crate) watches: Option<std::rc::Rc<dyn std::any::Any>>,
+    /// Restores active prefix watches on `Topics::restore`, installed on the first watch.
+    pub(crate) restore_watches: Option<RestoreWatches>,
     /// The declaration that came just before the ring it describes.
     declaration: Vec<u8>,
     /// What this program sleeps on: one doorbell for every topic it subscribes to.
@@ -252,6 +257,24 @@ impl State {
             .collect()
     }
 
+    /// Clears all per-session handles and transient state before `Topics::restore` begins,
+    /// so a partial restore failure cannot leave stale pre-reconnect handles active.
+    pub(crate) fn reset_for_restore(&mut self) {
+        self.declaration.clear();
+        self.answered = 0;
+        for publisher in self.publishers.iter_mut().flatten() {
+            if !publisher.withdrawn {
+                publisher.open = false;
+                publisher.bells.clear();
+                publisher.subscribers = 0;
+            }
+        }
+        for subscriber in self.subscribers.iter_mut().flatten() {
+            subscriber.handle = None;
+            subscriber.status = TopicStatus::Waiting;
+        }
+    }
+
     /// Marks a subscriber as subscribed again under `seq`, waiting for its answer.
     pub(crate) fn resubscribed(&mut self, index: usize, seq: u16) {
         if let Some(subscriber) = self.subscribers[index].as_mut() {
@@ -328,63 +351,93 @@ impl State {
             let _ = fd;
             return Ok(());
         }
-        let declaration = &self.declaration;
-        let Some(subscriber) = self
+        let declaration = self.declaration.clone();
+        // The broker keeps one subscription per session per topic (replacing `request_seq` if
+        // the session subscribed more than once), so match every subscriber handle for that
+        // topic and give each its own reader/mirror.
+        let matched_topic = self
             .subscribers
-            .iter_mut()
+            .iter()
             .flatten()
-            .find(|subscriber| subscriber.seq == opened.request_seq)
-        else {
+            .find(|subscriber| {
+                subscriber.seq == opened.request_seq || subscriber.handle == Some(opened.handle)
+            })
+            .map(|subscriber| subscriber.asked.topic.clone());
+        let Some(matched_topic) = matched_topic else {
             return Ok(());
         };
-        subscriber.handle = Some(opened.handle);
-        subscriber.status = TopicStatus::Live;
-        subscriber.declaration.clone_from(declaration);
-        subscriber.place.boot = opened.boot;
         #[cfg(target_os = "linux")]
         if let Some(fd) = fd {
-            subscriber.mirror = None;
-            // The same ring again, after the comm core came back: the reader the subscriber
-            // has is still on it, where it was. A new one would start at the newest sample
-            // and pass over what was published meanwhile.
             let which = identity(&fd);
-            if which.is_none() || which != subscriber.ring {
-                subscriber.ring = which;
-                let mut reader = shm_ring::Reader::attach(fd)
-                    .map_err(|error| from_ring("a subscriber's ring", level, error))?;
-                // History is the ring's own, picked and marked by the same rule the comm core
-                // uses for a subscriber across the network (`orion-backfill`). Nothing waits
-                // to be sent here, so no byte budget applies.
-                let back = subscriber.back_now();
-                subscriber.backfill = None;
-                if back.asked() {
-                    subscriber.backfill = orion_backfill::plan(
-                        &mut reader,
-                        &back.ask(),
-                        opened.boot,
-                        SampleTime::now(),
-                        usize::MAX,
-                    );
+            for subscriber in self.subscribers.iter_mut().flatten() {
+                let same = subscriber.seq == opened.request_seq
+                    || subscriber.handle == Some(opened.handle)
+                    || subscriber.asked.topic == matched_topic;
+                if !same {
+                    continue;
                 }
-                subscriber.arrived = Some(reader);
+                subscriber.handle = Some(opened.handle);
+                subscriber.status = TopicStatus::Live;
+                subscriber.declaration.clone_from(&declaration);
+                subscriber.place.boot = opened.boot;
+                subscriber.mirror = None;
+                // The same ring again, after the comm core came back: the reader the subscriber
+                // has is still on it, where it was. A new one would start at the newest sample
+                // and pass over what was published meanwhile.
+                if which.is_none() || which != subscriber.ring {
+                    let Some(ring_fd) = copy(&fd) else {
+                        continue;
+                    };
+                    subscriber.ring = which;
+                    let mut reader = shm_ring::Reader::attach(ring_fd)
+                        .map_err(|error| from_ring("a subscriber's ring", level, error))?;
+                    // History is the ring's own, picked and marked by the same rule the comm core
+                    // uses for a subscriber across the network (`orion-backfill`). Nothing waits
+                    // to be sent here, so no byte budget applies.
+                    let back = subscriber.back_now();
+                    subscriber.backfill = None;
+                    if back.asked() {
+                        subscriber.backfill = orion_backfill::plan(
+                            &mut reader,
+                            &back.ask(),
+                            opened.boot,
+                            SampleTime::now(),
+                            usize::MAX,
+                        );
+                    }
+                    subscriber.arrived = Some(reader);
+                }
             }
             return Ok(());
         }
         #[cfg(not(target_os = "linux"))]
         let _ = fd;
-        // No ring can be shared with this program: it keeps one of its own, shaped by the
-        // declaration, for the samples that arrive as messages.
+        // No ring can be shared with this program: each subscriber handle keeps a mirror ring
+        // of its own, shaped by the declaration, for the samples that arrive as messages.
         let declare =
-            Declare::decode(declaration).map_err(|_| ClientError::Protocol("a declaration"))?;
-        let (mirror, reader) = Mirror::create(&Spec {
+            Declare::decode(&declaration).map_err(|_| ClientError::Protocol("a declaration"))?;
+        let spec = Spec {
             fields: declare.fields.len() as u32,
             history: declare.history,
             max_payload: declare.max_payload,
             expiry_ms: declare.expiry_ms,
-        })
-        .map_err(|error| from_ring("a subscriber's ring of its own", level, error))?;
-        subscriber.arrived = Some(reader);
-        subscriber.mirror = Some(mirror);
+        };
+        for subscriber in self.subscribers.iter_mut().flatten() {
+            let same = subscriber.seq == opened.request_seq
+                || subscriber.handle == Some(opened.handle)
+                || subscriber.asked.topic == matched_topic;
+            if !same {
+                continue;
+            }
+            subscriber.handle = Some(opened.handle);
+            subscriber.status = TopicStatus::Live;
+            subscriber.declaration.clone_from(&declaration);
+            subscriber.place.boot = opened.boot;
+            let (mirror, reader) = Mirror::create(&spec)
+                .map_err(|error| from_ring("a subscriber's ring of its own", level, error))?;
+            subscriber.arrived = Some(reader);
+            subscriber.mirror = Some(mirror);
+        }
         Ok(())
     }
 

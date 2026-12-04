@@ -68,8 +68,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6783000
-CAPI_HOST=770000
+ORION_HOST=6797000
+CAPI_HOST=774000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
@@ -237,10 +237,17 @@ CAPI_HOST=770000
 #   aarch64 musl:   orion 5,693,904 (limit 5,699,000)
 #   armv7 musl:     orion 5,530,992 (limit 5,536,000)
 #   riscv64gc musl: orion 5,792,400 (limit 5,798,000)
+# Raised for network stability, reconnect recovery, and controller identity metadata (TCP keepalive
+# + TCP_USER_TIMEOUT on orion-tcp/ws/connect, fast dead-session cleanup, multi-subscriber & watch
+# reconnect restore, half-open TopicPeers idle timeout + discovery PeerResolver, hello.family/serial/
+# model/name signed facts and dynamic _orion._tcp TXT). orion-local-server is behind an opt-in
+# feature and adds 0 B to board binaries. Held under the 4,000-byte margin rule:
+#   x86_64 gnu:     orion 6,791,824 (limit 6,797,000); liborion_c.so 769,504 (limit 774,000)
+#   aarch64 musl:   orion 5,708,624 (limit 5,714,000)
 BOARDS=(
-    "aarch64-unknown-linux-musl     2783000          5699000   every     release"
-    "armv7-unknown-linux-musleabihf 2810000          5536000   release"
-    "riscv64gc-unknown-linux-musl   3040000          5798000   release"
+    "aarch64-unknown-linux-musl     2783000          5714000   every     release"
+    "armv7-unknown-linux-musleabihf 2810000          5550000   release"
+    "riscv64gc-unknown-linux-musl   3040000          5812000   release"
 )
 
 # judge <label> <size> <limit> <static> <how>: holds a size to its limit, and a board's file

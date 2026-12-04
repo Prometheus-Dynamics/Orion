@@ -7,7 +7,9 @@ use std::time::Duration;
 use orion_broker::{TopicId, Writing};
 use orion_msg_peers::{CLOCK_MONOTONIC, TimeReply, TimeRequest};
 use orion_msg_session::{Hello, Ping, Pong, Reject, RejectReason, Roles, Welcome};
-use orion_msg_topics::{Declare, Opened, Sample, Subscribe, TopicState, TopicStatus, Unsubscribe};
+use orion_msg_topics::{
+    Declare, Opened, Sample, SampleBatch, Subscribe, TopicState, TopicStatus, Unsubscribe,
+};
 use orion_server::{Connection, Error, FdSet, FrameRead, FrameWrite};
 use orion_tcp::{TcpRead, TcpWrite};
 use orion_types::{NodeName, SampleTime, TopicName, TopicRef};
@@ -214,7 +216,7 @@ async fn serve(
         .await?
         .ok_or_else(|| std::io::Error::other("closed before it said hello"))?;
     let view = frame::decode(&buf[..len]).map_err(|_| std::io::Error::other("not a frame"))?;
-    let heartbeat = match view.kind() {
+    let (heartbeat, idle) = match view.kind() {
         kind::WELCOME => {
             let welcome = Welcome::decode(view.payload())
                 .map_err(|_| std::io::Error::other("a welcome that does not decode"))?;
@@ -229,7 +231,12 @@ async fn serve(
                 warn!("the node at {node}'s address says it is {}", welcome.node);
                 return Err(std::io::Error::other("another node answered"));
             }
-            Duration::from_millis(u64::from(welcome.heartbeat_ms.max(100)))
+            let heartbeat = Duration::from_millis(u64::from(welcome.heartbeat_ms.max(100)));
+            let idle = match welcome.idle_ms {
+                0 => heartbeat * 3,
+                ms => Duration::from_millis(u64::from(ms)).max(heartbeat),
+            };
+            (heartbeat, idle)
         }
         kind::REJECT => {
             let why = Reject::decode(view.payload()).map(|reject| match reject.reason {
@@ -248,8 +255,10 @@ async fn serve(
     stats.borrow_mut().connected = true;
 
     // The writing half has its own task: reading a frame cannot be put down half way, so
-    // nothing else may wait in the task that reads.
+    // nothing else may wait in the task that reads. If writing fails, `writer_dead` wakes
+    // `carry` at once so a half-open socket never hangs waiting for a read.
     let (to_write, mut writing) = mpsc::unbounded_channel::<Out>();
+    let writer_dead = Rc::new(tokio::sync::Notify::new());
     {
         // Everything that is asked for is asked of this connection, and what is asked from
         // now on goes to it as it comes.
@@ -262,8 +271,10 @@ async fn serve(
     let _ = to_write.send(Out::Compare);
     let writer_session = session.clone();
     let writer_clock = shared.clone();
+    let notify_dead = writer_dead.clone();
+    let ping_every = (heartbeat / 2).max(Duration::from_millis(50));
     let _writer = Ending(tokio::task::spawn_local(async move {
-        let mut beat = tokio::time::interval(heartbeat);
+        let mut beat = tokio::time::interval(ping_every);
         let mut compare = tokio::time::interval(COMPARE);
         loop {
             let out = tokio::select! {
@@ -345,13 +356,22 @@ async fn serve(
                 }
             };
             if sent.is_err() {
+                notify_dead.notify_one();
                 return;
             }
         }
     }));
 
     carry(
-        shared, node, &mut read, &mut buf, &session, &to_write, stats,
+        shared,
+        node,
+        &mut read,
+        &mut buf,
+        &session,
+        &to_write,
+        &writer_dead,
+        idle,
+        stats,
     )
     .await
 }
@@ -366,7 +386,9 @@ enum Out {
 }
 
 /// Reads the connection until it ends: each frame is a declaration, a sample, or news of a
-/// topic.
+/// topic. Any silence past `idle` (no pong, no sample, no control frame) ends the link so it
+/// marks mirrors lost and reconnects.
+#[allow(clippy::too_many_arguments)]
 async fn carry(
     shared: &Rc<Shared>,
     node: &NodeName,
@@ -374,11 +396,30 @@ async fn carry(
     buf: &mut [u8],
     session: &Rc<RefCell<Session>>,
     to_write: &mpsc::UnboundedSender<Out>,
+    writer_dead: &tokio::sync::Notify,
+    idle: Duration,
     stats: &Rc<RefCell<LinkStats>>,
 ) -> std::io::Result<()> {
     let mut fds = FdSet::default();
     loop {
-        let Some(len) = read.recv(buf, &mut fds).await? else {
+        let received = tokio::select! {
+            res = tokio::time::timeout(idle, read.recv(buf, &mut fds)) => match res {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "peer link went silent past idle timeout",
+                    ));
+                }
+            },
+            () = writer_dead.notified() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "peer link writer ended",
+                ));
+            }
+        };
+        let Some(len) = received else {
             return Ok(());
         };
         let view = frame::decode(&buf[..len]).map_err(|_| std::io::Error::other("not a frame"))?;
@@ -390,6 +431,23 @@ async fn carry(
                 };
                 if write_sample(shared, session, &sample).is_ok() {
                     stats.borrow_mut().samples += 1;
+                }
+            }
+            kind::TOPIC_SAMPLE_BATCH => {
+                let Ok(batch) = SampleBatch::decode(payload) else {
+                    continue;
+                };
+                for item in batch.samples.iter().flatten() {
+                    let sample = Sample {
+                        handle: batch.handle,
+                        field: item.field,
+                        time: item.time,
+                        flags: item.flags,
+                        payload: item.payload,
+                    };
+                    if write_sample(shared, session, &sample).is_ok() {
+                        stats.borrow_mut().samples += 1;
+                    }
                 }
             }
             kind::TOPIC_DECLARE => {

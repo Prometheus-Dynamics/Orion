@@ -231,6 +231,33 @@ async fn scenario() {
     drop(core);
     sleep(Duration::from_millis(300)).await;
 
+    // Configured identity metadata (`hello.family`, `hello.serial`, `hello.model`, `hello.name`)
+    // is carried in `_orion._tcp`'s TXT record.
+    let dir = Scratch::new("announce-facts");
+    let with_facts = format!(
+        "{only}hello.family = controller\nhello.serial = CTRL-99\n\
+         hello.model = rev2\nhello.name = bench-cam\n"
+    );
+    let core = CommCore::start(settings(dir.path(), &with_facts))
+        .await
+        .expect("start");
+    claimed(&core, "cam").await;
+    let browse = answered(&question("_orion._tcp.local", PTR)).await;
+    let said = txt(&browse, "cam._orion._tcp.local");
+    for expected in [
+        "host=bench-cam",
+        "family=controller",
+        "serial=CTRL-99",
+        "model=rev2",
+    ] {
+        assert!(
+            said.iter().any(|entry| entry == expected),
+            "expected {expected:?} in {said:?}"
+        );
+    }
+    drop(core);
+    sleep(Duration::from_millis(300)).await;
+
     // Names and services the image declares: `camera.local` beside `cam.local`, and a web
     // page under the board's own name. A file others may write is skipped and said.
     let dir = Scratch::new("announce-declared");

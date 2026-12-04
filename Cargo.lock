@@ -1208,6 +1208,7 @@ dependencies = [
  "orion-executor",
  "orion-files",
  "orion-identity",
+ "orion-local-server",
  "orion-msg-peers",
  "orion-msg-session",
  "orion-msg-topics",
@@ -1486,6 +1487,7 @@ dependencies = [
  "orion-wire",
  "rustix",
  "shm-fdpass",
+ "socket2",
  "tokio",
 ]
 
@@ -1870,6 +1872,33 @@ dependencies = [
  "orion-types",
  "orion-wire",
  "rustix",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-local-server"
+version = "1.0.1-dev"
+dependencies = [
+ "orion",
+ "orion-backfill",
+ "orion-check",
+ "orion-config",
+ "orion-identity",
+ "orion-keys",
+ "orion-mdns",
+ "orion-msg-peers",
+ "orion-msg-session",
+ "orion-msg-topics",
+ "orion-nt4",
+ "orion-scratch",
+ "orion-server",
+ "orion-tcp",
+ "orion-types",
+ "orion-values",
+ "orion-wire",
+ "orion-ws",
+ "shm-ring",
  "tokio",
  "tracing",
 ]
@@ -2431,6 +2460,7 @@ dependencies = [
  "orion-wire",
  "rustix",
  "sha2",
+ "socket2",
  "tokio",
  "tracing",
  "x25519-dalek",

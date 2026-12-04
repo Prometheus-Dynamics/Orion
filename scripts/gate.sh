@@ -667,7 +667,7 @@ other_systems() {
   done
   timed "no_std groups build as their crates alone" \
     scripts/same-features.py "$CARGO_TARGET_DIR/same-features" --no-default-features "${targets[@]}" -- "${groups[@]}"
-  local clients=orion-connect,orion-topics,orion-records,orion-actions,orion-files,orion-executor,orion-provider,orion-ctl,orion-capi,orion-buffers,orion,orion-server,orion-tcp,orion-ws,orion-mdns,orion-discovery,orion-keys,orion-relay,orion-device-gateway,orion-nt4
+  local clients=orion-connect,orion-topics,orion-records,orion-actions,orion-files,orion-executor,orion-provider,orion-ctl,orion-capi,orion-buffers,orion,orion-server,orion-tcp,orion-ws,orion-mdns,orion-discovery,orion-keys,orion-relay,orion-device-gateway,orion-nt4,orion-local-server
   local items=() others=(x86_64-pc-windows-msvc x86_64-pc-windows-gnu x86_64-apple-darwin aarch64-apple-darwin)
   for target in "${targets[@]}"; do
     for group in "${groups[@]}"; do

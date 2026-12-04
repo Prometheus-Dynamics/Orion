@@ -1,0 +1,41 @@
+[package]
+name = "orion-local-server"
+description = "Cross-platform embeddable local Orion peer and NetworkTables 4 server for desktop applications."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: integration tests live in tests/local_server.rs.
+test = false
+
+[dependencies]
+orion-backfill = { path = "../../core/backfill" }
+orion-check = { path = "../../core/check" }
+orion-config = { path = "../../core/config" }
+orion-identity = { path = "../../core/identity" }
+orion-keys = { path = "../../comm/keys" }
+orion-mdns = { path = "../../comm/mdns" }
+orion-msg-peers = { path = "../../core/msg-peers" }
+orion-msg-session = { path = "../../core/msg-session" }
+orion-msg-topics = { path = "../../core/msg-topics" }
+orion-nt4 = { path = "../nt4", default-features = false, features = ["server"] }
+orion-server = { path = "../../comm/server" }
+orion-tcp = { path = "../../comm/tcp" }
+orion-types = { path = "../../core/types" }
+orion-values = { path = "../../core/values" }
+orion-wire = { path = "../../core/wire", features = ["std"] }
+orion-ws = { path = "../../comm/ws" }
+shm-ring = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+orion = { path = "../../client/orion", default-features = false, features = ["topics"] }
+orion-nt4 = { path = "../nt4" }
+orion-scratch = { path = "../../testing/scratch" }
+
+[lints]
+workspace = true

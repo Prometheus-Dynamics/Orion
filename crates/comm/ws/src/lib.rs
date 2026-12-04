@@ -305,9 +305,16 @@ async fn upgrade(
     choose: impl Fn(&[String]) -> Option<String>,
 ) -> io::Result<Option<WsSocket>> {
     stream.set_nodelay(true)?;
+    let sock = socket2::SockRef::from(&stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(2))
+        .with_interval(Duration::from_secs(1));
+    #[cfg(not(any(target_os = "windows", target_os = "openbsd", target_os = "redox")))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
     if options.send_buffer != 0 {
         // The kernel keeps twice what it is asked for, half of it for its own bookkeeping.
-        socket2::SockRef::from(&stream).set_send_buffer_size(options.send_buffer)?;
+        sock.set_send_buffer_size(options.send_buffer)?;
     }
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);

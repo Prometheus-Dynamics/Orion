@@ -71,6 +71,23 @@ pub struct OrionTxt<'a> {
     pub security: &'a str,
     /// `synced` or `unset`, when the board's time sync measures; changed as the clock does.
     pub clock: Option<&'a str>,
+    /// Current mDNS / system host name, when set separately from `node`.
+    pub host: Option<&'a str>,
+    /// Controller / board family metadata, when configured or published via `hello.family`.
+    pub family: Option<&'a str>,
+    /// Hardware serial metadata, when configured or published via `hello.serial`.
+    pub serial: Option<&'a str>,
+    /// Board model metadata, when configured or published via `hello.model`.
+    pub model: Option<&'a str>,
+}
+
+/// Truncates an optional TXT metadata value to at most `max` UTF-8 bytes.
+fn clip_txt(value: &str, max: usize) -> &str {
+    let mut end = value.len().min(max);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }
 
 /// `bytes` as lowercase hex.
@@ -95,6 +112,13 @@ pub fn orion_txt(txt: &OrionTxt<'_>) -> Result<Vec<Vec<u8>>, String> {
             txt.cluster.len()
         ));
     }
+    let optional = [
+        ("clock", txt.clock),
+        ("host", txt.host),
+        ("family", txt.family),
+        ("serial", txt.serial),
+        ("model", txt.model),
+    ];
     Ok([
         ("v", TXT_VERSION.to_owned()),
         ("id", txt.node.to_owned()),
@@ -108,7 +132,10 @@ pub fn orion_txt(txt: &OrionTxt<'_>) -> Result<Vec<Vec<u8>>, String> {
         ("security", txt.security.to_owned()),
     ]
     .into_iter()
-    .chain(txt.clock.map(|clock| ("clock", clock.to_owned())))
+    .chain(optional.into_iter().filter_map(|(key, value)| {
+        let value = value.map(str::trim).filter(|v| !v.is_empty())?;
+        Some((key, clip_txt(value, 64).to_owned()))
+    }))
     .map(|(key, value)| format!("{key}={value}").into_bytes())
     .collect())
 }

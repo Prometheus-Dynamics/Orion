@@ -561,3 +561,51 @@ fn a_program_on_the_socket_that_goes_quiet_is_kept_by_the_comm_core() {
         assert!(orion_hello::verify(&answer, &nonce).is_some());
     });
 }
+
+#[test]
+fn configured_hello_identity_facts_are_signed_in_identity() {
+    run(async {
+        let dir = temp("hello-facts");
+        let core = CommCore::start(settings(
+            &dir,
+            "hello.family = controller\nhello.serial = CTRL-42\nhello.model = rev2\nhello.name = Bench Node\n",
+        ))
+        .await
+        .expect("start");
+        let mut program = UnixConnection::connect(core.socket())
+            .await
+            .expect("connect");
+        let hello = Hello {
+            name: "inspector",
+            roles: Roles::CLIENT,
+            max_frame: 16 * 1024,
+            revision: orion_wire::INTERFACE_REVISION,
+            level: 0,
+        };
+        send(&mut program, &hello, 1).await;
+        expect(&mut program, kind::WELCOME).await;
+        let nonce = [7_u8; 16];
+        send(
+            &mut program,
+            &Identify {
+                nonce: Bytes(&nonce),
+            },
+            2,
+        )
+        .await;
+        let answer = expect(&mut program, kind::IDENTITY).await;
+        let verified = orion_hello::verify(&answer, &nonce).expect("valid signed identity");
+        let fact = |name: &str| {
+            verified.fields.iter().find_map(|field| {
+                let field = field.ok()?;
+                (field.name == name)
+                    .then(|| std::str::from_utf8(field.value.0).ok())
+                    .flatten()
+            })
+        };
+        assert_eq!(fact("family"), Some("controller"));
+        assert_eq!(fact("serial"), Some("CTRL-42"));
+        assert_eq!(fact("model"), Some("rev2"));
+        assert_eq!(fact("name"), Some("Bench Node"));
+    });
+}

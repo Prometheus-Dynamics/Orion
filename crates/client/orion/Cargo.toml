@@ -30,6 +30,8 @@ provider = ["topics", "records", "actions", "dep:orion-provider"]
 tokio = ["orion-connect/tokio"]
 # A shell on the board, over the session.
 shell = []
+# Cross-platform embeddable local Orion peer + NT4 server for desktop apps.
+local-server = ["dep:orion-local-server"]
 # Everything.
 full = ["buffers", "files", "workloads", "executor", "provider", "shell"]
 
@@ -40,6 +42,7 @@ orion-connect = { path = "../connect" }
 orion-executor = { path = "../executor", optional = true }
 orion-files = { path = "../files", optional = true }
 orion-identity = { path = "../../core/identity" }
+orion-local-server = { path = "../../gateways/local-server", optional = true }
 orion-msg-peers = { path = "../../core/msg-peers" }
 orion-msg-session = { path = "../../core/msg-session" }
 orion-msg-topics = { path = "../../core/msg-topics", optional = true }

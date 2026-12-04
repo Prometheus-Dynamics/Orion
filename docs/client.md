@@ -250,7 +250,9 @@ open a session to it (`orion+tcp://[fe80::2%eth0]:9200`). Over the network the z
 out: it names the board's interface, not this machine's. Nothing in it is proven; nothing connects. A board that
 announces nothing has no such file and is refused `not found`. To follow it, subscribe to
 `orion.boards` and read again when `changes` moves. `node().clock()` says whether the board's clock is set, `synced` or `unset`, so a tool can offer
-the time when it is not (`orion-ctl node time` says so). `enroll(public_key, name, enrollment_key)` asks the board to
+the time when it is not (`orion-ctl node time` says so); `node().family()`, `node().serial()`,
+`node().model()`, `node().display_name()`, and `node().fact(name)` read the board's signed
+identity metadata (`hello.family`, `hello.serial`, `hello.model`, `hello.name`). `enroll(public_key, name, enrollment_key)` asks the board to
 let an operator in: from root on the board for any key, at once; from the operator itself, on a
 session signed with that key, at once with the cluster's enrollment key (only a proof made from
 it is sent) and `Pending` until approved without. The answer (`node::Enrollment`) has the state,
@@ -269,6 +271,16 @@ gateway configuration ([`comm.md`](comm.md), "Changing the NT4 gateway live"), p
 `<state.dir>/nt4.conf` and applied without restarting the comm core. Setting or resetting needs
 `nt4.set` with security on (or root / `nt4.uids` on the board); reading needs no grant. A node
 below level 12 is not asked (`Error::Level`, `Feature::Nt4Config`).
+
+### Embedded local Orion + NT4 server (`local-server` feature)
+
+Desktop applications on Linux, Windows, and macOS can enable the optional `local-server` feature
+on `orion` (`orion::local_server::LocalServer`, backed by `orion-local-server`) to host an
+in-process Orion TCP/WebSocket peer (default `0.0.0.0:9200`) and NT4 server (default
+`0.0.0.0:5810`) without requiring a separate physical controller. `LocalServer` is `Send + Sync`,
+supports runtime `start_nt4`, `stop_nt4`, and `reconfigure_nt4` (as well as remote Orion wire
+`NT4_CONFIG_ASK` / `NT4_CONFIG_SET`), and exposes live `orion_clients()`, `nt4_clients()`,
+`orion_topics()`, `nt4_topics()`, and `status()` snapshots.
 
 **There is one way back.** A call that fails with an error for which `is_lost` is true means
 the connection broke or the comm core went quiet. `reconnect` connects again to the same

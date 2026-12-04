@@ -124,6 +124,12 @@ pub mod provider {
     };
 }
 
+/// Cross-platform embeddable local Orion peer and NetworkTables 4 (NT4) server.
+#[cfg(feature = "local-server")]
+pub mod local_server {
+    pub use orion_local_server::*;
+}
+
 /// Who a board is, and what time it has.
 pub mod heard;
 pub mod node;

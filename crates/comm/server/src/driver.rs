@@ -233,12 +233,33 @@ impl Comm {
                 tokio::task::yield_now().await;
             }
         }
-        // Let what is queued (a reject, a last answer) go out, within the write deadline.
-        self.core.borrow_mut().sessions.close(session);
+        // Let what is queued (a reject, a last answer) go out, within the write deadline, unless
+        // the transport is already broken or quiet (where waiting stalls freeing its topics/actions
+        // for a fast-reconnecting client).
+        let dead_transport = {
+            let mut core = self.core.borrow_mut();
+            let dead = core.sessions.entry(session).is_some_and(|entry| {
+                matches!(
+                    entry.why,
+                    Some(
+                        Dropped::ReadFailed(_)
+                            | Dropped::WriteFailed { .. }
+                            | Dropped::WriteStalled { .. }
+                            | Dropped::Quiet { .. }
+                    )
+                )
+            });
+            core.sessions.close(session);
+            dead
+        };
         self.say_dropped(session);
-        let flush = Duration::from_millis(u64::from(limits.write_ms));
-        if timeout(flush, &mut writer).await.is_err() {
+        if dead_transport {
             writer.abort();
+        } else {
+            let flush = Duration::from_millis(u64::from(limits.write_ms));
+            if timeout(flush, &mut writer).await.is_err() {
+                writer.abort();
+            }
         }
         self.core.borrow_mut().close(session);
     }

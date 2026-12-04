@@ -264,6 +264,24 @@ impl Gateway {
         self.server.taker()
     }
 
+    /// The underlying NT4 server's thread-safe host handle.
+    #[must_use]
+    pub fn host(&self) -> ServerHandle {
+        self.host.clone()
+    }
+
+    /// Connected NT4 clients.
+    #[must_use]
+    pub fn clients(&self) -> Vec<orion_nt4::ClientInfo> {
+        self.host.clients()
+    }
+
+    /// Published NT4 topics, sorted by name.
+    #[must_use]
+    pub fn topics(&self) -> Vec<orion_nt4::TopicSnapshot> {
+        self.host.topics()
+    }
+
     /// What has been counted.
     #[must_use]
     pub fn counters(&self) -> Counters {

@@ -31,6 +31,7 @@ rustix = { version = "1", default-features = false, features = ["std", "event", 
 # with its index. On Linux the kernel is asked, which costs the client nothing.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 if-addrs = { version = "0.15.0", default-features = false, features = ["link-local"] }
+socket2 = "0.6"
 
 # The tests that need a comm core run on Linux, where it is.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

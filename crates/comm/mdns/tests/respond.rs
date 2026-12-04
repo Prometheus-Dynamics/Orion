@@ -477,6 +477,10 @@ fn txt<'a>(cluster: &'a str, node: &'a str, key: &'a [u8; 32]) -> OrionTxt<'a> {
         state: "flasher",
         security: "damaged",
         clock: Some("synced"),
+        host: None,
+        family: None,
+        serial: None,
+        model: None,
     }
 }
 

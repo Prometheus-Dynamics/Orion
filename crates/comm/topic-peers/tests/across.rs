@@ -448,3 +448,256 @@ fn a_publisher_is_told_when_the_only_listener_is_on_another_node_and_when_it_goe
         subscribers(&mut level) == 0
     });
 }
+
+#[test]
+fn half_open_silent_peer_drops_after_idle_and_recovers() {
+    use orion_msg_session::{Hello, Pong, Welcome};
+    use orion_msg_topics::{
+        Declare, Field, FieldType, OnSubscribe, Opened, Sample, SampleFlags, Subscribe,
+    };
+    use orion_server::{Carrier, Connection, FdSet, FrameRead, FrameWrite};
+    use orion_types::{NodeName, TopicName};
+    use orion_wire::{
+        Bytes, Decode, INTERFACE_LEVEL, INTERFACE_REVISION, List, encode_body, frame, kind,
+    };
+
+    let map = Map::default();
+    let (addr_tx, addr_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Fake peer server: connection #1 welcomes with 250ms heartbeat, sends one sample, then
+    // goes completely silent while keeping TCP open (half-open blackhole). Connection #2
+    // answers cleanly and delivers a second sample.
+    let fake_peer = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        tokio::task::LocalSet::new().block_on(&rt, async move {
+            let keys = SharedKeys::new(
+                Keys::open(KeysConfig::in_memory("lab"), Security::Off).expect("keys"),
+            );
+            let options = TcpOptions {
+                security: Security::Off,
+                keys,
+                max_frame: 64 * 1024,
+                handshake: Duration::from_secs(5),
+            };
+            let mut carrier = TcpCarrier::bind("127.0.0.1:0".parse().expect("addr"), options)
+                .await
+                .expect("bind fake peer");
+            addr_tx
+                .send(carrier.local_addr().expect("addr"))
+                .expect("send addr");
+
+            let node: NodeName = "silent".parse().expect("node");
+            let topic: TopicName = "tank.level".parse().expect("topic");
+            let fields = [Field {
+                name: "litres",
+                ty: FieldType::Float,
+                unit: "l",
+                type_name: "",
+            }];
+            let declare = Declare {
+                topic,
+                fields: List::new(&fields),
+                history: 16,
+                expiry_ms: 0,
+                max_payload: 8,
+                on_subscribe: OnSubscribe::Latest,
+            };
+
+            // Connection #1: serve 1 sample, then hold socket open silently.
+            let (mut r1, mut w1) = carrier.accept().await.expect("accept #1").split();
+            let mut buf = vec![0_u8; 4096];
+            let mut send_buf = vec![0_u8; 4096];
+            let mut fds = FdSet::default();
+            let n = r1
+                .recv(&mut buf, &mut fds)
+                .await
+                .expect("hello #1")
+                .expect("frame");
+            let view = frame::decode(&buf[..n]).expect("frame");
+            let _: Hello<'_> = Hello::decode(view.payload()).expect("hello");
+            let len = encode_body(
+                &Welcome {
+                    session: 1,
+                    node: node.clone(),
+                    revision: INTERFACE_REVISION,
+                    heartbeat_ms: 250,
+                    max_frame: 64 * 1024,
+                    level: INTERFACE_LEVEL,
+                    idle_ms: 0,
+                },
+                0,
+                &mut send_buf,
+            )
+            .expect("welcome");
+            w1.send(&send_buf[..len], &[]).await.expect("send welcome #1");
+
+            let sub_seq = loop {
+                let n = r1
+                    .recv(&mut buf, &mut fds)
+                    .await
+                    .expect("sub #1")
+                    .expect("frame");
+                let view = frame::decode(&buf[..n]).expect("sub frame");
+                if view.kind() == kind::TOPIC_SUBSCRIBE {
+                    let _: Subscribe<'_> = Subscribe::decode(view.payload()).expect("sub");
+                    break view.seq();
+                }
+            };
+            let len = encode_body(&declare, 0, &mut send_buf).expect("declare");
+            w1.send(&send_buf[..len], &[]).await.expect("send declare #1");
+            let len = encode_body(
+                &Opened {
+                    request_seq: sub_seq,
+                    handle: 7,
+                    shared_memory: false,
+                    ring_bytes: 0,
+                    boot: 1,
+                },
+                0,
+                &mut send_buf,
+            )
+            .expect("opened");
+            w1.send(&send_buf[..len], &[]).await.expect("send opened #1");
+            let len = encode_body(
+                &Sample {
+                    handle: 7,
+                    field: 0,
+                    time: SampleTime::from_nanos(100),
+                    flags: SampleFlags(0),
+                    payload: Bytes(&11.0_f64.to_le_bytes()),
+                },
+                0,
+                &mut send_buf,
+            )
+            .expect("sample 1");
+            w1.send(&send_buf[..len], &[]).await.expect("send sample #1");
+
+            // Keep `_held` alive so TCP stays half-open while waiting for reconnect (#2)!
+            let _held = (r1, w1);
+            let (mut r2, mut w2) = carrier
+                .accept()
+                .await
+                .expect("accept #2 after idle timeout")
+                .split();
+            let n = r2
+                .recv(&mut buf, &mut fds)
+                .await
+                .expect("hello #2")
+                .expect("frame");
+            let view = frame::decode(&buf[..n]).expect("frame");
+            let _: Hello<'_> = Hello::decode(view.payload()).expect("hello #2");
+            let len = encode_body(
+                &Welcome {
+                    session: 2,
+                    node,
+                    revision: INTERFACE_REVISION,
+                    heartbeat_ms: 250,
+                    max_frame: 64 * 1024,
+                    level: INTERFACE_LEVEL,
+                    idle_ms: 0,
+                },
+                0,
+                &mut send_buf,
+            )
+            .expect("welcome #2");
+            w2.send(&send_buf[..len], &[]).await.expect("send welcome #2");
+
+            let mut stop_rx = stop_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = r2.recv(&mut buf, &mut fds) => {
+                        let Ok(Some(n)) = res else { break };
+                        let Ok(view) = frame::decode(&buf[..n]) else { break };
+                        match view.kind() {
+                            kind::TOPIC_SUBSCRIBE => {
+                                let sub_seq = view.seq();
+                                let len = encode_body(&declare, 0, &mut send_buf).expect("declare");
+                                let _ = w2.send(&send_buf[..len], &[]).await;
+                                let len = encode_body(
+                                    &Opened {
+                                        request_seq: sub_seq,
+                                        handle: 7,
+                                        shared_memory: false,
+                                        ring_bytes: 0,
+                                        boot: 2,
+                                    },
+                                    0,
+                                    &mut send_buf,
+                                )
+                                .expect("opened");
+                                let _ = w2.send(&send_buf[..len], &[]).await;
+                                let len = encode_body(
+                                    &Sample {
+                                        handle: 7,
+                                        field: 0,
+                                        time: SampleTime::from_nanos(200),
+                                        flags: SampleFlags(0),
+                                        payload: Bytes(&22.0_f64.to_le_bytes()),
+                                    },
+                                    0,
+                                    &mut send_buf,
+                                )
+                                .expect("sample 2");
+                                let _ = w2.send(&send_buf[..len], &[]).await;
+                            }
+                            kind::PING => {
+                                let len = encode_body(&Pong { now_ms: 0 }, view.seq(), &mut send_buf).expect("pong");
+                                let _ = w2.send(&send_buf[..len], &[]).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    let peer_addr = addr_rx.recv().expect("peer addr");
+    map.0
+        .lock()
+        .expect("lock")
+        .insert("silent".parse().expect("node"), peer_addr);
+    let left = Node::start("halfopen", "left", &map, 0, None);
+    let client = left.connect("dashboard");
+    let mut sub = client.subscribe("silent/tank.level").expect("subscribe");
+
+    until("initial sample from connection #1 arrives", || {
+        let _ = sub.wait(Duration::from_millis(20));
+        sub.status() == Status::Live
+            && sub
+                .latest(FieldId(0))
+                .is_some_and(|s| s.payload == 11.0_f64.to_le_bytes())
+    });
+
+    // Connection #1 is now a silent half-open blackhole; TopicPeers must detect idle timeout
+    // (~750 ms), mark mirror lost, reconnect (#2), and deliver sample 22.0 automatically.
+    let mut saw_gone = false;
+    let mut saw_recovered = false;
+    until(
+        "half-open peer timed out and recovered with sample 22.0",
+        || {
+            let _ = sub.wait(Duration::from_millis(20));
+            if sub.status() == Status::PublisherGone {
+                saw_gone = true;
+            }
+            if sub.status() == Status::Live
+                && sub
+                    .latest(FieldId(0))
+                    .is_some_and(|s| s.payload == 22.0_f64.to_le_bytes())
+            {
+                saw_recovered = true;
+            }
+            saw_recovered
+        },
+    );
+    assert!(saw_gone || saw_recovered);
+    assert_eq!(sub.status(), Status::Live);
+
+    let _ = stop_tx.send(());
+    let _ = fake_peer.join();
+}

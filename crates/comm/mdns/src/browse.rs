@@ -229,8 +229,15 @@ impl Browser {
                 let changed = self.keep(&record.name, false, now).is_some_and(|kept| {
                     let changed = kept.at != new;
                     if changed {
-                        // Another host: the addresses were the other's.
-                        kept.addresses.clear();
+                        // Only clear addresses if the target host actually changed; a port
+                        // change on the same host keeps its known addresses.
+                        let same_host = kept
+                            .at
+                            .as_ref()
+                            .is_some_and(|(old_host, _)| old_host == target);
+                        if !same_host {
+                            kept.addresses.clear();
+                        }
                         kept.at = new;
                     }
                     changed
@@ -351,7 +358,11 @@ impl Browser {
             self.changes += 1;
         }
         for kept in &mut self.kept {
+            let before = kept.addresses.len();
             kept.addresses.retain(|(_, _, heard)| *heard + KEEP > now);
+            if kept.addresses.len() != before {
+                self.changes += 1;
+            }
         }
         let due: Vec<u32> = self
             .asks

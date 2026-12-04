@@ -466,8 +466,10 @@ a ring and reads it. The ring is a local copy, and `orion-topic-peers` fills it.
   smaller than half the round trip, or than a fifth of a millisecond, is not one the
   comparison can see, and times are left as they are: that is the case for boards kept
   together by time sync.
-- **A link that breaks** tells the subscribers here that the publisher is gone and keeps
-  their rings, then tries again every 200 ms for as long as someone asks. When it is back and
+- **A link that breaks** (including half-open silence past the negotiated idle timeout) tells the
+  subscribers here that the publisher is gone and keeps their rings, then tries again every 200 ms
+  for as long as someone asks. Peer addresses are resolved from static `peer.nodes` entries as well
+  as live discovered enrolled peers. When it is back and
   the declaration is the same, they are told the topic is live again and go on in the ring
   they have. The same happens when only the publisher on the other node goes and comes back.
 - **What is sent, and what is dropped for a slow link**, is the other node's outbound part's

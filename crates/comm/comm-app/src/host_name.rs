@@ -189,6 +189,21 @@ impl Names {
         Ok(())
     }
 
+    /// The host name explicitly set via `HostNameSet`, if any.
+    pub(crate) fn set_name(&self) -> Option<String> {
+        self.set.clone()
+    }
+
+    /// Attaches the mDNS responder handle once it starts, applying any persisted host name.
+    pub(crate) fn attach_named(&mut self, named: Named) {
+        self.named = Some(named);
+        if let Some(set) = &self.set
+            && let Some(named) = &self.named
+        {
+            named.rename(set.clone(), Some(self.default.clone()));
+        }
+    }
+
     /// The line `orion/state` says.
     pub(crate) fn line(&self) -> String {
         let said = if self.said.is_empty() {

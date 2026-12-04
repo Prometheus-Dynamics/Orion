@@ -43,6 +43,10 @@ pub(crate) struct Inner {
     /// Whether [`Client::node_key`] waits for the node's answer to Identify, and the answer.
     pub(crate) asking: Cell<bool>,
     pub(crate) identity: RefCell<Option<Vec<u8>>>,
+    /// Reconnect generation last observed: when `session.reconnects()` moves on, stale
+    /// pre-reconnect refusals and cached identity payloads are cleared so they cannot collide
+    /// with the new session's reset sequence numbers.
+    last_reconnects: Cell<u64>,
     /// Whether a handler added for kinds another has was warned of.
     warned: Cell<bool>,
 }
@@ -64,6 +68,7 @@ impl Client {
     /// Shares `session`.
     #[must_use]
     pub fn new(session: Session) -> Self {
+        let last_reconnects = session.reconnects();
         Self(Rc::new(Inner {
             session: RefCell::new(session),
             handlers: RefCell::new(Vec::new()),
@@ -71,8 +76,19 @@ impl Client {
             next_refusal: Cell::new(0),
             asking: Cell::new(false),
             identity: RefCell::new(None),
+            last_reconnects: Cell::new(last_reconnects),
             warned: Cell::new(false),
         }))
+    }
+
+    /// Drops transient per-session state (unconsumed refusals, in-flight identity payload)
+    /// whenever the underlying session has reconnected and reset its sequence numbers.
+    fn sync_reconnect(&self, reconnects: u64) {
+        if self.0.last_reconnects.replace(reconnects) != reconnects {
+            self.0.refusals.borrow_mut().fill_with(|| None);
+            self.0.next_refusal.set(0);
+            self.0.identity.borrow_mut().take();
+        }
     }
 
     /// Registers the part that owns some kinds of frame. Not from inside a handler.
@@ -237,7 +253,12 @@ impl Client {
 
     /// Does something with the session itself. Not from inside a handler.
     pub fn session<R>(&self, with: impl FnOnce(&mut Session) -> R) -> R {
-        with(&mut self.0.session.borrow_mut())
+        let mut session = self.0.session.borrow_mut();
+        let out = with(&mut session);
+        let reconnects = session.reconnects();
+        drop(session);
+        self.sync_reconnect(reconnects);
+        out
     }
 }
 

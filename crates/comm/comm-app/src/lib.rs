@@ -253,9 +253,12 @@ impl CommCore {
         } else {
             comm.add_service(orion_shell::ShellOff);
         }
-        let hello = Hello::new(node.clone(), keys.clone(), Some(topics.clone()))
+        let mut hello = Hello::new(node.clone(), keys.clone(), Some(topics.clone()))
             .with_security(&settings.config.security_view)
             .with_unread(&settings.unread);
+        for (fact_name, fact_value) in &settings.hello_facts {
+            hello = hello.with_fact(fact_name.clone(), fact_value.clone());
+        }
         #[cfg(feature = "time")]
         let hello = hello.with_clock(move || clock.as_ref().and_then(orion_time::TimeView::word));
         comm.add_service(hello.in_state(settings.board_state.clone()));
@@ -300,6 +303,12 @@ impl CommCore {
             max_frame: settings.limits.max_frame,
             handshake: Duration::from_millis(u64::from(settings.limits.hello_ms)),
         };
+        // Discovered enrolled peers, shared between `discovery` and `topic-peers` so remote
+        // topic subscriptions resolve discovered peers automatically without static `peer.nodes`.
+        #[cfg(all(feature = "topic-peers", feature = "discovery"))]
+        let discovered_peers: Rc<
+            RefCell<std::collections::BTreeMap<orion_types::NodeName, Vec<SocketAddr>>>,
+        > = Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         // Other nodes' topics, for programs here that ask for them.
         #[cfg(feature = "topic-peers")]
         let topic_peers = {
@@ -308,7 +317,15 @@ impl CommCore {
             let table = orion_topic_peers::Table::new(settings.peer_nodes.clone(), move |node| {
                 pinned.lock().peer_key(node).copied()
             });
-            orion_topic_peers::TopicPeers::start(&comm, &topics, tcp_options.clone(), table)
+            #[cfg(feature = "discovery")]
+            let resolver = PeerResolver {
+                table,
+                discovered: discovered_peers.clone(),
+                keys: keys.clone(),
+            };
+            #[cfg(not(feature = "discovery"))]
+            let resolver = table;
+            orion_topic_peers::TopicPeers::start(&comm, &topics, tcp_options.clone(), resolver)
         };
         // The network way in.
         #[cfg(feature = "tcp")]
@@ -531,11 +548,21 @@ impl CommCore {
                 let started = orion_discovery::Discovery::start(
                     config,
                     discovery_backend(&settings)?,
-                    |event| match event {
+                    move |event| match event {
                         orion_discovery::PeerEvent::Present(peer) => {
                             info!(node = %peer.node, addrs = ?peer.addrs, "peer present");
+                            #[cfg(feature = "topic-peers")]
+                            {
+                                discovered_peers.borrow_mut().insert(peer.node, peer.addrs);
+                            }
                         }
-                        orion_discovery::PeerEvent::Gone(node) => info!(%node, "peer gone"),
+                        orion_discovery::PeerEvent::Gone(node) => {
+                            info!(%node, "peer gone");
+                            #[cfg(feature = "topic-peers")]
+                            {
+                                discovered_peers.borrow_mut().remove(&node);
+                            }
+                        }
                     },
                 );
                 Some(started.map_err(|error| failed("discovery", error))?)
@@ -578,6 +605,27 @@ impl CommCore {
         last_good::write(&settings);
         info!(node = %node, security = ?security, "comm core started: {}", core.summary());
         Ok(core)
+    }
+}
+
+#[cfg(all(feature = "topic-peers", feature = "discovery"))]
+struct PeerResolver {
+    table: orion_topic_peers::Table,
+    discovered: Rc<RefCell<std::collections::BTreeMap<orion_types::NodeName, Vec<SocketAddr>>>>,
+    keys: SharedKeys,
+}
+
+#[cfg(all(feature = "topic-peers", feature = "discovery"))]
+impl orion_topic_peers::Resolve for PeerResolver {
+    fn reach(&self, node: &orion_types::NodeName) -> Option<orion_topic_peers::Reach> {
+        if let Some(reach) = self.table.reach(node) {
+            return Some(reach);
+        }
+        let addr = *self.discovered.borrow().get(node)?.first()?;
+        Some(orion_topic_peers::Reach {
+            addr,
+            key: self.keys.lock().peer_key(node).copied(),
+        })
     }
 }
 

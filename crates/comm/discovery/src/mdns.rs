@@ -169,6 +169,9 @@ impl DiscoveryBackend for MdnsDiscoveryBackend {
                         Err(mdns_sd::RecvTimeoutError::Disconnected) => break,
                     }
                     if last_browse.elapsed() >= refresh {
+                        // Stop the previous browse before restarting so `mdns-sd` does not
+                        // accumulate leaked browse subscriptions across refresh cycles.
+                        let _ = browse_daemon.stop_browse(SERVICE_TYPE);
                         // Restarting the browse re-reports cached instances and re-queries.
                         match browse_daemon.browse(SERVICE_TYPE) {
                             Ok(next) => receiver = next,

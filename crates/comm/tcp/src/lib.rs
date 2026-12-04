@@ -240,14 +240,41 @@ impl Connection for TcpConnection {
     }
 }
 
+/// Keepalive probes start after this much silence and repeat this often so a silently vanished
+/// peer (unplugged cable, lost Wi-Fi) is detected within seconds instead of minutes.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(2);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+/// Unanswered keepalive probes before the kernel drops the connection.
+#[cfg(not(any(target_os = "windows", target_os = "openbsd", target_os = "redox")))]
+const KEEPALIVE_PROBES: u32 = 3;
+/// Unacknowledged write timeout on Linux (bounds half-open writes without falsely resetting
+/// heavily throttled links).
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+const USER_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn tune(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let socket = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(not(any(target_os = "windows", target_os = "openbsd", target_os = "redox")))]
+    let keepalive = keepalive.with_retries(KEEPALIVE_PROBES);
+    let _ = socket.set_tcp_keepalive(&keepalive);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+    let _ = socket.set_tcp_user_timeout(Some(USER_TIMEOUT));
+}
+
 fn connection(
     stream: TcpStream,
     seals: Option<(Seal, Seal)>,
     principal: Principal,
     peer_key: Option<[u8; 32]>,
 ) -> io::Result<TcpConnection> {
-    // Requests and wake-ups are small and should not wait to be batched.
+    // Requests and wake-ups are small and should not wait to be batched; keepalive detects
+    // half-open TCP drops promptly.
     stream.set_nodelay(true)?;
+    tune(&stream);
     let peer_addr = stream.peer_addr()?;
     let (read, write) = stream.into_split();
     let (reading, writing) = match seals {
