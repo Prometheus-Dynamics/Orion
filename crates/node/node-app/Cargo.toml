@@ -37,6 +37,7 @@ orion-msg-topics = { path = "../../core/msg-topics" }
 orion-msg-workloads = { path = "../../core/msg-workloads" }
 orion-peer-links = { path = "../peer-links" }
 orion-persist = { path = "../persist" }
+orion-record-service = { path = "../record-service" }
 orion-reply = { path = "../reply" }
 orion-resources = { path = "../resources" }
 shm-ring = { workspace = true }

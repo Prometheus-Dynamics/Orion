@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "orion-link-serial"
-description = "Links over byte streams: a serial port carrying the one wire, COBS framed, reopened forever."
+description = "Links over byte streams: a serial port carrying the one wire, COBS framed, reopened forever, on Linux, macOS and Windows."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -26,11 +26,19 @@ orion-server = { path = "../server" }
 orion-supervise = { path = "../../core/supervise" }
 orion-types = { path = "../../core/types" }
 orion-wire = { path = "../../core/wire", features = ["std"] }
-rustix = { version = "1", default-features = false, features = ["std", "termios", "fs"] }
 tokio = { workspace = true, features = ["net", "time", "sync", "rt"] }
 tracing.workspace = true
 
-[dev-dependencies]
+# A serial port is a terminal on Unix.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "termios", "fs"] }
+
+# And a COM port on Windows, opened through the serial-port crate, which needs no `unsafe` here.
+[target.'cfg(windows)'.dependencies]
+serialport = { version = "=4.10.1", default-features = false }
+
+# The tests drive pseudo-terminals, and measure, on Linux.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 orion-measure = { path = "../../core/measure", features = ["alloc-counter", "sched"] }
 orion-scratch = { path = "../../testing/scratch" }
 orion-wire = { path = "../../core/wire" }

@@ -1127,7 +1127,10 @@ hello like any client, with the role `device`, and the server knows it as the de
 the link.
 
 A serial link is written `name=path@baud` (`uart0=/dev/ttyAMA0@115200`): 8 data bits, no parity,
-one stop bit, no flow control.
+one stop bit, no flow control. Opening a port raises DTR. The link builds on Linux, macOS and
+Windows: on Unix the port is a tty the async runtime waits on; on Windows, which gives a serial
+port nothing to wait on, a thread sits in each blocking call and hands bytes across through a
+fixed ring each way (`ThreadedStream`).
 
 **A tool with a key signs its session** (`crates/core/msg-session`, `link_sign`). The far end of
 a link is the link's device unless it proves a key. A tool that holds one starts with the
@@ -1208,6 +1211,36 @@ A client finds it, reads it and drives it like any other resource.
   restarting) is written again a second later, until it is.
 - Devices may register actions, answer runs and take files: the relay's routes for those admit
   devices as well as programs on the board.
+
+### Devices on a computer's USB ports
+
+A desktop app that embeds the local server (`orion-local-server`, feature `devices`, with
+`LocalServerConfig::devices` set) finds microcontrollers on the computer's USB serial ports by
+itself: no setup, no command, no list of products (`orion-serial-ports`). Every USB CDC-ACM port
+is a candidate: on Linux a tty whose driver is `cdc_acm`, on macOS `/dev/cu.usbmodem*`, on
+Windows a USB COM port. That covers a chip's built-in USB serial/JTAG port and a firmware's own
+CDC-ACM port alike.
+
+- **Found by what it answers.** A candidate no other program has open is opened and listened
+  to, read only, for 3 seconds (the window starts again with each whole frame). A device says
+  hello first, so nothing is written to a port until it has: a port that says a hello with the
+  role `device` becomes that device's link, served like any other, and its device is a resource
+  as above, named after its hello. A port that says nothing of the kind is closed and left
+  alone (`LeftAlone`, saying why), not opened again until it is unplugged.
+- **Unplugged and plugged in again.** Ports are listed again every second. A port that left
+  the list, or changed, has its session closed and is forgotten: the device's resource is
+  `Lost`. Plugged in again, under whatever name the computer gives it, it is listened to anew
+  and its resource is `Ready` again.
+- **One device, one port.** A second port whose device says a name already served waits
+  (`Waiting`, naming it) and is tried again every 5 seconds: a resource is one device. A
+  firmware gives each board its own hello name (at most 48 bytes).
+- **Let go on request.** `LocalServer::release_port` closes a port and leaves it alone, for a
+  flasher or a console; `listen_again` takes it back. `device_ports()` says each port's state.
+- A port another program has open, or that does not open, waits (`Waiting`, saying why) and is
+  tried again every 5 seconds; a device link never gives up while its port is listed. A port
+  left alone and then given a device's firmware without being unplugged (a chip's built-in port
+  can stay through a reset) is taken back with `listen_again`: a flasher releases the port
+  first and asks for it back after.
 
 ## Discovery
 

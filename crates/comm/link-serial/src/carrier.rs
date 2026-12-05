@@ -4,13 +4,12 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use orion_keys::SharedKeys;
 use orion_net_handshake::Seal;
-use orion_server::{Carrier, Connection, FdSet, FrameRead, FrameWrite, Principal, Roles};
+use orion_server::{Carrier, Connection, FdSet, FrameRead, FrameWrite, OwnedFd, Principal, Roles};
 use orion_supervise::{Decision, Path, Report, Status, Supervisor};
 use orion_types::DeviceName;
 use orion_wire::{StreamDecoder, StreamEncoder};

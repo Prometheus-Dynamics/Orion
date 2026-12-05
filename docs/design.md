@@ -247,7 +247,7 @@ independent sample for a slow reader.
 | Another board | `orion+tcp` into a local copy of the ring |
 | Control programs | NT4 gateway: topics to NT4 and back, server or client. A topic reader in the comm core. Name mappings come from the product |
 | Tools | The same client, locally, over the network or over USB |
-| A desktop app | `orion-local-server` in the app's process: boards and NT4 tools connect to the workstation as they would to a controller, and the app changes the NT4 mappings while it runs |
+| A desktop app | `orion-local-server` in the app's process: boards and NT4 tools connect to the workstation as they would to a controller, and the app changes the NT4 mappings while it runs. A microcontroller plugged into its USB is found by its hello and is a resource like any board's (feature `devices`) |
 
 The NT4 gateway's settings (the server, the names, the period, what is published and accepted)
 can be changed over a session while the comm core runs, are kept across a restart, and can be

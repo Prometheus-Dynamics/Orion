@@ -1,0 +1,42 @@
+[package]
+autotests = false
+name = "orion-serial-ports"
+description = "Finds the USB serial ports a device speaks the wire on, by what each answers, and serves each as a link: Linux, macOS and Windows."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+orion-link-serial = { path = "../link-serial" }
+orion-msg-session = { path = "../../core/msg-session" }
+orion-server = { path = "../server" }
+orion-types = { path = "../../core/types" }
+orion-wire = { path = "../../core/wire", features = ["std"] }
+tokio = { workspace = true, features = ["rt", "time", "macros"] }
+tracing.workspace = true
+
+# macOS and Windows list their ports through the serial-port crate; Linux reads sysfs.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+serialport = { version = "=4.10.1", default-features = false }
+
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+
+# The tests drive pseudo-terminals, on Linux.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+orion-msg-session = { path = "../../core/msg-session" }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "termios"] }
+tokio = { workspace = true, features = ["rt", "time", "macros", "net"] }
+
+[[example]]
+name = "ports"
+
+# The integration tests, in one binary (tests/all.rs).
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

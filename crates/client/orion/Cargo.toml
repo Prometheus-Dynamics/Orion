@@ -32,6 +32,8 @@ tokio = ["orion-connect/tokio"]
 shell = []
 # Cross-platform embeddable local Orion peer + NT4 server for desktop apps.
 local-server = ["dep:orion-local-server"]
+# The local server finds microcontrollers on the computer's USB serial ports by their hello.
+local-server-devices = ["local-server", "orion-local-server/devices"]
 # Everything.
 full = ["buffers", "files", "workloads", "executor", "provider", "shell"]
 

@@ -13,19 +13,27 @@
 //! session, no timer, no allocation.
 //!
 //! [`StreamCarrier`] is the carrier, over anything that implements [`Open`]. [`Serial`] opens a
-//! serial port.
+//! serial port: a terminal on Linux and macOS, a COM port on Windows. [`ThreadedStream`] makes
+//! a stream of anything that reads and writes by blocking.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
-#![cfg(target_os = "linux")]
 
 mod carrier;
+#[cfg_attr(unix, path = "port_unix.rs")]
+#[cfg_attr(windows, path = "port_windows.rs")]
+#[cfg(any(unix, windows))]
+mod port;
 #[cfg(feature = "sealed")]
 pub mod sealed;
+#[cfg(any(unix, windows))]
 mod serial;
 mod signed;
+mod threaded;
 
 pub use carrier::{
     ByteStream, LinkStats, MAX_FRAME, Open, StreamCarrier, StreamConnection, StreamRead,
     StreamWrite,
 };
+#[cfg(any(unix, windows))]
 pub use serial::{Serial, SerialLink, SerialPort};
+pub use threaded::ThreadedStream;

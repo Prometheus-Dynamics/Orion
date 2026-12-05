@@ -282,6 +282,16 @@ supports runtime `start_nt4`, `stop_nt4`, and `reconfigure_nt4` (as well as remo
 `NT4_CONFIG_ASK` / `NT4_CONFIG_SET`), and exposes live `orion_clients()`, `nt4_clients()`,
 `orion_topics()`, `nt4_topics()`, and `status()` snapshots.
 
+**A microcontroller on the computer's USB is a resource** (`local-server-devices` feature). With
+`LocalServerConfig { devices: Some(PortsConfig::default()), .. }` the local server listens to
+each USB CDC-ACM port no other program has open, and a port whose firmware says a device hello
+is served: the device's resource is named after its hello, of kind `device`, with its topics by
+their full names and its actions as `<resource>.<action>`. A client connected to the local server
+finds it with `resources(prefix)`, runs an action with `Target::Resource(name)` and subscribes to
+a topic, as with any board; unplugged it is `Lost`, plugged in again `Ready`. `device_ports()`
+says what each port is doing, `release_port(path)` lets one go for a flasher and
+`listen_again(path)` takes it back ([`comm.md`](comm.md), "Devices on a computer's USB ports").
+
 **There is one way back.** A call that fails with an error for which `is_lost` is true means
 the connection broke or the comm core went quiet. `reconnect` connects again to the same
 address as the same program, a short fixed time between tries, for as long as the caller

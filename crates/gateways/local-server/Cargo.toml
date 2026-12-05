@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "orion-local-server"
 description = "Cross-platform embeddable local Orion peer and NetworkTables 4 server for desktop applications."
 edition.workspace = true
@@ -8,13 +9,29 @@ rust-version.workspace = true
 repository.workspace = true
 
 [lib]
-# No unit tests in the library: integration tests live in tests/local_server.rs.
+# No unit tests in the library: the integration tests are tests/all.rs.
 test = false
 
+[features]
+default = []
+# The devices on the computer's USB serial ports, each a resource with its topics and actions,
+# and the records and actions that takes, answered in this process.
+devices = [
+    "dep:orion-action-list",
+    "dep:orion-device-gateway",
+    "dep:orion-record-service",
+    "dep:orion-relay",
+    "dep:orion-reply",
+    "dep:orion-serial-ports",
+    "dep:orion-store",
+]
+
 [dependencies]
+orion-action-list = { path = "../../node/action-list", optional = true }
 orion-backfill = { path = "../../core/backfill" }
 orion-check = { path = "../../core/check" }
 orion-config = { path = "../../core/config" }
+orion-device-gateway = { path = "../../comm/device-gateway", optional = true }
 orion-identity = { path = "../../core/identity" }
 orion-keys = { path = "../../comm/keys" }
 orion-mdns = { path = "../../comm/mdns" }
@@ -22,7 +39,12 @@ orion-msg-peers = { path = "../../core/msg-peers" }
 orion-msg-session = { path = "../../core/msg-session" }
 orion-msg-topics = { path = "../../core/msg-topics" }
 orion-nt4 = { path = "../nt4", default-features = false, features = ["server"] }
+orion-record-service = { path = "../../node/record-service", optional = true }
+orion-relay = { path = "../../comm/relay", optional = true }
+orion-reply = { path = "../../node/reply", optional = true }
+orion-serial-ports = { path = "../../comm/serial-ports", optional = true }
 orion-server = { path = "../../comm/server" }
+orion-store = { path = "../../node/store", optional = true }
 orion-tcp = { path = "../../comm/tcp" }
 orion-types = { path = "../../core/types" }
 orion-values = { path = "../../core/values" }
@@ -33,9 +55,22 @@ tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
 tracing.workspace = true
 
 [dev-dependencies]
-orion = { path = "../../client/orion", default-features = false, features = ["topics"] }
+orion = { path = "../../client/orion", default-features = false, features = ["topics", "actions", "provider"] }
 orion-nt4 = { path = "../nt4" }
 orion-scratch = { path = "../../testing/scratch" }
+
+# A firmware built from the device crates, on a pseudo-terminal, for the devices tests (Linux).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+orion-device-actions = { path = "../../device/actions" }
+orion-device-core = { path = "../../device/core" }
+orion-device-topics = { path = "../../device/topics" }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "termios"] }
+
+# The integration tests, in one binary: one link for the crate, not one for each file
+# (tests/all.rs). A test file that needs features says so on its module there.
+[[test]]
+name = "all"
+path = "tests/all.rs"
 
 [lints]
 workspace = true

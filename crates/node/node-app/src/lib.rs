@@ -26,7 +26,7 @@ mod logic;
 mod peers;
 #[cfg(feature = "pull")]
 mod pull;
-pub mod records;
+pub use orion_record_service as records;
 mod revision;
 mod send;
 mod served;

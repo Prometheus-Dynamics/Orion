@@ -16,12 +16,21 @@
 //!   connected NT4 clients ([`LocalServer::nt4_clients`]), published Orion topics
 //!   ([`LocalServer::orion_topics`]), published NT4 topics ([`LocalServer::nt4_topics`]), or grab
 //!   a complete [`LocalServerStatus`] snapshot in one call ([`LocalServer::status`]).
+//! - **Devices on the computer's USB ports** (feature `devices`, with
+//!   [`LocalServerConfig::devices`]): a microcontroller plugged in that speaks the wire is a
+//!   resource of kind `device`, named after its hello, with its topics and its actions, which
+//!   any client runs as it would a board's. Found by what each port answers, never by a list
+//!   of products ([`orion_serial_ports`]); records and actions are answered in this process.
+//!   [`LocalServer::device_ports`] says what each port is doing, and
+//!   [`LocalServer::release_port`] lets one go for a flasher.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod heap_broker;
 mod heap_topics;
 mod hello;
+#[cfg(feature = "devices")]
+mod node;
 mod nt4;
 mod nt4_mapping;
 mod worker;
@@ -50,6 +59,8 @@ pub use orion_nt4::{
 };
 pub use orion_server::{Limits as CommLimits, Security as CommSecurity, Stats as CommStats};
 
+#[cfg(feature = "devices")]
+pub use orion_serial_ports::{Candidate, PortSource, PortState, PortStatus, PortsConfig, UsbIds};
 use worker::{Command, StartedInfo, run_worker};
 
 /// Default Orion TCP peer port (`9200`).
@@ -100,6 +111,10 @@ pub struct LocalServerConfig {
     pub facts: Vec<(String, String)>,
     /// Server session/frame limits.
     pub limits: Limits,
+    /// The devices on the computer's serial ports: `Some(PortsConfig::default())` finds them
+    /// on its USB serial ports. `None`, the default, opens no port.
+    #[cfg(feature = "devices")]
+    pub devices: Option<PortsConfig>,
 }
 
 impl Default for LocalServerConfig {
@@ -120,6 +135,8 @@ impl Default for LocalServerConfig {
             display_name: None,
             facts: Vec::new(),
             limits: Limits::default(),
+            #[cfg(feature = "devices")]
+            devices: None,
         }
     }
 }
@@ -461,5 +478,32 @@ impl LocalServer {
             .ask(|tx| Command::ReconfigureNt4(mapping, tx))
             .ok_or_else(|| LocalServerError("local server is not running".into()))?;
         reply.map_err(LocalServerError)
+    }
+
+    /// Every serial port watched for devices, and what each is doing. Empty without
+    /// [`LocalServerConfig::devices`].
+    #[cfg(feature = "devices")]
+    #[must_use]
+    pub fn device_ports(&self) -> Vec<PortStatus> {
+        self.ask(Command::DevicePorts).unwrap_or_default()
+    }
+
+    /// Lets the port at `path` go now, ending the session of a device on it, and leaves it
+    /// alone until it is plugged in again or [`LocalServer::listen_again`]: for a program that
+    /// needs the port, such as a flasher. Returns whether the port was known.
+    #[cfg(feature = "devices")]
+    pub fn release_port(&self, path: impl Into<PathBuf>) -> bool {
+        let path = path.into();
+        self.ask(|tx| Command::ReleasePort(path, tx))
+            .unwrap_or(false)
+    }
+
+    /// Listens to the port at `path` again, whatever it was doing. Returns whether the port
+    /// was known.
+    #[cfg(feature = "devices")]
+    pub fn listen_again(&self, path: impl Into<PathBuf>) -> bool {
+        let path = path.into();
+        self.ask(|tx| Command::ListenAgain(path, tx))
+            .unwrap_or(false)
     }
 }

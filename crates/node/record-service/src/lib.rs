@@ -1,4 +1,11 @@
 //! Records, answered: writes, reads and watches against the store.
+//!
+//! Node logic answers records with this, and so does anything else that keeps records for
+//! the sessions of a comm core: the local server of a desktop app, for the devices on its
+//! ports. It sees a request as an [`Asked`] and answers through an [`Out`], and knows nothing
+//! of how either travels.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use orion_msg_records::{Changed, Get, Put, RecordClass, RecordEntry, Watch};
 use orion_store::{Change, Record, Scope, Store};
@@ -165,7 +172,7 @@ impl Records {
 
     /// Whether the store changed since the last call: it is to be saved.
     /// The wall clock was stepped by `by_ms`: the leases this node wrote move with it.
-    pub(crate) fn clock_stepped(&mut self, by_ms: i64, wall_ms: u64) {
+    pub fn clock_stepped(&mut self, by_ms: i64, wall_ms: u64) {
         let moved = orion_resources::shift_leases(&mut self.store, by_ms, wall_ms);
         tracing::info!("the clock was stepped by {by_ms} ms: {moved} leases end as much later");
         self.dirty |= moved != 0;

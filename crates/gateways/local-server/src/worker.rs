@@ -35,6 +35,12 @@ pub(crate) enum Command {
     ),
     StopNt4(std_mpsc::SyncSender<()>),
     ReconfigureNt4(Nt4Mapping, std_mpsc::SyncSender<Result<(), String>>),
+    #[cfg(feature = "devices")]
+    DevicePorts(std_mpsc::SyncSender<Vec<crate::PortStatus>>),
+    #[cfg(feature = "devices")]
+    ReleasePort(std::path::PathBuf, std_mpsc::SyncSender<bool>),
+    #[cfg(feature = "devices")]
+    ListenAgain(std::path::PathBuf, std_mpsc::SyncSender<bool>),
     Stop,
 }
 
@@ -96,6 +102,23 @@ pub(crate) fn run_worker(
             facts.clone(),
         ));
         comm.add_service(KeysService::new(config.node_name.clone(), keys.clone()));
+        // With devices: what a device declares through the broker and registers through the
+        // relay is noted by the device gateway, which writes the device's resource; records
+        // and actions are answered by a node logic of this process's own.
+        #[cfg(feature = "devices")]
+        let devices = config.devices.clone().map(|ports| {
+            let gateway =
+                orion_device_gateway::DeviceGateway::start(&comm, config.node_name.clone());
+            comm.add_service(gateway.watch(HeapBroker::new(topics.clone())));
+            comm.add_service(gateway.watch(orion_relay::Relay::new(&crate::node::routes())));
+            crate::node::start(&comm, config.node_name.clone());
+            orion_serial_ports::DevicePorts::start(&comm, ports)
+        });
+        #[cfg(feature = "devices")]
+        if devices.is_none() {
+            comm.add_service(HeapBroker::new(topics.clone()));
+        }
+        #[cfg(not(feature = "devices"))]
         comm.add_service(HeapBroker::new(topics.clone()));
 
         let boot_mapping = config
@@ -330,6 +353,18 @@ pub(crate) fn run_worker(
                 Command::ReconfigureNt4(mapping, reply) => {
                     let res = nt4.borrow_mut().reconfigure(mapping, None);
                     let _ = reply.send(res);
+                }
+                #[cfg(feature = "devices")]
+                Command::DevicePorts(reply) => {
+                    let _ = reply.send(devices.as_ref().map(|d| d.ports()).unwrap_or_default());
+                }
+                #[cfg(feature = "devices")]
+                Command::ReleasePort(path, reply) => {
+                    let _ = reply.send(devices.as_ref().is_some_and(|d| d.release(&path)));
+                }
+                #[cfg(feature = "devices")]
+                Command::ListenAgain(path, reply) => {
+                    let _ = reply.send(devices.as_ref().is_some_and(|d| d.listen_again(&path)));
                 }
                 Command::Stop => break,
             }

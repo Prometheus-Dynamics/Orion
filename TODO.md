@@ -401,6 +401,11 @@ Agreed with the libraries around Orion on 2026-11-11.
 - **For a release: `orion-local-server` on Windows and macOS.** It is linted there and not
   tested: add it to the client test list in `.github/workflows/next.yml` once the two above
   are green.
+- **Devices on USB ports: Windows and macOS untested on a machine.** `orion-serial-ports`'
+  listing and `orion-link-serial`'s Windows port (`port_windows.rs`, `ThreadedStream`) are
+  linted for both and tested on Linux over pseudo-terminals only (2026-12-05). Not yet read on
+  the bench either: its ESP32 ports were held open by another program, and the STM32 board was
+  not plugged in.
 - **H8: CAN FD on a board.** `examples/stm32g4-device` over CAN FD is untested on a board;
   it waits for one with a CAN FD transceiver.
 - I172 (the shm pins at the device library's unified toolchain revision) landed as `b1f3f9e2`
