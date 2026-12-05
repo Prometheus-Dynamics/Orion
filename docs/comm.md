@@ -1532,6 +1532,12 @@ others.
 - When node logic dies with requests it was passed and had not answered, a read, a write, a
   run under way, each caller is refused with `unavailable` then, and does not wait for ever.
 - One node logic at a time: when another attaches, the one before is closed.
+- A request too large to pass to node logic once wrapped is not node logic gone. An
+  `ActionResult` is passed on failed in its place, its output left out and its words saying
+  "output of the action is N bytes, over the M-byte limit", and the program that sent it is
+  refused with the same words. Any other kind is refused with its size and the limit. An answer
+  too large for the session it goes to is sent the same way when it is an `ActionResult`, and
+  dropped with a warning otherwise. Either way every session goes on.
 
 Which kind asks for what, and who may ask, is a table of routes in the relay.
 

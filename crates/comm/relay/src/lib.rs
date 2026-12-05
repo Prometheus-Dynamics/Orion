@@ -34,7 +34,7 @@ use orion_server::{
 use orion_wire::{Bytes, Decode, FrameView, body, kind};
 
 mod told;
-use told::told;
+use told::{told, too_large};
 
 /// The kinds refused to their sender as busy when node logic's outbox has no room, rather than
 /// node logic dropped: those whose sender hears the refusal. A push's three go back and send
@@ -64,6 +64,8 @@ enum Passed {
     Busy,
     /// Node logic could not be sent it, and is gone.
     Gone,
+    /// Too large for node logic's frames: not sent, and node logic goes on.
+    TooLarge,
 }
 
 /// How many standing requests are kept for one session. One more is refused as busy.
@@ -467,6 +469,7 @@ impl Relay {
             }
             // Not sent, and node logic goes on: the sender is told to try again.
             Err(Error::Busy) if delivery == Delivery::Refuse => Passed::Busy,
+            Err(Error::BufferTooSmall) => Passed::TooLarge,
             Err(error) => {
                 if matches!(error, Error::Busy) {
                     let name = sessions.get(from).map_or("", |info| info.name.as_str());
@@ -678,9 +681,12 @@ impl Service for Relay {
             }
             // A session that is gone, or was not reading and is now closed, is not node
             // logic's failure. It is told the session ended.
-            let _ = cx
+            let sent = cx
                 .sessions()
                 .send_frame(to, answer.kind, answer.payload.0, [], delivery);
+            if sent == Err(Error::BufferTooSmall) {
+                too_large(cx.sessions(), to, &answer, delivery);
+            }
             return Ok(());
         }
         let standing = self.route(kind).is_some_and(|route| route.standing);
@@ -703,7 +709,13 @@ impl Service for Relay {
         } else {
             Delivery::Must
         };
-        let passed = self.pass(cx.sessions(), node, from, seq, kind, payload, delivery);
+        let mut passed = self.pass(cx.sessions(), node, from, seq, kind, payload, delivery);
+        if passed == Passed::TooLarge {
+            passed = self.pass_too_large(cx.sessions(), node, (from, seq, kind), payload, delivery);
+            if passed == Passed::TooLarge {
+                return Ok(());
+            }
+        }
         if passed == Passed::Busy {
             // Node logic is behind: the sender hears it, and asks again.
             return Err(Error::Busy);

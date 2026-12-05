@@ -1930,6 +1930,7 @@ dependencies = [
  "orion-identity",
  "orion-keys",
  "orion-mdns",
+ "orion-msg-actions",
  "orion-msg-peers",
  "orion-msg-session",
  "orion-msg-topics",

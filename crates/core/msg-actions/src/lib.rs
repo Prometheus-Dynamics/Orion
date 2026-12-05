@@ -6,10 +6,14 @@
 // peer's to cause (I95).
 #![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
+mod too_large;
+
 use orion_check::Policy;
 use orion_types::{ActionName, NodeName, ResourceName};
 use orion_wire::{Bytes, body, kind, open_enum};
 use serde::{Deserialize, Serialize};
+
+pub use too_large::{TooLarge, fit_result};
 
 /// What an action runs against.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

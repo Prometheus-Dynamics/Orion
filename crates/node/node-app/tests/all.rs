@@ -25,5 +25,7 @@ mod sink;
 mod stops;
 #[path = "sync.rs"]
 mod sync;
+#[path = "too_large.rs"]
+mod too_large;
 #[path = "workloads.rs"]
 mod workloads;

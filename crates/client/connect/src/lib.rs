@@ -160,6 +160,12 @@ const fn next_seq(seq: &mut u16) -> u16 {
 }
 
 impl Cx<'_> {
+    /// The largest frame this session sends. As [`Session::frame_limit`].
+    #[must_use]
+    pub const fn frame_limit(&self) -> usize {
+        self.limit
+    }
+
     /// The node's additive level, as it said at hello.
     #[must_use]
     pub const fn level(&self) -> u16 {
@@ -416,6 +422,13 @@ impl Session {
         &self.welcomed
     }
 
+    /// The largest frame this session sends, header and all: the smaller of what the comm
+    /// core said at hello and what this client took. A reconnect may change it.
+    #[must_use]
+    pub fn frame_limit(&self) -> usize {
+        (self.welcomed.max_frame as usize).min(self.outbox.len())
+    }
+
     /// Whether descriptors travel on this session: only on the board's own socket.
     #[must_use]
     pub const fn passes_descriptors(&self) -> bool {
@@ -465,7 +478,7 @@ impl Session {
         fds: &[BorrowedFd<'_>],
     ) -> Result<u16, ClientError> {
         let seq = next_seq(&mut self.seq);
-        let limit = (self.welcomed.max_frame as usize).min(self.outbox.len());
+        let limit = self.frame_limit();
         let out = &mut self.outbox[..limit];
         let used = encode(frame::payload_area(out)).map_err(|_| ClientError::TooLarge)?;
         let len = frame::encode_in_place(frame::FrameHeader::new(kind, seq), used, out)
@@ -486,7 +499,7 @@ impl Session {
         fds: &[BorrowedFd<'_>],
     ) -> Result<u16, ClientError> {
         let seq = next_seq(&mut self.seq);
-        let limit = (self.welcomed.max_frame as usize).min(self.outbox.len());
+        let limit = self.frame_limit();
         let header = frame::FrameHeader::new(kind, seq);
         let len = frame::encode(header, payload, &mut self.outbox[..limit])
             .map_err(|_| ClientError::TooLarge)?;

@@ -518,6 +518,18 @@ stopped because its deadline passed is `TimedOut` with code 110 (`DEADLINE_CODE`
 number), so a caller can tell it from a program that gave up by itself. A program that went
 gives zero.
 
+**An output too large.** A run's output travels in one frame, and frames have a limit: the
+smaller of the board's `comm.max_frame` (64 KiB by default) and the client's `Options.max_frame`
+(64 KiB by default), agreed at hello; `session.frame_limit()` gives it. An output too large for
+it fails that one run and nothing else: `finish` sends `Failed` with the words "output of
+`<action>` is N bytes, over the M-byte limit" and returns `ClientError::OutputTooLarge` with the
+same numbers, the caller is told the same words, and the session and every other action of the
+program go on. `registration.max_output(detail)` says up front how large an output always fits,
+whatever the call; the exact limit for a call is a few bytes over it, and the error gives it. A
+caller whose own frames are smaller than the output is told the same way, with its limit, and
+the program's finish stands. Node logic and the relay pass a result on as they got it while it
+fits, and fail it in those words where it does not: a result too large never ends a session.
+
 When node logic stops a run itself (its deadline passed, or node logic is stopping), the program
 is told to stop and the run waits for its word, up to `actions.confirm_ms` (10 s). The program's
 word ends the run: a run it had finished a moment before ends as it finished, not as stopped.

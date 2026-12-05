@@ -21,6 +21,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg(target_os = "linux")]
 
+mod answer;
 mod clock;
 mod logic;
 mod peers;
@@ -53,7 +54,8 @@ use tokio::io::Interest;
 use tokio::net::UnixDatagram;
 use tracing::{info, warn};
 
-use logic::{Direct, Logic};
+use answer::Direct;
+use logic::Logic;
 pub use orion_action_list::Actions;
 pub use orion_reply::{Asked, Out};
 pub use records::Records;

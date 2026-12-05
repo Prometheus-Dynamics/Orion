@@ -75,15 +75,15 @@ struct Queue {
 }
 
 impl Queue {
-    fn push<B: Body>(&mut self, body: &B) {
+    /// Queues `body`; whether it fit a frame.
+    fn push<B: Body>(&mut self, body: &B) -> bool {
         self.seq = self.seq.wrapping_add(1);
-        match encode_body(body, self.seq, &mut self.encoded) {
-            Ok(len) => {
-                self.frames.extend_from_slice(&self.encoded[..len]);
-                self.ends.push(self.frames.len());
-            }
-            Err(_) => tracing::warn!("an answer too large for a frame was dropped"),
-        }
+        let Ok(len) = encode_body(body, self.seq, &mut self.encoded) else {
+            return false;
+        };
+        self.frames.extend_from_slice(&self.encoded[..len]);
+        self.ends.push(self.frames.len());
+        true
     }
 
     async fn flush(&mut self, connection: &mut mem::MemConnection) -> std::io::Result<()> {
@@ -100,12 +100,40 @@ impl Queue {
 
 impl Out for Queue {
     fn frame(&mut self, session: u32, kind: u8, payload: &[u8], may_drop: bool) {
-        self.push(&NodeAnswer {
+        let answer = NodeAnswer {
             session,
             kind,
             may_drop,
             payload: Bytes(payload),
-        });
+        };
+        if self.push(&answer) {
+            return;
+        }
+        // A result too large for a frame: its run failed, saying so, so its caller is not left
+        // waiting. The wrapper around it takes at most a few bytes more than when empty.
+        let mut out = vec![0_u8; MAX_FRAME];
+        if kind == orion_wire::kind::ACTION_RESULT {
+            let empty = NodeAnswer {
+                payload: Bytes(&[]),
+                ..answer
+            };
+            let around = encode_body(&empty, 0, &mut out).map_or(MAX_FRAME, |len| len + 4);
+            let body = MAX_FRAME.saturating_sub(around);
+            if let Some(len) = orion_msg_actions::fit_result(payload, body, &mut out)
+                && self.push(&NodeAnswer {
+                    payload: Bytes(&out[..len]),
+                    ..answer
+                })
+            {
+                return;
+            }
+        }
+        tracing::warn!(
+            session,
+            kind,
+            bytes = payload.len(),
+            "an answer too large for a frame was dropped"
+        );
     }
 
     fn scratch(&mut self) -> &mut Vec<u8> {

@@ -18,6 +18,7 @@ default = []
 # and the records and actions that takes, answered in this process.
 devices = [
     "dep:orion-action-list",
+    "dep:orion-msg-actions",
     "dep:orion-device-gateway",
     "dep:orion-record-service",
     "dep:orion-relay",
@@ -36,6 +37,7 @@ orion-identity = { path = "../../core/identity" }
 orion-keys = { path = "../../comm/keys" }
 orion-mdns = { path = "../../comm/mdns" }
 orion-msg-peers = { path = "../../core/msg-peers" }
+orion-msg-actions = { path = "../../core/msg-actions", optional = true }
 orion-msg-session = { path = "../../core/msg-session" }
 orion-msg-topics = { path = "../../core/msg-topics" }
 orion-nt4 = { path = "../nt4", default-features = false, features = ["server"] }

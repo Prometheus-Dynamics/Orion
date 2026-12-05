@@ -95,9 +95,23 @@ impl Out for Through<'_> {
         } else {
             Delivery::Must
         };
-        let _ = self
-            .sessions
-            .send_frame(SessionId(session), kind, payload, [], delivery);
+        let to = SessionId(session);
+        let sent = self.sessions.send_frame(to, kind, payload, [], delivery);
+        // As the relay does: a result too large for its caller fails its run, in words.
+        if sent == Err(orion_types::Error::BufferTooSmall)
+            && kind == orion_wire::kind::ACTION_RESULT
+        {
+            let max = self
+                .sessions
+                .get(to)
+                .map_or(0, |info| info.max_frame as usize);
+            let mut out = vec![0; max.saturating_sub(orion_wire::frame::FRAME_OVERHEAD)];
+            if let Some(len) = orion_msg_actions::fit_result(payload, out.len(), &mut out) {
+                let _ = self
+                    .sessions
+                    .send_frame(to, kind, &out[..len], [], delivery);
+            }
+        }
     }
 
     fn scratch(&mut self) -> &mut Vec<u8> {

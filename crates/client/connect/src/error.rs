@@ -42,6 +42,16 @@ pub enum ClientError {
     Protocol(&'static str),
     /// The frame does not fit what both sides agreed to.
     TooLarge,
+    /// What a run answered does not fit a frame. The run was finished in its place as failed,
+    /// saying this, and the session goes on.
+    OutputTooLarge {
+        /// The action, where this program was told it.
+        action: String,
+        /// The bytes of output it was given.
+        size: usize,
+        /// The most bytes of output that fit, with the words it was given.
+        limit: usize,
+    },
     /// Descriptors cannot travel on this kind of address.
     NoDescriptors,
     /// The node speaks another wire revision: neither side could read the other right. Both
@@ -158,6 +168,23 @@ impl fmt::Display for ClientError {
             Self::Lost => f.write_str("the connection was lost"),
             Self::Protocol(what) => write!(f, "not the wire: {what}"),
             Self::TooLarge => f.write_str("the frame is larger than both sides agreed to"),
+            // As node logic says it to a caller (`orion_msg_actions::TooLarge`).
+            Self::OutputTooLarge {
+                action,
+                size,
+                limit,
+            } if action.is_empty() => write!(
+                f,
+                "output of `the action` is {size} bytes, over the {limit}-byte limit"
+            ),
+            Self::OutputTooLarge {
+                action,
+                size,
+                limit,
+            } => write!(
+                f,
+                "output of `{action}` is {size} bytes, over the {limit}-byte limit"
+            ),
             Self::NoDescriptors => f.write_str("descriptors do not travel on this address"),
             Self::Revision { node, client } => write!(
                 f,
@@ -371,6 +398,11 @@ mod tests {
             ClientError::refused(Error::Busy, ""),
             ClientError::Protocol("a damaged frame"),
             ClientError::TooLarge,
+            ClientError::OutputTooLarge {
+                action: "a".into(),
+                size: 2,
+                limit: 1,
+            },
             ClientError::PathTooLong {
                 path: "/x".into(),
                 len: 200,

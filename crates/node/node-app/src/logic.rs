@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use orion_action_forward::Forwards;
 use orion_action_list::{Actions, Event};
 use orion_audit::{Audit, Entry, Who};
-use orion_connect::{Client, ClientError, Cx, Handler, Incoming};
+use orion_connect::{ClientError, Cx, Handler, Incoming};
 use orion_dial::Dialer;
 use orion_executors::Workloads;
 use orion_file_roots::Roots;
@@ -16,16 +16,17 @@ use orion_msg_actions::{Cancel, Claim, Register, Run, Target};
 use orion_msg_files::{FileBegin, FileCommit, FileFetch, FileStatus, FileTaken};
 use orion_msg_peers::PeerForgive;
 use orion_msg_records::{NodeRecord, Put, RecordClass, ResourceRecord};
-use orion_msg_session::{NodeAnswer, NodeGone, NodeQuiet, NodeRequest};
+use orion_msg_session::{NodeGone, NodeQuiet, NodeRequest};
 use orion_msg_topics::{Field, FieldType};
 use orion_msg_workloads::{WorkloadPut, WorkloadRemove};
 use orion_reply::{Asked, Out};
 use orion_store::Store;
 use orion_topics::Publisher;
 use orion_types::{Error, NodeName, SampleTime};
-use orion_wire::{Bytes, Decode, kind};
+use orion_wire::{Decode, kind};
 use shm_ring::FieldId;
 
+use crate::answer::Through;
 use crate::peers::Peers;
 use crate::records::Records;
 use crate::send::{Sends, Via};
@@ -726,75 +727,5 @@ impl Handler for Logic {
         let failed = through.failed.take();
         self.scratch = scratch;
         failed.map_or(Ok(()), Err)
-    }
-}
-
-/// Answers while a frame from the comm core is held.
-struct Through<'a, 'b> {
-    cx: &'a mut Cx<'b>,
-    scratch: &'a mut Vec<u8>,
-    failed: Option<ClientError>,
-}
-
-impl Out for Through<'_, '_> {
-    fn frame(&mut self, session: u32, kind: u8, payload: &[u8], may_drop: bool) {
-        if self.failed.is_some() {
-            return;
-        }
-        let answer = NodeAnswer {
-            session,
-            kind,
-            may_drop,
-            payload: Bytes(payload),
-        };
-        if let Err(error) = self.cx.send(&answer) {
-            self.failed = Some(error);
-        }
-    }
-
-    fn scratch(&mut self) -> &mut Vec<u8> {
-        self.scratch
-    }
-}
-
-/// Sends between frames: what a deadline has node logic say.
-pub(crate) struct Direct<'a> {
-    client: &'a Client,
-    scratch: &'a mut Vec<u8>,
-    failed: Option<ClientError>,
-}
-
-impl<'a> Direct<'a> {
-    pub(crate) const fn new(client: &'a Client, scratch: &'a mut Vec<u8>) -> Self {
-        Self {
-            client,
-            scratch,
-            failed: None,
-        }
-    }
-
-    pub(crate) fn result(self) -> Result<(), ClientError> {
-        self.failed.map_or(Ok(()), Err)
-    }
-}
-
-impl Out for Direct<'_> {
-    fn frame(&mut self, session: u32, kind: u8, payload: &[u8], may_drop: bool) {
-        if self.failed.is_some() {
-            return;
-        }
-        let answer = NodeAnswer {
-            session,
-            kind,
-            may_drop,
-            payload: Bytes(payload),
-        };
-        if let Err(error) = self.client.send(&answer) {
-            self.failed = Some(error);
-        }
-    }
-
-    fn scratch(&mut self) -> &mut Vec<u8> {
-        self.scratch
     }
 }

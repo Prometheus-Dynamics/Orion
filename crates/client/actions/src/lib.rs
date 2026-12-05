@@ -33,6 +33,8 @@ use orion_msg_actions::{
 };
 use orion_wire::{Bytes, kind};
 
+mod finish;
+
 pub use orion_check::{Admits, Policy};
 pub use orion_msg_actions::{CancelReason, Outcome, RunHandle, Target};
 
@@ -186,6 +188,8 @@ struct State {
     next_call: u64,
     /// The `seq` each run's finish went as, for [`Registration::refused`].
     finished: Vec<(u64, u16)>,
+    /// The action of each run handed to this program and not yet finished.
+    claimed: Vec<(u64, String)>,
 }
 
 impl State {
@@ -278,6 +282,8 @@ impl Handler for State {
                     })?;
                     return Ok(());
                 }
+                self.claimed.retain(|(call, _)| *call != claim.call);
+                self.claimed.push((claim.call, claim.name.to_string()));
                 self.requests.push_back(Request::Run {
                     call: claim.call,
                     name: claim.name.to_string(),
@@ -717,71 +723,5 @@ impl Registration {
             run: 0,
         })?;
         Ok(())
-    }
-
-    /// Says how a run ended. Every run handed to this program must be finished, whatever
-    /// became of it.
-    ///
-    /// # Errors
-    ///
-    /// If the connection broke.
-    pub fn finish(
-        &mut self,
-        call: u64,
-        outcome: Outcome,
-        output: &[u8],
-        detail: &str,
-    ) -> Result<(), ClientError> {
-        self.finish_with_code(call, outcome, 0, output, detail)
-    }
-
-    /// Says how a run ended, with the action's own status `code` for the caller to branch on
-    /// (zero for none). What a code means is the action's to define and document; the words
-    /// for people still go in `detail`.
-    ///
-    /// # Errors
-    ///
-    /// If the connection broke.
-    pub fn finish_with_code(
-        &mut self,
-        call: u64,
-        outcome: Outcome,
-        code: u32,
-        output: &[u8],
-        detail: &str,
-    ) -> Result<(), ClientError> {
-        let seq = self.client.send(&ActionResult {
-            call,
-            outcome,
-            output: Bytes(output),
-            detail,
-            code,
-            instance: 0,
-            run: 0,
-            action: "",
-        })?;
-        let mut state = self.state.borrow_mut();
-        state.finished.retain(|(finished, _)| *finished != call);
-        state.finished.push((call, seq));
-        Ok(())
-    }
-
-    /// Why node logic refused how run `call` ended, if it did and it has arrived: a kept run
-    /// that had already ended (its program not back in time) is refused, naming how it
-    /// ended. Read once.
-    ///
-    /// # Errors
-    ///
-    /// If the connection broke.
-    pub fn refused(&mut self, call: u64) -> Result<Option<ClientError>, ClientError> {
-        self.client.drain()?;
-        let seq = self
-            .state
-            .borrow()
-            .finished
-            .iter()
-            .find(|(finished, _)| *finished == call)
-            .map(|(_, seq)| *seq);
-        Ok(seq.and_then(|seq| self.client.refusal(seq)))
     }
 }
