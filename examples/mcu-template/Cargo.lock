@@ -290,7 +290,7 @@ dependencies = [
 [[package]]
 name = "shm-sample-time"
 version = "2.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=e5892236cc35884c02e223b4bc27625ab072b1b0#e5892236cc35884c02e223b4bc27625ab072b1b0"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=f203f1cbb562ad52515a76426ab0b6e6fd8446a4#f203f1cbb562ad52515a76426ab0b6e6fd8446a4"
 dependencies = [
  "libc",
  "serde",
