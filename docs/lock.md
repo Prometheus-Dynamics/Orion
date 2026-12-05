@@ -965,7 +965,18 @@ From here the changes landed on `next` directly, without a brief. Each is named 
 - **Round 6, 2026-12-05.** A served USB port keeps what its device said that was not a frame,
   and when the session ends that is the port's `last_fault` (`6f008639`). The shm crates are
   pinned at the device library's `5f54787b`; their sources are the same as at `16b8e448`. No
-  interface changes; no wire changes; level 12.
+  interface changes; no wire changes; level 12. Then: an action's output too large for a frame
+  fails that one run in words ("output of `<action>` is N bytes, over the M-byte limit") and
+  the session goes on, in the client, the relay and node logic (`9ca5c35c`). Added to the
+  client: `ClientError::OutputTooLarge`, `Registration::max_output`, `Session::frame_limit`.
+  No wire changes; level 12.
+- **Round 7, 2026-12-05.** A device on a byte stream sends a delimiter before its first frame
+  after a start, a reset or a session's end, so what it printed before is not part of its hello
+  (`51b190b1`). The device crates' test host decodes as large a frame as its welcome says
+  (`34076e99`). A port's `last_fault` is tested through the local server's listing and across
+  a same-path USB re-enumeration (`ecce89f4`). No interface changes; no wire changes; level 12.
+- **Round 8, 2026-12-05.** The shm crates are pinned at the device library's `a70a733b`; their
+  sources are the same as at `16b8e448`. No interface changes; no wire changes; level 12.
 
 ## Builds
 
