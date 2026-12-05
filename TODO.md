@@ -409,7 +409,7 @@ Agreed with the libraries around Orion on 2026-11-11.
 - **H8: CAN FD on a board.** `examples/stm32g4-device` over CAN FD is untested on a board;
   it waits for one with a CAN FD transceiver.
 - I172 (the shm pins at the device library's unified toolchain revision) landed as `b1f3f9e2`
-  and is superseded by the pins since, now `12207369`. I175 is dropped: nothing on `next` asks
+  and is superseded by the pins since, now `ab292419`. I175 is dropped: nothing on `next` asks
   for it.
 - [x] [C52b](docs/prs/C52b.md) A root login is all of root again; a connection's child holds nothing (wave 18; needs C52)
 - [x] [I6b](docs/prs/I6b.md) The board limits, tightened to what a board runs (wave 18; needs C52b)
