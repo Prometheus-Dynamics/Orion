@@ -149,3 +149,34 @@ fn the_host_away_lets_every_endpoint_file_go_and_the_link_is_served_again_when_o
         assert_eq!((board.stats)().opens, 3);
     });
 }
+
+#[test]
+fn endpoints_offered_non_blocking_are_made_blocking_so_nothing_yet_is_not_the_host_away() {
+    run(async {
+        let board = board();
+        let mut owner = Owner::open(board.connector.connect(ROOT)).await;
+        let (mut device, handle) = Device::endpoints();
+        let flags: Vec<OwnedFd> = handle
+            .iter()
+            .map(|fd| fd.try_clone().expect("dup"))
+            .collect();
+        for fd in &flags {
+            rustix::io::ioctl_fionbio(fd, true).expect("non-blocking");
+        }
+        assert_eq!(
+            owner.offer("usb0", LinkTransport::Endpoints, handle).await,
+            Ok(kind::LINK_TAKEN)
+        );
+        // Nothing has come yet, and the link waits for it: the hello finds it there. (Let go,
+        // the link's ends would still be open here, in `flags`: the wait is bounded.)
+        tokio::time::timeout(Duration::from_secs(5), device.hello())
+            .await
+            .expect("the link let the endpoints go when nothing had come yet");
+        device.ping(1).await;
+        for fd in &flags {
+            let status = rustix::fs::fcntl_getfl(fd).expect("flags");
+            assert!(!status.contains(rustix::fs::OFlags::NONBLOCK), "{status:?}");
+        }
+        assert_eq!(device_sessions(&board), 1);
+    });
+}

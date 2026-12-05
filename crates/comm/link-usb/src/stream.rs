@@ -74,10 +74,14 @@ impl UsbStream {
     /// takes them back by writing to it or closing its own end: the link then lets go of all
     /// three and waits for the next offer. Without one, the comm core keeps the endpoints until
     /// the link ends some other way.
+    ///
+    /// **The endpoints block.** `EAGAIN` from one is its host away ([`crate::blocking`]), so it
+    /// must never mean "nothing yet": an endpoint offered non-blocking is made blocking here,
+    /// or an idle moment would let it go.
     pub(crate) fn endpoints(mut fds: Vec<OwnedFd>) -> io::Result<Self> {
         let end = if fds.len() == 3 { fds.pop() } else { None };
-        let write = File::from(fds.pop().ok_or(io::ErrorKind::InvalidInput)?);
-        let read = File::from(fds.pop().ok_or(io::ErrorKind::InvalidInput)?);
+        let write = blocking(File::from(fds.pop().ok_or(io::ErrorKind::InvalidInput)?))?;
+        let read = blocking(File::from(fds.pop().ok_or(io::ErrorKind::InvalidInput)?))?;
         let mut stream = Self::new(Over::Blocking(Blocking::start(read, write)?));
         if let Some(end) = end {
             // Waited on as the stream's own descriptor is: tokio's safe way to wait on one that
@@ -128,6 +132,15 @@ impl Drop for UsbStream {
             watch.abort();
         }
     }
+}
+
+/// An endpoint opened by someone else, who may have left it non-blocking: made blocking.
+fn blocking(file: File) -> io::Result<File> {
+    if rustix::fs::fcntl_getfl(&file)?.contains(rustix::fs::OFlags::NONBLOCK) {
+        info!("usb link: an endpoint was offered non-blocking; it is made blocking");
+        rustix::io::ioctl_fionbio(&file, false)?;
+    }
+    Ok(file)
 }
 
 /// The descriptor was opened by someone else, who may have left it blocking.

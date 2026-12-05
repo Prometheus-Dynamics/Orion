@@ -1303,7 +1303,8 @@ one, the device was unplugged and is back: the old stream ends and the link goes
   descriptor is closed with them, and the session over the link ends. The link opens nothing
   itself: it waits for the next `LinkOffer`, which the holder makes once the function is bound
   and enabled again (its `ENABLE` event). Any other error, or the end of a file, ends it the same
-  way.
+  way. So `EAGAIN` must never mean "nothing yet": endpoints offered non-blocking are made
+  blocking when they are taken.
 - **A reader let go hands on what it reads.** A read already in flight cannot be taken back.
   If the holder offers the same endpoint files again while the old stream's thread is still in
   its read, the host's next bytes may come to that thread. So the stream that took over is told:

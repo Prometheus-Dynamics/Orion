@@ -19,14 +19,14 @@ orion-link-serial = { path = "../link-serial" }
 orion-msg-session = { path = "../../core/msg-session" }
 orion-server = { path = "../server" }
 orion-wire = { path = "../../core/wire" }
-rustix = { version = "1", default-features = false, features = ["std"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 tokio = { workspace = true, features = ["net", "sync", "rt", "macros"] }
 tracing.workspace = true
 
 [dev-dependencies]
 orion-measure = { path = "../../core/measure", features = ["alloc-counter"] }
 orion-types = { path = "../../core/types" }
-rustix = { version = "1", default-features = false, features = ["std", "pipe", "pty", "termios"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "pipe", "pty", "termios"] }
 tokio = { workspace = true, features = ["macros", "test-util", "time"] }
 
 # The integration tests, in one binary: one link for the crate, not one for each file
