@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The gate's own checks, for the crates a change touched and every workspace crate that depends
 # on them: format, clippy, the tests and doctests, and the feature matrix. For the inner loop.
-# A subset of scripts/gate.sh, never a stand-in for it: the gate still runs whole before a
-# merge, and only it stamps a tree for scripts/push.sh.
+# A subset of scripts/gate.sh. It stamps nothing: scripts/narrow.sh is the check that stamps a
+# tree for scripts/push.sh while developing (the crates a change touches, without those that
+# depend on them), and the whole gate is for a release.
 #
 #   scripts/check-changed.sh            the crates with files changed against HEAD
 #   scripts/check-changed.sh CRATE...   those crates
@@ -87,4 +88,4 @@ else
   cat "$matrix_log"
   exit 1
 fi
-echo "the checks of these crates passed; the whole gate still runs before a merge"
+echo "the checks of these crates passed; scripts/narrow.sh or scripts/gate.sh stamps a tree for a push"

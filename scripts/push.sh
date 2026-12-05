@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Pushes only what the gate passed on. scripts/gate.sh, when it passes, stamps the tree it
+# Pushes only what passed its checks. While developing that is scripts/narrow.sh: the crates a
+# change touches, and for a change to notes, a licence or a manifest's words, no build at all.
+# For a release it is the whole gate. Either, when it passes, stamps the tree it
 # checked (tracked and new files, as `git add -A` would commit them, and only if nothing changed
 # while it ran) twice: by its code key (scripts/code-key.sh: the tree without the notes) and by
 # the whole tree. This refuses unless every commit to be pushed has a stamped code key, and the
@@ -113,5 +115,5 @@ if [ "$missing" -eq 0 ] && [ ! -e "$(stamps)/tree-$(git rev-parse 'HEAD^{tree}')
   echo "refused: the notes at the tip were not checked" >&2
   missing=1
 fi
-[ "$missing" -eq 0 ] || { echo "run scripts/gate.sh on exactly that tree, then commit it" >&2; exit 1; }
+[ "$missing" -eq 0 ] || { echo "run scripts/narrow.sh (or the whole gate, scripts/gate.sh) on exactly that tree, then commit it" >&2; exit 1; }
 exec git push "$remote" "HEAD:refs/heads/$branch"
