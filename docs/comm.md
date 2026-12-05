@@ -1295,20 +1295,21 @@ polled), or, with feature `bulk`, a USB device with the interface and bulk endpo
 link with no handle opens nothing and waits. When a new handle is offered for a link that has
 one, the device was unplugged and is back: the old stream ends and the link goes on over the new.
 
-- **The host going away is not the end of a link over endpoints.** A gadget's endpoints fail
-  the call in flight with `ESHUTDOWN` when the host is unplugged, resets, unconfigures or the
-  function is disabled, and every call after with `EAGAIN` until it is back. The link keeps its
-  descriptors and reads again 100 ms later, doubling to 1 s while the host stays away; bytes
-  written meanwhile are lost, not the link. The session running over it ends at its own
-  deadline, or at the host's next hello, which starts another, with no new offer. Any other
-  error, or the end of a file, ends the link.
-- **A reader let go hands on what it reads.** A read already in flight cannot be taken back,
-  and the holder may offer the same endpoint files again (it keeps them open through the host
-  going away). The old stream's thread may then still be in its read when the host comes back,
-  and the host's next bytes come to it. So the stream that took over is told: what the old one
-  still held when it was let go, and whatever its thread reads after, go to the new stream
-  ahead of the new stream's own bytes, in the order they came. The old thread checks before
-  every read whether it was let go, and ends after handing on.
+- **The host going away lets the endpoints go.** A gadget's endpoints fail the call in flight
+  with `ESHUTDOWN` when the host is unplugged, resets or unconfigures, or the function is
+  disabled or unbound, and `EAGAIN` or `EIO` after. The function cannot be reset while anyone
+  holds its files (`FunctionFS instance is still held`), so waiting for the host never means
+  holding them: the thread that hit it closes its endpoint and stops the other, the end
+  descriptor is closed with them, and the session over the link ends. The link opens nothing
+  itself: it waits for the next `LinkOffer`, which the holder makes once the function is bound
+  and enabled again (its `ENABLE` event). Any other error, or the end of a file, ends it the same
+  way.
+- **A reader let go hands on what it reads.** A read already in flight cannot be taken back.
+  If the holder offers the same endpoint files again while the old stream's thread is still in
+  its read, the host's next bytes may come to that thread. So the stream that took over is told:
+  what the old one still held when it was let go, and whatever its thread reads after, go to the
+  new stream ahead of the new stream's own bytes, in the order they came. The old thread checks
+  before every read whether it was let go, and ends after handing on.
 - **Taking endpoints back.** An offer of endpoints may carry a third descriptor, the end (a
   pipe, an eventfd, a socket). When it becomes readable or its other end is closed, the link
   lets go of all three and waits for the next offer. The holder needs this to take the function

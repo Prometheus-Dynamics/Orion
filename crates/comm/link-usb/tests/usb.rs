@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use orion_link_serial::{LinkStats, MAX_FRAME, StreamCarrier};
 use orion_link_usb::UsbLinks;
-use orion_measure::{CountingAlloc, thread_counts};
+use orion_measure::thread_counts;
 use orion_msg_session::{
     Hello, LinkOffer, LinkTaken, LinkTransport, Ping, Pong, Refusal, Reject, RejectReason, Welcome,
 };
@@ -17,10 +17,7 @@ use orion_types::KeyId;
 use orion_wire::{Body, Decode, StreamDecoder, encode_body, encode_frame, frame, kind};
 use tokio::net::unix::pipe;
 
-#[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc::system();
-
-const ROOT: Principal = Principal::Local { uid: 0, gid: 0 };
+pub(super) const ROOT: Principal = Principal::Local { uid: 0, gid: 0 };
 
 struct NoGrants;
 
@@ -30,7 +27,7 @@ impl Grants for NoGrants {
     }
 }
 
-fn run(test: impl Future<Output = ()>) {
+pub(super) fn run(test: impl Future<Output = ()>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -38,13 +35,13 @@ fn run(test: impl Future<Output = ()>) {
     tokio::task::LocalSet::new().block_on(&runtime, test);
 }
 
-struct Board {
-    comm: Comm,
-    connector: MemConnector,
-    stats: Box<dyn Fn() -> LinkStats>,
+pub(super) struct Board {
+    pub(super) comm: Comm,
+    pub(super) connector: MemConnector,
+    pub(super) stats: Box<dyn Fn() -> LinkStats>,
 }
 
-fn board() -> Board {
+pub(super) fn board() -> Board {
     board_with(Limits::default())
 }
 
@@ -72,7 +69,7 @@ fn board_with(limits: Limits) -> Board {
 }
 
 /// The program that owns the hardware, as a client on the board's socket.
-struct Owner {
+pub(super) struct Owner {
     connection: MemConnection,
     seq: u16,
     /// The words of the last refusal.
@@ -80,7 +77,7 @@ struct Owner {
 }
 
 impl Owner {
-    async fn open(connection: MemConnection) -> Self {
+    pub(super) async fn open(connection: MemConnection) -> Self {
         let mut owner = Self {
             connection,
             seq: 0,
@@ -153,7 +150,7 @@ impl Owner {
         }
     }
 
-    async fn offer(
+    pub(super) async fn offer(
         &mut self,
         link: &str,
         transport: LinkTransport,
@@ -171,9 +168,9 @@ impl Owner {
 }
 
 /// The device's end: something to read and something to write.
-struct Device {
-    rx: pipe::Receiver,
-    tx: pipe::Sender,
+pub(super) struct Device {
+    pub(super) rx: pipe::Receiver,
+    pub(super) tx: pipe::Sender,
     decoder: Box<StreamDecoder<1024>>,
     chunk: [u8; 256],
     at: usize,
@@ -189,7 +186,7 @@ fn waitable(fd: OwnedFd) -> File {
 }
 
 impl Device {
-    fn over(read: OwnedFd, write: OwnedFd) -> Self {
+    pub(super) fn over(read: OwnedFd, write: OwnedFd) -> Self {
         Self {
             rx: pipe::Receiver::from_file_unchecked(waitable(read)).expect("rx"),
             tx: pipe::Sender::from_file_unchecked(waitable(write)).expect("tx"),
@@ -214,7 +211,7 @@ impl Device {
     }
 
     /// Two pipes: the device's ends, and the read and write ends to hand to the board.
-    fn endpoints() -> (Self, Vec<OwnedFd>) {
+    pub(super) fn endpoints() -> (Self, Vec<OwnedFd>) {
         let (board_reads, device_writes) = rustix::pipe::pipe().expect("pipe");
         let (device_reads, board_writes) = rustix::pipe::pipe().expect("pipe");
         (
@@ -240,7 +237,7 @@ impl Device {
     }
 
     /// The kind of the next frame from the board, or `None` when the board has let go.
-    async fn next(&mut self) -> Option<u8> {
+    pub(super) async fn next(&mut self) -> Option<u8> {
         loop {
             if self.at == self.len {
                 self.rx.readable().await.expect("readable");
@@ -261,7 +258,7 @@ impl Device {
         }
     }
 
-    async fn hello(&mut self) {
+    pub(super) async fn hello(&mut self) {
         self.hello_taking(512).await;
     }
 
@@ -279,7 +276,7 @@ impl Device {
         Welcome::decode(&self.payload[..self.payload_len]).expect("welcome")
     }
 
-    async fn ping(&mut self, now_ms: u64) {
+    pub(super) async fn ping(&mut self, now_ms: u64) {
         self.send(&Ping { now_ms }).await;
         loop {
             if self.next().await.expect("the board answers") == kind::PONG {
@@ -295,7 +292,7 @@ impl Device {
     }
 }
 
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) async fn until(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..2000 {
         if done() {
             return;
@@ -315,7 +312,7 @@ fn owner_quiet(board: &Board) -> Option<u64> {
     })
 }
 
-fn device_sessions(board: &Board) -> usize {
+pub(super) fn device_sessions(board: &Board) -> usize {
     board.comm.with(|sessions, _| {
         sessions
             .iter()

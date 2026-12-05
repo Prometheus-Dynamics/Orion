@@ -11,8 +11,9 @@
 //!   serial function, a serial port over USB that is already open, a socket.
 //! - **endpoints**: two descriptors that block, one to read and one to write, and optionally a
 //!   third that says when the offerer wants them back. A gadget function's bulk endpoints. A
-//!   thread sits in each, so nothing is polled. The host going away (`ESHUTDOWN`, then
-//!   `EAGAIN`) does not end the link; any other error does.
+//!   thread sits in each, so nothing is polled. The host going away (`ESHUTDOWN`, `EAGAIN`,
+//!   `EIO`), or any other error, lets every one of them go, so the gadget's function can be
+//!   reset; the link waits for the next offer, made once the function is back.
 //! - **a device** (feature `bulk`): a USB device's descriptor with the interface and the two
 //!   bulk endpoints to use.
 //!

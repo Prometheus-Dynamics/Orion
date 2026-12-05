@@ -2,18 +2,18 @@
 //! which can't be waited on. A thread sits in each call, so nothing is polled, and the bytes
 //! cross to the comm core's task through two buffers that are made once.
 //!
-//! **The host going away is not the end.** An endpoint whose host is unplugged, reset, or
-//! unconfigured, or whose function is disabled, fails the call that was waiting with
-//! `ESHUTDOWN`, and every call after with `EAGAIN` until it is back. Neither ends the link: the
-//! descriptors are kept, a read is tried again 100 ms later, doubling to 1 s while the endpoint
-//! stays down, and bytes being written then are lost, not the link (the next frame's leading
-//! delimiter puts the far end back in step). What runs over the link notices by its own
-//! deadlines. Any other error, or the end of a file, ends the link. [`verdict`] is that rule.
+//! **The host going away lets the endpoints go.** An endpoint whose host is unplugged, reset,
+//! or unconfigured, or whose function is disabled or unbound, fails the call that was waiting
+//! with `ESHUTDOWN` (or `EAGAIN`, or `EIO`). The gadget's function cannot be reset while anyone
+//! holds its files, so waiting for the host never means holding them: the thread that hit it
+//! closes its endpoint and stops the other, which closes its own, and the stream ends. The link
+//! then waits for the next offer, which the holder makes once the function is bound and enabled
+//! again. Any other error, or the end of a file, ends the stream the same way; [`verdict`] only
+//! says which it was.
 //!
 //! **A reader let go hands on what it reads.** A call already waiting in `read` cannot be
-//! taken back, only outlived. When the same endpoint is offered again (whoever holds the
-//! gadget keeps its files open through the host going away), the old thread may still be in
-//! that call when the host comes back, and it is the one the host's next bytes come to. So a
+//! taken back, only outlived. When the same endpoint is offered again while the old thread is
+//! still in that call, it is the one the host's next bytes come to. So a
 //! stream that is taken over is told what took it over ([`Blocking::hand_to`]): what it still
 //! holds, and anything its thread reads after it was let go, goes to the stream that took
 //! over, ahead of that stream's own bytes, in the order it came. Nothing the host sends is
@@ -22,7 +22,6 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -33,31 +32,61 @@ const BUFFER: usize = 64 * 1024;
 /// Fits one full `MAX_FRAME = 8192` COBS-encoded frame with leading and trailing delimiters
 /// (`8227` bytes) so each frame crosses `Blocking::write` in a single round-trip.
 const CHUNK: usize = 8256;
-/// The first wait before reading a down endpoint again.
-const DOWN_FIRST: Duration = Duration::from_millis(100);
-/// The longest wait between tries while it stays down.
-const DOWN_MOST: Duration = Duration::from_secs(1);
-
-/// What an endpoint's error means for the link.
+/// What an endpoint's error was. Either way the stream lets its endpoints go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// The host is away or the function disabled: keep the descriptors and try again.
+    /// The host is away, or the function disabled or unbound: it comes back with a new offer.
     Down,
-    /// The link is over.
+    /// The endpoint failed.
     End,
 }
 
-/// The one rule: `ESHUTDOWN` and `EAGAIN` are the host away, everything else the end.
+/// The one rule: `ESHUTDOWN`, `EAGAIN` and `EIO` are the host away, everything else a failure.
 pub(crate) fn verdict(error: &io::Error) -> Verdict {
+    use rustix::io::Errno;
     match error.raw_os_error() {
         Some(code)
-            if code == rustix::io::Errno::AGAIN.raw_os_error()
-                || code == rustix::io::Errno::SHUTDOWN.raw_os_error() =>
+            if [Errno::AGAIN, Errno::SHUTDOWN, Errno::IO]
+                .iter()
+                .any(|errno| errno.raw_os_error() == code) =>
         {
             Verdict::Down
         }
         _ => Verdict::End,
     }
+}
+
+/// Says why an endpoint let go.
+fn tell(error: &io::Error) {
+    match verdict(error) {
+        Verdict::Down => info!(
+            %error,
+            "usb link: the host is away; the link lets its endpoints go and waits to be offered them again"
+        ),
+        Verdict::End => {
+            warn!(%error, "usb link: the endpoint failed; the link lets its endpoints go")
+        }
+    }
+}
+
+/// The stream is over: its reader takes nothing more, its writer writes nothing more and lets
+/// its endpoint go, and whoever waits on either is told. What was read and not taken is still
+/// read first.
+fn gone(shared: &Shared) {
+    {
+        let mut incoming = lock(&shared.incoming);
+        incoming.closed = true;
+        incoming.stop = true;
+    }
+    {
+        let mut outgoing = lock(&shared.outgoing);
+        outgoing.failed = true;
+        outgoing.stop = true;
+    }
+    shared.arrived.notify_one();
+    shared.room.notify_one();
+    shared.work.notify_one();
+    shared.written.notify_one();
 }
 
 #[derive(Default)]
@@ -136,11 +165,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) struct Blocking(Arc<Shared>);
 
-/// The reading thread: reads until the end, keeping on through the host going away.
+/// The reading thread: reads until the end or an error, then closes its endpoint (it owns
+/// it) and stops the writer, so the stream holds none of them.
 fn reading(mut read: impl Read, shared: &Shared) {
     let mut chunk = [0_u8; CHUNK];
-    let mut wait = DOWN_FIRST;
-    let mut down = false;
     loop {
         if lock(&shared.incoming).stop {
             return;
@@ -148,35 +176,12 @@ fn reading(mut read: impl Read, shared: &Shared) {
         let len = match read.read(&mut chunk) {
             Ok(len) => len,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if verdict(&error) == Verdict::Down => {
-                if !down {
-                    info!(%error, "usb link: the host is away; the link waits for it");
-                    down = true;
-                }
-                // Asleep until the next try, or until the link is let go.
-                let incoming = lock(&shared.incoming);
-                if incoming.stop {
-                    return;
-                }
-                let (incoming, _) = shared
-                    .room
-                    .wait_timeout(incoming, wait)
-                    .unwrap_or_else(PoisonError::into_inner);
-                if incoming.stop {
-                    return;
-                }
-                wait = (wait * 2).min(DOWN_MOST);
-                continue;
-            }
             Err(error) => {
-                warn!(%error, "usb link: the endpoint failed; the link ends");
-                0
+                tell(&error);
+                gone(shared);
+                return;
             }
         };
-        if down && len > 0 {
-            info!("usb link: the host is back");
-            (down, wait) = (false, DOWN_FIRST);
-        }
         let mut incoming = lock(&shared.incoming);
         while !incoming.stop && incoming.bytes.len() + len > BUFFER {
             incoming = shared
@@ -191,40 +196,19 @@ fn reading(mut read: impl Read, shared: &Shared) {
             return;
         }
         incoming.bytes.extend(&chunk[..len]);
-        incoming.closed = len == 0;
         drop(incoming);
-        shared.arrived.notify_one();
         if len == 0 {
+            gone(shared);
             return;
         }
+        shared.arrived.notify_one();
     }
 }
 
-/// All of `bytes` to `write`. The host going away loses them, not the link.
-fn write_out(write: &mut impl Write, bytes: &[u8], down: &mut bool) -> io::Result<()> {
-    match write.write_all(bytes).and_then(|()| write.flush()) {
-        Ok(()) => {
-            if *down {
-                info!("usb link: the host is back");
-                *down = false;
-            }
-            Ok(())
-        }
-        Err(error) if verdict(&error) == Verdict::Down => {
-            if !*down {
-                info!(%error, lost = bytes.len(), "usb link: the host is away; bytes written are lost");
-                *down = true;
-            }
-            Ok(())
-        }
-        other => other,
-    }
-}
-
-/// The writing thread: writes what it is given until it is stopped or the endpoint ends.
+/// The writing thread: writes what it is given until it is stopped or the endpoint fails, then
+/// closes its endpoint (it owns it), and on a failure stops the reader too.
 fn writing(mut write: impl Write, shared: &Shared) {
     let mut mine = Vec::with_capacity(CHUNK);
-    let mut down = false;
     loop {
         {
             let mut outgoing = lock(&shared.outgoing);
@@ -240,20 +224,15 @@ fn writing(mut write: impl Write, shared: &Shared) {
             // The two buffers change hands, so neither is ever made again.
             std::mem::swap(&mut mine, &mut outgoing.bytes);
         }
-        let result = write_out(&mut write, &mine, &mut down);
-        if let Err(error) = &result {
-            warn!(%error, "usb link: the endpoint failed; the link ends");
-        }
+        let result = write.write_all(&mine).and_then(|()| write.flush());
         mine.clear();
-        let mut outgoing = lock(&shared.outgoing);
-        outgoing.busy = false;
-        outgoing.failed = result.is_err();
-        let failed = outgoing.failed;
-        drop(outgoing);
-        shared.written.notify_one();
-        if failed {
+        lock(&shared.outgoing).busy = false;
+        if let Err(error) = &result {
+            tell(error);
+            gone(shared);
             return;
         }
+        shared.written.notify_one();
     }
 }
 
@@ -373,6 +352,7 @@ impl Drop for Blocking {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -452,58 +432,77 @@ mod tests {
     }
 
     #[test]
-    fn the_host_away_is_kept_through_and_anything_else_is_the_end() {
+    fn the_host_away_is_told_from_a_failure() {
         use rustix::io::Errno;
-        assert_eq!(verdict(&os(Errno::SHUTDOWN)), Verdict::Down);
-        assert_eq!(verdict(&os(Errno::AGAIN)), Verdict::Down);
-        for end in [
-            Errno::BADMSG,
-            Errno::NODEV,
-            Errno::IO,
-            Errno::PIPE,
-            Errno::BADF,
-        ] {
+        for down in [Errno::SHUTDOWN, Errno::AGAIN, Errno::IO] {
+            assert_eq!(verdict(&os(down)), Verdict::Down, "{down:?}");
+        }
+        for end in [Errno::BADMSG, Errno::NODEV, Errno::PIPE, Errno::BADF] {
             assert_eq!(verdict(&os(end)), Verdict::End, "{end:?}");
         }
         assert_eq!(verdict(&io::Error::other("no code")), Verdict::End);
     }
 
+    /// The most a host away may take for both endpoints to be closed: their threads are woken
+    /// at once, and this is far above what that takes.
+    const LET_GO: Duration = Duration::from_secs(2);
+
+    async fn closed_within(what: &str, closed: &AtomicBool) {
+        let since = Instant::now();
+        while !closed.load(Ordering::SeqCst) {
+            assert!(
+                since.elapsed() < LET_GO,
+                "{what} still held after {LET_GO:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
     #[test]
-    fn reading_goes_on_through_the_host_going_away_and_ends_on_anything_else() {
+    fn the_host_away_on_a_read_lets_both_endpoints_go_and_ends_the_stream() {
+        use rustix::io::Errno;
+        for away in [Errno::SHUTDOWN, Errno::IO, Errno::AGAIN] {
+            run(async {
+                let (read, _, read_closed) =
+                    Script::new(vec![Ok(b"before".to_vec()), Err(os(away))]);
+                let (write, _, write_closed) = Script::new(Vec::new());
+                let link = Blocking::start(read, write).expect("start");
+                let mut got = Vec::new();
+                let mut buf = [0_u8; 64];
+                loop {
+                    let len = link.read(&mut buf).await.expect("read");
+                    if len == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..len]);
+                }
+                // What came before is read, then the end; and the link, still held here,
+                // holds neither endpoint.
+                assert_eq!(got, b"before", "{away:?}");
+                closed_within("the endpoint read", &read_closed).await;
+                closed_within("the endpoint written", &write_closed).await;
+                assert!(link.write(b"after").await.is_err(), "{away:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn the_host_away_on_a_write_lets_it_go_and_ends_the_stream_at_once() {
         use rustix::io::Errno;
         run(async {
-            let (read, _, read_closed) = Script::new(vec![
-                Ok(b"before ".to_vec()),
-                Err(os(Errno::SHUTDOWN)),
-                Err(os(Errno::AGAIN)),
-                Err(os(Errno::AGAIN)),
-                Ok(b"after".to_vec()),
-                Err(os(Errno::BADMSG)),
-            ]);
-            let (write, _, write_closed) = Script::new(Vec::new());
-            let link = Blocking::start(read, write).expect("start");
-            let mut got = Vec::new();
-            let mut buf = [0_u8; 64];
-            loop {
-                let len = link.read(&mut buf).await.expect("read");
-                if len == 0 {
-                    break;
-                }
-                got.extend_from_slice(&buf[..len]);
-            }
-            // Every byte from before and after the host was away, then the end.
-            assert_eq!(got, b"before after");
-            until("the endpoint read is closed", || {
-                read_closed.load(Ordering::SeqCst)
-            })
-            .await;
-            // The other endpoint is closed when the link is let go.
-            assert!(!write_closed.load(Ordering::SeqCst));
-            drop(link);
-            until("the endpoint written is closed", || {
-                write_closed.load(Ordering::SeqCst)
-            })
-            .await;
+            let (host, endpoint) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (write, written, write_closed) =
+                Script::new(vec![Ok(Vec::new()), Err(os(Errno::SHUTDOWN))]);
+            let link = Blocking::start(Gated(endpoint), write).expect("start");
+            assert_eq!(link.write(b"one").await.expect("written"), 3);
+            assert!(link.write(b"lost").await.is_err());
+            assert_eq!(&*lock(&written), b"one");
+            closed_within("the endpoint written", &write_closed).await;
+            // The stream is over though its reader is still in a read, which only the endpoint
+            // can end (a function disabled ends it too); then that endpoint closes as well.
+            let mut buf = [0_u8; 8];
+            assert_eq!(link.read(&mut buf).await.expect("read"), 0);
+            drop(host);
         });
     }
 
@@ -559,34 +558,6 @@ mod tests {
             let mut buf = [0_u8; 64];
             let len = next.read(&mut buf).await.expect("read");
             assert_eq!(&buf[..len], b"hello after");
-        });
-    }
-
-    #[test]
-    fn bytes_written_while_the_host_is_away_are_lost_not_the_link() {
-        use rustix::io::Errno;
-        run(async {
-            let (read, _, _) = Script::new(Vec::new());
-            let (write, written, closed) = Script::new(vec![
-                Ok(Vec::new()),
-                Err(os(Errno::SHUTDOWN)),
-                Err(os(Errno::AGAIN)),
-                Ok(Vec::new()),
-                Err(os(Errno::BADMSG)),
-            ]);
-            let link = Blocking::start(read, write).expect("start");
-            assert_eq!(link.write(b"one ").await.expect("written"), 4);
-            assert_eq!(link.write(b"lost ").await.expect("lost, not failed"), 5);
-            assert_eq!(link.write(b"lost too ").await.expect("lost, not failed"), 9);
-            assert_eq!(link.write(b"two").await.expect("written"), 3);
-            assert_eq!(&*lock(&written), b"one two");
-            // Any other error is the end of writing, and of the endpoint.
-            assert!(link.write(b"never").await.is_err());
-            until("the endpoint written is closed", || {
-                closed.load(Ordering::SeqCst)
-            })
-            .await;
-            assert!(link.write(b"after").await.is_err());
         });
     }
 
