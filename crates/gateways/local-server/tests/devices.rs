@@ -2,11 +2,13 @@
 //! built from the device crates and runs on one end of a pseudo-terminal standing in for the
 //! port, the local server finds it by its hello, and an ordinary client finds its resource,
 //! runs its action with 4 KiB of arguments and back, and reads 4 KiB samples of its topic.
-//! Unplugged, the resource is lost; plugged in again, ready.
+//! Unplugged, the resource is lost; plugged in again, ready. A device that panics and drops off
+//! USB has what it printed as its port's last fault, in the listing of ports.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,8 +23,9 @@ use orion_device_actions::{ActionSpec, Actions, Heard as Run};
 use orion_device_core::{DeviceConfig, StreamDevice};
 use orion_device_topics::{Field, FieldType, TopicSpec, Topics};
 use orion_local_server::{
-    Candidate, LocalServer, LocalServerConfig, PortSource, PortState, PortsConfig,
+    Candidate, LocalServer, LocalServerConfig, PortSource, PortState, PortsConfig, UsbIds,
 };
+use orion_scratch::Scratch;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
 /// The payload each way: what a firmware of the product carries at most.
@@ -298,4 +301,78 @@ fn a_device_on_a_usb_serial_port_is_a_resource_any_client_drives_with_4_kib_payl
         .push(Candidate { path, usb: None });
     let _firmware = Firmware::start(port);
     resource(&client, ResourceState::Ready);
+}
+
+/// What a firmware's panic handler prints: text, never a frame.
+const PANIC: &str = "\r\npanicked at src/main.rs:42:5:\r\nsupport.panic asked for it\r\n";
+
+/// A USB serial chip that resets drops off the bus and comes back on the same path, here a
+/// link standing for `/dev/ttyACM3` pointed at a new pseudo-terminal: the listing of ports has
+/// what the device printed before it went as the port's last fault.
+#[test]
+fn the_listing_of_ports_has_what_a_device_printed_before_it_dropped_off_usb() {
+    let root = Scratch::new("local-server-panic");
+    let path = root.path().join("ttyACM3");
+    let candidate = Candidate {
+        path: path.clone(),
+        usb: Some(UsbIds {
+            vid: 0x303a,
+            pid: 0x1001,
+            serial: Some("9C:CC:01:D7:D8:B4".to_owned()),
+            product: Some("USB JTAG/serial debug unit".to_owned()),
+        }),
+    };
+    let server = LocalServer::start(LocalServerConfig {
+        node_name: "desk".parse().expect("name"),
+        peer_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+        mdns: false,
+        nt4: None,
+        devices: Some(PortsConfig {
+            source: PortSource::Listed(Arc::new(move || vec![candidate.clone()])),
+            listen_for: Duration::from_millis(800),
+            scan_every: Duration::from_millis(50),
+            ..PortsConfig::default()
+        }),
+        ..LocalServerConfig::default()
+    })
+    .expect("start the local server");
+    let (mut port, first) = pty();
+    symlink(&first, &path).expect("link");
+    let firmware = Firmware::start(port.try_clone().expect("dup"));
+    until("serving", || {
+        matches!(port_state(&server, &path), Some(PortState::Serving { .. })).then_some(())
+    });
+    let listed = |server: &LocalServer| {
+        server
+            .device_ports()
+            .into_iter()
+            .find(|port| port.path == path)
+    };
+    assert_eq!(listed(&server).and_then(|port| port.last_fault), None);
+
+    // It panics: its text goes over the line, then the chip resets and the port goes.
+    drop(firmware);
+    port.write_all(PANIC.as_bytes()).expect("panic text");
+    // Read off the line before the port goes, as USB delivers it before the reset.
+    std::thread::sleep(Duration::from_millis(100));
+    drop(port);
+    std::fs::remove_file(&path).expect("unlink");
+    let fault = until("the fault listed", || {
+        listed(&server).and_then(|port| port.last_fault)
+    });
+    assert_eq!(fault.text, PANIC.replace('\r', ""));
+
+    // Back on the same path, starting over: served, the fault still listed with the port.
+    let (port, again) = pty();
+    symlink(&again, &path).expect("link");
+    let _firmware = Firmware::start(port);
+    until("serving again", || {
+        matches!(port_state(&server, &path), Some(PortState::Serving { .. })).then_some(())
+    });
+    let port = listed(&server).expect("listed");
+    assert_eq!(port.last_fault, Some(fault));
+    assert_eq!(
+        port.usb.and_then(|usb| usb.serial).as_deref(),
+        Some("9C:CC:01:D7:D8:B4")
+    );
 }

@@ -574,3 +574,60 @@ fn a_device_s_hello_after_its_panic_starts_its_session_at_once_and_the_fault_is_
         assert_eq!(fault.text, PANIC.replace('\r', ""));
     });
 }
+
+/// A USB serial chip that resets drops off the bus and comes back on the same path: here a
+/// link standing for `/dev/ttyACM3`, pointed at a new pseudo-terminal. What the device printed
+/// just before is its port's fault, whether the computer saw the port go from its list or not.
+#[test]
+fn what_a_device_printed_before_it_dropped_off_usb_is_its_fault_when_it_is_back_on_the_same_path() {
+    for seen_gone in [false, true] {
+        run(async {
+            let comm = comm();
+            let plugged = Plugged::default();
+            let root = Scratch::new("serial-ports-reenumerate");
+            let path = root.path().join("ttyACM3");
+            let (mut port, first) = pty();
+            symlink(&first, &path).expect("link");
+            plugged.plug(&path, "9C:CC:01:D7:D8:B4");
+            let ports = DevicePorts::start(&comm, plugged.config());
+            let control = Rc::new(Control::default());
+            let device_on = controlled(&port, "c3", control.clone());
+            until("served", || session(&comm, "c3")).await;
+
+            // It panics: its text goes over the line, then the chip resets and its port goes.
+            control.quiet.set(true);
+            port.write_all(PANIC.as_bytes()).expect("panic text");
+            // Read off the line before the port goes, as USB delivers it before the reset.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if seen_gone {
+                plugged.unplug(&path);
+            }
+            drop(device_on);
+            drop(port);
+            std::fs::remove_file(&path).expect("unlink");
+            until("the session over", || !session(&comm, "c3")).await;
+            if seen_gone {
+                until("the port forgotten", || state(&ports, &path).is_none()).await;
+            }
+
+            // Back on the same path, the same USB device, starting over.
+            let (port, again) = pty();
+            symlink(&again, &path).expect("link");
+            if seen_gone {
+                plugged.plug(&path, "9C:CC:01:D7:D8:B4");
+            }
+            let _device_on = device(&port, "c3");
+            until("served again", || session(&comm, "c3")).await;
+            until("serving again", || {
+                matches!(state(&ports, &path), Some(PortState::Serving { .. }))
+            })
+            .await;
+            let fault = status(&ports, &path).and_then(|port| port.last_fault);
+            assert_eq!(
+                fault.map(|fault| fault.text),
+                Some(PANIC.replace('\r', "")),
+                "seen gone: {seen_gone}"
+            );
+        });
+    }
+}
