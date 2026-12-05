@@ -977,6 +977,11 @@ From here the changes landed on `next` directly, without a brief. Each is named 
   a same-path USB re-enumeration (`ecce89f4`). No interface changes; no wire changes; level 12.
 - **Round 8, 2026-12-05.** The shm crates are pinned at the device library's `a70a733b`; their
   sources are the same as at `16b8e448`. No interface changes; no wire changes; level 12.
+- **Round 9, 2026-12-05.** A USB link over endpoints lets every endpoint file go when the host
+  goes away (`ESHUTDOWN`, `EAGAIN`, `EIO`) and waits for the next offer, which the holder makes
+  once the function is back (`9af880cf`); endpoints offered non-blocking are made blocking
+  (`a8219971`). The shm crates are pinned at the device library's `ca72f3a4`; their sources are
+  the same as at `16b8e448`. No interface changes; no wire changes; level 12.
 
 ## Builds
 
