@@ -119,12 +119,14 @@ impl Drop for Logic {
 }
 
 pub fn until<T>(what: &str, mut done: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut bound = orion_usable::Bound::new(Duration::from_secs(15));
     loop {
         if let Some(value) = done() {
             return value;
         }
-        assert!(Instant::now() < deadline, "{what}");
+        if let Some(over) = bound.over() {
+            panic!("{what}: {over}");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }

@@ -1595,6 +1595,7 @@ dependencies = [
  "orion-node-app",
  "orion-scratch",
  "orion-stubs",
+ "orion-usable",
  "orion-wire",
  "rustix",
  "tokio",

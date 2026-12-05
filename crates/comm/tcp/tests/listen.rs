@@ -60,6 +60,9 @@ fn a_taken_address_is_tried_again_until_it_is_free() {
     });
 }
 
+// Keeping a listener to a named interface is Linux's (`SO_BINDTODEVICE`); elsewhere the
+// carrier refuses it, so this is tested where it is offered.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_way_in_listens_on_one_interface_when_told_and_none_that_is_not_there() {
     run(async {
@@ -98,6 +101,7 @@ fn the_way_in_listens_on_one_interface_when_told_and_none_that_is_not_there() {
 }
 
 /// A network interface other than loopback that is up, if this machine has one.
+#[cfg(target_os = "linux")]
 fn up_interface() -> Option<String> {
     std::fs::read_dir("/sys/class/net")
         .ok()?

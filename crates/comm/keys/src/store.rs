@@ -392,7 +392,12 @@ impl Keys {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             std::fs::rename(&temporary, dir.join(TRUST_FILE))?;
-            std::fs::File::open(dir)?.sync_all()
+            // The rename is kept through a power cut once its directory is synced. A
+            // directory opens as a file only on Unix: Windows refuses it ("Access is
+            // denied"), and has no call for this.
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
         };
         write().map_err(KeysError::Store)
     }

@@ -25,3 +25,13 @@ filter = '''
   | test(=tcp::a_dialer_never_gives_up_and_never_slows_down)
 '''
 priority = 50
+
+# The fleet soak tests each run five simulated boards and a host as about sixteen threads, and
+# those threads pace themselves on the clock: a board's heartbeat, the host's liveness windows.
+# Counted as one thread each, four of them ran side by side on a four-processor runner and
+# starved each other: a healthy board went unheard past its window, and the state a test waits
+# for never came (docs/flakes.md). Each takes four of the run's threads, so they run one at a
+# time where there are four and a few at a time where there are more.
+[[profile.default.overrides]]
+filter = 'package(=orion-device-tests) & test(/^fleet_/)'
+threads-required = 4

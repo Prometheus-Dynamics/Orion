@@ -89,19 +89,17 @@ UNSAFE_FILES = ("crates/core/wire/src/crc.rs", "crates/testing/sample-executor/s
 # Network stacks the design names, and the only crates that may hold them.
 NET_DEPS = {"hyper", "axum", "reqwest", "ureq", "http", "h2", "h3", "quinn", "quiche", "rustls", "tokio-rustls", "tonic", "actix-web"}
 NET_OK = ("crates/node/files-pull",)
-# Other libraries and products go by their role (the camera library, the device library, the
-# graph runtime, the product).
+# Names are allowed; building for one named product where the code could be general is not. A
+# rule like that cannot be checked by a pattern, so the pattern is kept only where it is a true
+# sign of it: the layers every product shares (core, the comm core, node logic, the client),
+# where a product's or a board's name is where a special case for it would start. The
+# microcontroller ports, the gateways, the examples, the tests, the scripts and the notes name
+# what they are for.
 PRODUCT = re.compile(
     r"\b(photon|photonvision|helios|atlas|lemnos|lemnosd|styx|eidos|raze|daedalus|daedalusd|cm5|raspberry|bcm2712|roborio|wpilib|frc|robots?|apriltag|opencv|libcamera)\b",
     re.I,
 )
-# Where the names stay: the NT4 crates, whose protocol's own vocabulary they are; the record of
-# the NT4 client run, which quotes that vocabulary from a real server; this file; and the lock
-# file's dependency names. A manifest's `git = "..."` is where a dependency is fetched from, an
-# address and not a mention, and is not looked at; nor is a lock file's `source = "..."`.
-PRODUCT_OK = (
-    "scripts/check-boundaries.sh", "crates/gateways/nt4", "testing/board-runs/F8.md", "Cargo.lock",
-)
+PRODUCT_IN = ("crates/core/", "crates/comm/", "crates/node/", "crates/client/")
 LIMIT = 800
 
 
@@ -163,12 +161,10 @@ for rel in listed:
                 code = line.split("//", 1)[0]
                 if re.search(r"\bunsafe\b", code) and "tests/ui/" not in rel:
                     errors.append(f"{rel}:{number}: unsafe outside the allowed crates")
-    if not rel.startswith(PRODUCT_OK):
+    if rel.startswith(PRODUCT_IN):
         for number, line in enumerate(text.splitlines(), 1):
             if rel.endswith("Cargo.toml"):
                 line = re.sub(r'git = "[^"]*"', 'git = ""', line)
-            if rel.endswith("Cargo.lock"):
-                line = re.sub(r'source = "[^"]*"', 'source = ""', line)
             match = PRODUCT.search(line)
             if match:
                 errors.append(f"{rel}:{number}: product name '{match.group(0)}'")

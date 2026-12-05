@@ -219,13 +219,16 @@ lane_names=()
 # `parallel`, as always: every lane starts at once, each with cargo's -j of its own.
 # `matrix-after-tests`: the feature matrix starts when the tests step ends, passed or failed;
 # a failed tests step still waits for every lane and prints what each said, so a red matrix is
-# never hidden behind it. `shared-jobs`: every cargo and rustc of the gate takes its jobs from
+# never hidden behind it. `lanes-after-tests`: every lane starts when the tests step ends, the same
+# way: the tests have the gate's processors to themselves, for a gate held to a few of them,
+# where the lanes' builds beside the tests starve the ones that keep time (docs/flakes.md, the
+# fleet soaks). `shared-jobs`: every cargo and rustc of the gate takes its jobs from
 # one jobserver, as many as the processors the gate has, beside each one's own -j.
 # GATE_TRACE_LANES=FILE writes each lane's command line there as it starts, and when.
 schedule="${GATE_LANE_SCHEDULE:-parallel}"
 case "$schedule" in
-  parallel | matrix-after-tests | shared-jobs) ;;
-  *) echo "gate: GATE_LANE_SCHEDULE is parallel, matrix-after-tests or shared-jobs, not '$schedule'" >&2; exit 2 ;;
+  parallel | matrix-after-tests | lanes-after-tests | shared-jobs) ;;
+  *) echo "gate: GATE_LANE_SCHEDULE is parallel, matrix-after-tests, lanes-after-tests or shared-jobs, not '$schedule'" >&2; exit 2 ;;
 esac
 deferred=()
 if [ "$schedule" = shared-jobs ]; then
@@ -286,8 +289,9 @@ lane() {
   fi
   if [ "$part" = "$name" ]; then
     lane_steps "$@"
-  elif [ -z "$part" ] && [ "$schedule" = matrix-after-tests ] && [ "$name" = matrix ]; then
-    deferred=("$name" "$@")
+  elif [ -z "$part" ] && { [ "$schedule" = lanes-after-tests ] || { [ "$schedule" = matrix-after-tests ] && [ "$name" = matrix ]; }; }; then
+    # One held lane to an entry: its name and its steps, quoted to be read back whole.
+    deferred+=("$(printf '%q ' "$name" "$@")")
   elif [ -z "$part" ]; then
     lane_start "$name" now "$@"
   fi
@@ -317,9 +321,14 @@ lane_start() {
   lane_pids+=("$!")
   lane_names+=("$name")
 }
-# The lanes held for after the tests step (GATE_LANE_SCHEDULE=matrix-after-tests), started.
+# The lanes held for after the tests step (GATE_LANE_SCHEDULE=matrix-after-tests or
+# lanes-after-tests), started.
 start_deferred() {
-  [ "${#deferred[@]}" -eq 0 ] || lane_start "${deferred[0]}" "after-tests" "${deferred[@]:1}"
+  local held
+  for held in ${deferred[@]+"${deferred[@]}"}; do
+    eval "set -- $held"
+    lane_start "$1" "after-tests" "${@:2}"
+  done
   deferred=()
 }
 # tests_step <label> <WALL:CPU> <command...>: a step, then the lanes held for after it started,
@@ -828,7 +837,7 @@ if compgen -G "crates/*/*/Cargo.toml" > /dev/null; then
   fi
   main format 12:3 cargo fmt --all --check
 
-  if [ "$schedule" = matrix-after-tests ] && [ -z "$part" ]; then
+  if { [ "$schedule" = matrix-after-tests ] || [ "$schedule" = lanes-after-tests ]; } && [ -z "$part" ]; then
     tests_step tests 630:647 tests
   else
     main tests 630:647 tests

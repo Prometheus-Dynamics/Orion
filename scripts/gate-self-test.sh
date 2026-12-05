@@ -82,6 +82,16 @@ run red "a lane held for after a green tests step, red itself" \
   'schedule=matrix-after-tests; lane matrix late 1:1 false; tests_step t 1:1 true; join_lanes' 't: [0-9]+ s' 'FAILED: late'
 run green "a lane held for after a green tests step" \
   'schedule=matrix-after-tests; lane matrix late 1:1 true; tests_step t 1:1 true; join_lanes' 'late: [0-9]+ s'
+# GATE_LANE_SCHEDULE=lanes-after-tests: every lane held, each started when the tests step ends
+# (a second later here, and no sooner) with all its steps, a label of two words among them; one
+# of them red is printed.
+run green "every lane held for after a green tests step" \
+  'schedule=lanes-after-tests; lane a "first one" 1:1 true -- second 1:1 true; lane b other 1:1 true; tests_step t 1:1 sleep 1; join_lanes' \
+  'first one: [0-9]+ s' 'second: [0-9]+ s' 'other: [0-9]+ s' 'lane a: started at [1-9]' 'lane b: started at [1-9]'
+run red "every lane held for after a green tests step, one red" \
+  'schedule=lanes-after-tests; lane a one 1:1 true; lane b late 1:1 false; tests_step t 1:1 true; join_lanes' 'one: [0-9]+ s' 'FAILED: late'
+run red "every lane held for after a red tests step, one red" \
+  'schedule=lanes-after-tests; lane a one 1:1 true; lane b late 1:1 false; tests_step t 1:1 false' '^==> t' 'FAILED: late'
 
 # A pass record only after a pass: a red lane item writes none, a green one does.
 printf 'red\tplanted-red\trun\ngreen\tplanted-green\trun\n' > "$work/lanes/state"
