@@ -26,6 +26,7 @@ orion-scratch = { path = "../../testing/scratch" }
 
 # The tests drive pseudo-terminals, on Linux.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+orion-device-core = { path = "../../device/core" }
 orion-msg-session = { path = "../../core/msg-session" }
 rustix = { version = "1", default-features = false, features = ["std", "pty", "termios"] }
 tokio = { workspace = true, features = ["rt", "time", "macros", "net"] }

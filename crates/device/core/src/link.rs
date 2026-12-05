@@ -147,6 +147,10 @@ pub struct Link<const TX: usize> {
     out: [u8; TX],
     out_len: usize,
     sending: Sending,
+    /// A delimiter goes on a byte stream before the next frame: the device started, or a
+    /// session ended. What the device printed before it (boot text, a panic) is then a packet
+    /// of its own, and the hello after it decodes the first time.
+    lead: bool,
     /// Attempts rejected with `SendError::Busy` (tracked only with embedded-io adapters).
     #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
     busy_drops: u32,
@@ -178,6 +182,7 @@ impl<const TX: usize> Link<TX> {
             out: [0; TX],
             out_len: 0,
             sending: Sending::Nothing,
+            lead: true,
             #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
             busy_drops: 0,
         }
@@ -305,6 +310,7 @@ impl<const TX: usize> Link<TX> {
             }
         }
         self.next_at = now;
+        self.lead = true;
     }
 
     /// Resets session and framing state for a brand-new transport connection.
@@ -322,6 +328,7 @@ impl<const TX: usize> Link<TX> {
         self.out_len = 0;
         self.owed_pong = None;
         self.sending = Sending::Nothing;
+        self.lead = true;
     }
 
     /// Timers. `now_ms` is a millisecond counter that only goes forward, and may wrap.
@@ -524,9 +531,30 @@ impl<const TX: usize> Link<TX> {
         self.sending = Sending::Nothing;
     }
 
+    /// Whether the delimiter is due now: one is owed, a frame is waiting and none is part
+    /// sent.
+    pub(crate) fn lead_due(&mut self) -> bool {
+        self.lead
+            && matches!(self.sending, Sending::Nothing | Sending::Fresh { .. })
+            && self.current().is_some()
+    }
+
+    /// The delimiter owed went out.
+    pub(crate) const fn led(&mut self) {
+        self.lead = false;
+    }
+
     pub(crate) fn transmit(&mut self, out: &mut [u8]) -> usize {
         let mut written = 0;
         while written < out.len() {
+            if self.lead_due() {
+                if let Some(byte) = out.get_mut(written) {
+                    *byte = 0;
+                }
+                written += 1;
+                self.led();
+                continue;
+            }
             let Some(own) = self.current() else {
                 break;
             };

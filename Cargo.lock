@@ -2355,6 +2355,7 @@ dependencies = [
 name = "orion-serial-ports"
 version = "1.0.1-dev"
 dependencies = [
+ "orion-device-core",
  "orion-link-serial",
  "orion-msg-session",
  "orion-scratch",

@@ -1242,7 +1242,10 @@ CDC-ACM port alike.
   device's own: untrusted. The fault stays, across the next session and across unplugging for
   a port that says its USB serial number, until another session ends with one. A port whose
   link holds it with no session open is `Listening`: a board that restarts after a panic comes
-  back with no unplugging.
+  back with no unplugging. A device built on the device crates (`StreamDevice`, `StreamPort`,
+  `AsyncStreamPort`) sends a `0x00` before its first frame after it starts, is reset, or its
+  session ends: what it printed before is then a packet of its own, its hello decodes the first
+  time, and the fault holds the printed text alone. A firmware of its own does the same.
 - **Let go on request.** `LocalServer::release_port` closes a port and leaves it alone, for a
   flasher or a console; `listen_again` takes it back. `device_ports()` says each port's state.
 - A port another program has open, or that does not open, waits (`Waiting`, saying why) and is

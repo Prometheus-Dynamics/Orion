@@ -118,6 +118,12 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
                 frames = frames.wrapping_add(1);
             }
         }
+        // The delimiter owed after a start, so the frame is a packet of its own.
+        if self.link.lead_due() {
+            writer.write_all(&[0]).await?;
+            total += 1;
+            self.link.led();
+        }
         while let Some((own, bytes)) = self.link.stream_tx_whole() {
             total += write_cobs_direct_async(writer, bytes).await?;
             self.link.stream_tx_done(own);

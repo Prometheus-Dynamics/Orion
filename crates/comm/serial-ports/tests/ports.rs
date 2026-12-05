@@ -10,8 +10,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use orion_device_core::{DeviceConfig, State, StreamDevice};
 use orion_msg_session::{Hello, Ping, Roles};
 use orion_scratch::Scratch;
 use orion_serial_ports::list::usb_ports_in;
@@ -65,7 +66,10 @@ async fn send<B: Body>(tx: &pipe::Sender, body: &B, seq: u16) {
     let (mut frame, mut wire) = ([0_u8; 256], [0_u8; 300]);
     let len = encode_body(body, seq, &mut frame).expect("encode");
     let len = encode_frame(&frame[..len], &mut wire).expect("cobs");
-    let mut bytes = &wire[..len];
+    write(tx, &wire[..len]).await;
+}
+
+async fn write(tx: &pipe::Sender, mut bytes: &[u8]) {
     while !bytes.is_empty() {
         if tx.writable().await.is_err() {
             return;
@@ -143,6 +147,53 @@ fn controlled(master: &File, name: &'static str, control: Rc<Control>) -> Device
                             _ => {}
                         }
                     }
+                }
+            }
+        }
+    }))
+}
+
+/// A device built on the device crates' own [`StreamDevice`], started again on each restart.
+/// After a restart its clock stands still while it has no session, so it says hello once and
+/// never again: a hello the computer cannot read is never followed by another. Before its first
+/// session it says hello until the computer has opened its port.
+fn stream_device(master: &File, name: &'static str, control: Rc<Control>) -> Device {
+    let rx = pipe::Receiver::from_file_unchecked(master.try_clone().expect("dup")).expect("rx");
+    let tx = pipe::Sender::from_file_unchecked(master.try_clone().expect("dup")).expect("tx");
+    Device(tokio::task::spawn_local(async move {
+        let begun = Instant::now();
+        let ms = || u32::try_from(begun.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let start = || Box::new(StreamDevice::<512, 512>::new(DeviceConfig::new(name)));
+        let mut device = start();
+        let mut started_at = None;
+        let (mut out, mut chunk) = ([0_u8; 256], [0_u8; 256]);
+        loop {
+            if control.restart.take() {
+                device = start();
+                started_at = Some(ms());
+            }
+            if !control.quiet.get() {
+                let connected = device.link.state() == State::Connected;
+                device.link.poll(match started_at {
+                    Some(at) if !connected => at,
+                    _ => ms(),
+                });
+                while device.link.next_event().is_some() {}
+                loop {
+                    let n = device.transmit(&mut out);
+                    if n == 0 {
+                        break;
+                    }
+                    write(&tx, &out[..n]).await;
+                }
+            }
+            if let Ok(Ok(())) = tokio::time::timeout(Duration::from_millis(20), rx.readable()).await
+            {
+                match rx.try_read(&mut chunk) {
+                    Ok(len) if len > 0 && !control.quiet.get() => {
+                        device.receive(&chunk[..len], |_, _| {});
+                    }
+                    Ok(_) | Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
             }
         }
@@ -491,5 +542,35 @@ fn a_port_gone_with_a_fault_has_it_when_it_is_back() {
         until("served again", || session(&comm, "mcu")).await;
         let fault = status(&ports, &path).and_then(|port| port.last_fault);
         assert_eq!(fault.map(|fault| fault.text), Some(PANIC.replace('\r', "")));
+    });
+}
+
+#[test]
+fn a_device_s_hello_after_its_panic_starts_its_session_at_once_and_the_fault_is_the_panic_alone() {
+    run(async {
+        let comm = comm();
+        let plugged = Plugged::default();
+        let (mut port, path) = pty();
+        plugged.plug(&path, "C5");
+        let ports = DevicePorts::start(&comm, plugged.config());
+        let control = Rc::new(Control::default());
+        let _device = stream_device(&port, "bench-c5", control.clone());
+        until("served", || session(&comm, "bench-c5")).await;
+
+        // It panics and its watchdog starts it at once: the one hello it says after the
+        // panic's text starts its session, and the fault is the text and nothing of the hello.
+        control.quiet.set(true);
+        port.write_all(PANIC.as_bytes()).expect("panic text");
+        control.restart.set(true);
+        control.quiet.set(false);
+        until("the fault", || {
+            status(&ports, &path).is_some_and(|port| port.last_fault.is_some())
+        })
+        .await;
+        until("served again", || session(&comm, "bench-c5")).await;
+        let fault = status(&ports, &path)
+            .and_then(|port| port.last_fault)
+            .expect("fault");
+        assert_eq!(fault.text, PANIC.replace('\r', ""));
     });
 }
