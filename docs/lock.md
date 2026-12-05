@@ -952,6 +952,12 @@ From here the changes landed on `next` directly, without a brief. Each is named 
   refuses; there it now leaves that out), and the test of a listener on a named interface runs on Linux only
   (both unproven on those systems: no runner here). No interface changes; no wire changes;
   level 12.
+- **Rounds 2 and 3, 2026-12-05.** A microcontroller on a computer's USB serial port is a
+  resource of the local server, found by its hello (`orion-serial-ports`, `orion-local-server`
+  feature `devices`); the serial link builds on macOS and Windows; the node's records are their
+  own crate, `orion-record-service` (`0782b28c`). The shm crates are pinned at the device
+  library's `16b8e448`; their sources are the same as at `553b481c`. No interface changes; no
+  wire changes; level 12.
 
 ## Builds
 
