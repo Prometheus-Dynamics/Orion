@@ -25,11 +25,14 @@
 - [wire.md](wire.md): the one wire every carrier speaks.
 - [ring.md](ring.md): the topic ring in shared memory.
 - [lock.md](lock.md): the lock revision: what changed since the last one everyone held, the
-  levels, and the known limits.
+  levels, and the known limits. Every change since is listed there, the newest last.
+- [flakes.md](flakes.md): each test that failed for a reason other than the change under it,
+  with its cause and its fix.
 
 ## Why it is this way
 
 - [design.md](design.md): the design, and [architecture.html](architecture.html), the same
-  with drawings.
+  with drawings. Its "Microcontrollers" section has the fleet of boards; "Two programs, five
+  forms" has Windows, macOS and the local server a desktop app runs.
 - [prs/](prs/): what each PR built, what proved it, and where it differs from its brief.
 - [release.md](release.md): what a release passes beyond the gate.

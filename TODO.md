@@ -384,6 +384,28 @@ Agreed with the libraries around Orion on 2026-11-11.
 
 - What wakes a graph. Every topic gives a subscriber something it can sleep on, so any answer works.
 - Pinning a graph to a core. A workload's placement has room for a CPU set (A9).
+- **The fleet soaks on a clock the test steps.** The five-board soaks in
+  `crates/testing/device-tests` (`fleet_*`, about 38 files) pace their simulated boards with
+  `Instant::now()` and assert rates and latencies against it, so a starved machine fails them
+  (`docs/flakes.md`). Their waits are bounded by usable time and nextest runs them a few at a
+  time; what is left is a clock the test owns: boards read it in place of the wall clock, and it
+  moves on only when every board has had its turn. Many of the files are at the 800-line limit,
+  so the clock goes in `tests/common`.
+- **For a release: macOS.** CI's client tests stopped at `orion-tcp`'s
+  `listen::the_way_in_listens_on_one_interface_when_told_and_none_that_is_not_there`, which
+  bound `lo`, Linux's alone. The test now runs on Linux only (2026-12-04, not run on macOS: no
+  runner here). The run stopped at that binary, so the crates after it have not run there yet.
+- **For a release: Windows.** Six `orion-keys` store tests failed with "Access is denied": a
+  save synced its directory by opening it as a file, which Windows refuses. Left out on Windows
+  (2026-12-04, linted for `x86_64-pc-windows-gnu`, not run there: no runner here).
+- **For a release: `orion-local-server` on Windows and macOS.** It is linted there and not
+  tested: add it to the client test list in `.github/workflows/next.yml` once the two above
+  are green.
+- **H8: CAN FD on a board.** `examples/stm32g4-device` over CAN FD is untested on a board;
+  it waits for one with a CAN FD transceiver.
+- I172 (the shm pins at the device library's unified toolchain revision) landed as `b1f3f9e2`
+  and is superseded by the pins since, now `553b481c`. I175 is dropped: nothing on `next` asks
+  for it.
 - [x] [C52b](docs/prs/C52b.md) A root login is all of root again; a connection's child holds nothing (wave 18; needs C52)
 - [x] [I6b](docs/prs/I6b.md) The board limits, tightened to what a board runs (wave 18; needs C52b)
 - [x] [C54](docs/prs/C54.md) A program is told a run is detached, and a deadline's end says so (wave 18; needs C53b)

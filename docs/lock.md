@@ -122,6 +122,11 @@ both numbers.
 A client asks for a level-1 feature only of a node at level 1 or above. Below it, the call fails
 with `ClientError::Level` and sends nothing. `docs/wire.md` is the reference.
 
+Those are the levels of the lock revision. `next` is at level 12 now: each level since is in
+"Since the lock revision" below with the change that added it (3 run handles, 4 file offers, 5
+the security precheck, 6 kept runs, 7 `based_on`, 8 history, 9 topic watch, 10 a stopped
+workload, 11 the host name, 12 the NT4 gateway's settings), and `docs/wire.md` has the table.
+
 ## Known limits
 
 - With security on, a lease written through another node is held by that node (`peer:<name>`),
@@ -886,6 +891,67 @@ what to change.
 - **I173.** In C, a board below a call's level is `ORION_E_VERSION` for every call, nothing
   sent: `orion_subscribe_back` asking for history gave `ORION_E_REFUSED` (**Change**, before
   the C library's first release; ABI minor 0). No wire changes; level 11.
+
+From here the changes landed on `next` directly, without a brief. Each is named by its commit.
+
+- **The fleet layer** (`d923da1b`, the merge of 142 commits; `5de7fd7e`, `77f29fa1`).
+  `orion_device_topics::Subscriptions<N>`; `orion_device_core::SocketDevice` and `StreamDevice`;
+  the fleet formats in `orion_wire` (the directory in `identity`, `clock`, `health`, `events`,
+  `param`, `calib`, `calibration`, `fleet_ctrl`, `election`, `mesh`, `pacing`, `relay_mux`,
+  `diag_alert`, `diag_snapshot`, `fault`, `power`, `ota_delta`, `ota_rollout`, `ota_staging`,
+  `sector_ota`, `preview`, `vision`, `vision_health`, `vision_sync`, `exposure_sync`,
+  `trigger_sync`, `fused_pose`, `perception`, `motion`, `robotics`), each with a publisher and a
+  subscriber in `orion_device_topics` (**Add**). They are payloads of topic samples: no session
+  kind was added, and an older node carries them as it carries any bytes. The codecs of every
+  wire module return an error and never panic. No level change; level 11.
+- **Rust 1.100.1** (`d078a622`, `4d51aa23`). The workspace's `rust-version` is 1.100.1; the 16
+  `no_std` crates keep `rust-version = "1.97"`, which the ESP32 toolchain builds. No interface
+  changes.
+- **The shm crates' pins** moved with the device library: `d90089c7` (I172, `b1f3f9e2`),
+  `c2950b2a`, `e37e50c2`, `8ddd1693`, `daa163ae` (`d409789e`). Layout unchanged.
+- **Faster records, sync, file roots and session framing** (`e31152f6`). The record store keys
+  its table by bytes in memory; what is saved on a board (`orion-persist`) and what sync
+  compares are the same bytes as before, so a board's saved records are read after the update.
+  No interface changes; no wire changes.
+- **Windows and macOS** (`8631067e`). The client crates build there, checked in the gate on
+  `x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`, `x86_64-apple-darwin` and
+  `aarch64-apple-darwin`: `orion-connect` (with `tokio`), `orion-server`, `orion-tcp`,
+  `orion-ws`, `orion-mdns`, `orion-discovery`, `orion-keys`, `orion-relay`,
+  `orion-device-gateway`, `orion-nt4`, `orion-buffers` and the client. Outside Linux a
+  listener kept to a named interface is refused (`Unsupported`) and no descriptor is passed.
+- **H8 on a board** (`7f8e922d`). `examples/stm32g4-device` takes `chip-stm32g5`; run on a
+  NUCLEO-G564RE over UART with software and hardware CRC (`testing/board-runs/H8.md`). The
+  CAN FD path is untested on a board.
+- **The NT4 gateway's settings over a session** (`ba1abc33`; **Add**, level 12,
+  `INTERFACE_LEVEL` 12): `NT4_CONFIG_SET` (`0xC3`), `NT4_CONFIG` (`0xC4`), `NT4_CONFIG_ASK`
+  (`0xC5`); `orion_msg_peers::Nt4Rule`, `Nt4ConfigSet`, `Nt4ConfigAsk`, `Nt4ConfigState`;
+  `Feature::Nt4Config`; `Orion::nt4_config`, `set_nt4_config`, `reset_nt4_config`;
+  `orion nt4 show|set|reset`; the grant `nt4.set` and the setting `nt4.uids`; kept in
+  `<state.dir>/nt4.conf`. In the broker, `Topics::declare_internal_telling`,
+  `withdraw_internal`, `LocalPublisher::declare_telling` and `withdraw`; in the gateways,
+  `Mapped::reconfigure`, `Gateway::reconfigure`, `ClientGateway::idle`, `reconfigure`, `stop`,
+  `active`, `config` (**Add**). A level-12 client never sends either request to a node below
+  it (`ClientError::Level`); `docs/wire.md` has the row.
+- **A local server, links that come back, and what a board is** (`eff90c72`).
+  `orion-local-server` (`LocalServer`, re-exported by `orion`'s feature `local-server`): an
+  Orion peer and an NT4 server in a desktop app's process, on Linux, Windows and macOS;
+  `Gateway::host`, `clients`, `topics` (**Add**). TCP keepalive on `orion-tcp`, `orion-ws` and
+  `orion-connect`, and a 15 s `TCP_USER_TIMEOUT` on Linux for the first and last; a writer
+  whose transport died is ended at once; a peer link gone quiet half-open is timed out, and a link pings at half
+  its heartbeat (**Change**: a dead link is seen sooner). The hello facts `hello.family`,
+  `hello.serial`, `hello.model`, `hello.name` (`ORION_HELLO_*`), the same as optional TXT keys
+  of `_orion._tcp` (`v=2`, appended), and `Node::fact`, `family`, `serial`, `model`,
+  `display_name` (**Add**). No new level; level 12.
+- **Round 1, 2026-12-04.** The licence is GPL-2.0-or-later, one `LICENSE` (it was MIT or
+  Apache-2.0). The shm crates are pinned at the device library's `553b481c`; their sources are
+  the same as at `daa163ae`. `scripts/narrow.sh` checks what a change touches and stamps the
+  tree for `scripts/push.sh`; the whole gate is for a release. The gate runs at nice 19 with
+  idle I/O, and `GATE_LANE_SCHEDULE` takes `lanes-after-tests`; the fleet soak tests take four of nextest's threads each and their waits
+  are bounded by usable time (tooling and tests, not an interface). On Windows the key store no
+  longer fails every save (it synced its directory by opening it as a file, which Windows
+  refuses; there it now leaves that out), and the test of a listener on a named interface runs on Linux only
+  (both unproven on those systems: no runner here). No interface changes; no wire changes;
+  level 12.
 
 ## Builds
 

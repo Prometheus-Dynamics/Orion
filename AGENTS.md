@@ -4,33 +4,42 @@
 and nothing here changes it. Read [`docs/design.md`](docs/design.md) first: it is the design
 everything here builds.
 
-The work is a pre-planned list of PRs into `next`.
+The planned list of PRs is built: [`TODO.md`](TODO.md) keeps it, and what is open is at its
+end. Work now comes from the team's coordinator, an item at a time, and lands on `next` directly.
+Orion is one of nine repositories worked on together, one session each; the others pin a revision
+of this one.
 
 ## If you are picking this up
 
 1. Read [`docs/design.md`](docs/design.md).
-2. Run `python3 scripts/pr-status.py` to see what's merged, open, ready and blocked.
-3. Take a PR marked ready and read its brief at `docs/prs/<id>.md`. The brief is the whole
-   assignment: what it needs, what it creates, which files on `dev` to read, what to build and what
-   proves it.
+2. Read the "Open" section of [`TODO.md`](TODO.md): what is not done, and what each item waits for.
+3. A brief at `docs/prs/<id>.md` is the record of what a landed PR built and what proved it;
+   `python3 scripts/pr-status.py` lists them. [`docs/lock.md`](docs/lock.md) says what changed
+   since, change by change.
 
-[`TODO.md`](TODO.md) is the full list.
+## Working here
 
-## Working a PR
-
-- Base branch `next`, working branch `pr/<id>` (for example `pr/A3`), one PR into `next`.
-- Read `dev` as a reference: `git fetch origin dev`, then `git show origin/dev:<path>`. Bring in only
-  what the brief lists, and rework it to fit. Never check out another agent's checkout.
-- A reading list naming another repository means that repository, under the same organization.
-  Those are references to read and are not added as dependencies unless the brief says.
-- Stay inside the paths your PR creates. Don't edit the root `Cargo.toml`, `TODO.md`, or a changelog.
-  Keeping to this is what lets many sessions run at once without conflicts.
+- Work lands on `next` by fast-forward: no pull requests, no force. A branch `pr/<id>` is for
+  work kept aside.
+- Read `dev` as a reference: `git fetch origin dev`, then `git show origin/dev:<path>`. Judge
+  `next` by what it does and what the product needs, never by what `dev` had. Never check out
+  another agent's checkout.
+- Another repository is read as a reference, and is not added as a dependency unless the work
+  says so. Something needed from another repository goes through the coordinator.
 - Add a crate by creating its directory under `crates/<folder>/`. Name it `orion-<directory>`.
   Inherit shared dependencies with `workspace = true`, and declare any others in your own crate.
-- If your PR needs a shared interface changed, stop and say so in the PR description. The interfaces
-  in the design change only through A-series or B-series PRs.
-- A PR merges when `scripts/gate.sh` passes on the merged tree. Paste the proof named in the
-  brief into the PR description.
+  The root `Cargo.toml` stays a glob.
+- A change to a shared interface (the wire, a level, the C surface, a fleet message's format) is
+  written in [`docs/lock.md`](docs/lock.md) in the change that makes it. The repositories that
+  use it catch up afterward.
+- A change lands when its checks pass on the tree to be committed. While developing that is
+  `scripts/narrow.sh`: the crates the change touches, and what reads the files outside the
+  crates; a change to notes, a licence or a manifest's words builds nothing. Name as arguments
+  the crates a change reaches beyond its own (a pin moved: the crates that use it). The whole
+  gate, `scripts/gate.sh`, is for a release. Either stamps the tree, and the commit carries its
+  `Gate-Lanes:` line. A local pass is enough: CI on GitHub is not waited on while developing.
+- A run that would be long is said to the coordinator before it starts. In the whole gate,
+  `--drop LANE:WHY` leaves out a lane the change does not touch.
 - Push with `scripts/push.sh REMOTE BRANCH`, never `git push`. A gate that passes stamps the
   exact tree it checked, and the script refuses any commit to `next` whose tree has no stamp:
   whoever lands runs the gate on the tree they will commit, and changes nothing until it ends.
@@ -52,13 +61,17 @@ The work is a pre-planned list of PRs into `next`.
    It runs `scripts/check-changed.sh`, the fail-before proof for its change (the test goes red
    with the change undone or mutated, green with it), and fmt and clippy on what it touched.
    Nothing lands on a red gate.
-2. Repeat runs are set by risk, and the count is stated in the PR: many runs only for a change
+2. Repeat runs are set by risk, and the count is stated in the commit: many runs only for a change
    to timing or concurrency; three for a join of branches that each passed, and for an ordinary
    change.
 3. A red landing gate is read and given a named cause before anything else runs. Never rerun
    in hope. A flake is fixed by its cause and recorded in `docs/flakes.md`.
 4. Concurrent heavy jobs (a gate, a check, a cross build) are capped to the cores they are
-   given. One gate at a time on a machine.
+   given. One gate at a time on a machine. The machine is shared with the other repositories'
+   sessions: heavy work runs at nice 19 with idle I/O (`scripts/work-env.sh`), at most six jobs,
+   one build at a time. A gate held to a few processors runs its lanes after its tests
+   (`GATE_LANE_SCHEDULE=lanes-after-tests`), so the tests that keep time are not starved by the
+   lanes' builds.
 5. A worker starts warm: it reuses a kept worktree and its target directory for its next item
    once the previous item has landed, or seeds a new one with `scripts/seed-target.sh`.
 6. A brief names the exact base commit and the files in scope, and is small enough to finish in
@@ -126,14 +139,28 @@ The work is a pre-planned list of PRs into `next`.
 - Hardware you can't reach is marked `untested on board`. Don't hold work back for a board run.
 - Timings count only when measured on the test board.
 - Never claim something works without having run it. Report failures with their output.
-- Never push tags. Never force-push `next` or `dev`. Don't change `dev`.
+- Never push tags. Never force-push `next` or `dev`. Don't change `dev`. Releases, tags and
+  version numbers are the user's.
+- Orion is licensed GPL-2.0-or-later ([`LICENSE`](LICENSE)). Third-party code keeps its own.
 - Don't estimate how long anything will take. Describe size by scope and risk.
-- No product names: other libraries and products go by their role (the camera library, the
-  device library, the product). The NT4 crates keep the protocol's own vocabulary, and
-  `scripts/check-boundaries.sh` holds the list.
-- Builds and scratch go on NVMe or SSD, never the Github HDD.
+- Names are allowed. What is not wanted is building something for one named product or board
+  where it could be built generally. Prefer a role to a name (the camera library, the device
+  library, the product) and keep a name where it is what makes the thing work. In the layers
+  every product shares (`crates/core`, `crates/comm`, `crates/node`, `crates/client`) a product's
+  or a board's name is still refused by `scripts/check-boundaries.sh`, which holds the list: a
+  special case for one product would start there.
+- The fleet layer (`crates/core/wire`'s fleet formats, `crates/device/topics`) is where a fleet
+  of microcontroller boards agrees what it says: clock sync, health, events, parameters, updates,
+  vision and motion data. To the comm core and node logic those are bytes in a topic's samples.
+- Tests wait on state, not on the clock.
+- One tree, `/mnt/nvme-wd/agy/wt/orion`, on `next`: every edit, build, commit and push happens
+  there, and no other worktree or clone is made. Every build and test goes through
+  `/mnt/nvme-wd/coordinator/bin/run.sh orion <command>` from inside it: the warm build folder
+  `/mnt/nvme-wd/agy/target/orion`, six jobs, the lowest CPU and disk priority. Nothing big goes
+  on the Github HDD, in `/tmp` (it is RAM) or under `~/.cache`.
 
 ## Board runs
 
-These need a real board, so they run in a local session on the user's machine after a PR merges.
-That session takes `/run/lock/board-gpu.lock`, uses the test board, and reports board timings only.
+These need a real board, so they wait for a board slot from the coordinator. A board is flashed
+only through the flasher (Atlas), with an image it has checked, and the `orion-recovery` binary
+is never left out of an image. Board timings are reported from the board only.

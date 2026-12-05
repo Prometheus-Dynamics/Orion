@@ -87,19 +87,22 @@ unless someone off the board asked for them.
 
 ```text
 crates/
-  core/      types, wire, msg-*, check, supervise, measure, config, log, values
-  device/    microcontroller side: core, topics, actions, firmware. no_std, size gated
+  core/      types, wire, msg-*, check, supervise, measure, config, log, values, identity,
+             backfill, net-handshake
+  device/    microcontroller side: core, topics, actions, firmware, probe. no_std, size gated
   client/    connect, topics, buffers, records, actions, files, executor, provider, orion, capi, ctl
-  comm/      server, unix, tcp, ws, link-*, broker*, topic-peers, outbound, keys, hello,
-             discovery, time, self-status, device-*, ssh*, recovery, relay, comm-app
-  node/      store, persist, workloads, workload-*, executors, sync, placement, actions*, files*,
-             resources, audit, node-app, assembly
-  gateways/  nt4, nt4-gateway, nt4-client-gateway
+  comm/      server, unix, tcp, ws, link-*, broker*, topic-peers, outbound, keys, hello, mdns,
+             discovery, time, self-status, device-gateway, file-offers, shell, ssh*, recovery,
+             relay, comm-app
+  node/      store, persist, workloads, executors, sync, placement, action-*, file-*, files-*,
+             resources, audit, dial, peer-links, reply, node-app, assembly
+  gateways/  nt4, nt4-gateway, nt4-client-gateway, local-server
   bins/      orion, orion-recovery
-  testing/   wire-vectors, ring-bench, drills
+  testing/   wire-vectors, ring-bench, drills, stubs, test-board, device-host, device-tests,
+             sample-executor, web-tests, scratch, usable
 web/         TypeScript client and the browser video example
-examples/    mcu-template, stm32g4-device, sample-executor. Their own workspaces
-docs/  scripts/  packaging/  testing/board-runs/
+examples/    mcu-template, stm32g4-device. Their own workspaces
+docs/  scripts/  packaging/  testing/board-runs/  testing/fuzz/
 ```
 
 The rings are not in it: `shm-ring` and its family are leaf crates hosted with the device
@@ -125,7 +128,13 @@ everyone else. They ship as one binary with modes `comm`, `node` and `ctl`, and 
 | Recovery (initramfs, flasher) | Wire, comm core, SSH and recovery shell |
 | Board Orion manages | Wire, client, comm core, SSH and recovery shell, node logic |
 | Guest (SystemCore, a PC) | Wire, client, comm core, node logic |
-| PC tool (orionctl) | Wire, client |
+| PC tool (orionctl) | Wire, client. Linux, Windows and macOS |
+| Desktop app | Wire, client and `orion-local-server`: an Orion peer and an NT4 server inside the app's own process, on rings in its heap. Linux, Windows and macOS |
+
+The board forms are Linux. The client crates (the Rust client, the C library, `orion`'s
+command line, the TCP and WebSocket carriers, mDNS, keys, the NT4 codec) build and are linted
+on Windows and macOS as well; what is Linux's alone there (shared memory passed by descriptor,
+a listener kept to a named interface) is compiled out and refused by name.
 
 | If this dies | What keeps working | How it comes back |
 | --- | --- | --- |
@@ -238,6 +247,11 @@ independent sample for a slow reader.
 | Another board | `orion+tcp` into a local copy of the ring |
 | Control programs | NT4 gateway: topics to NT4 and back, server or client. A topic reader in the comm core. Name mappings come from the product |
 | Tools | The same client, locally, over the network or over USB |
+| A desktop app | `orion-local-server` in the app's process: boards and NT4 tools connect to the workstation as they would to a controller, and the app changes the NT4 mappings while it runs |
+
+The NT4 gateway's settings (the server, the names, the period, what is published and accepted)
+can be changed over a session while the comm core runs, are kept across a restart, and can be
+put back to what the board's settings file says (interface level 12, `orion nt4`).
 
 ## Workloads
 
@@ -339,6 +353,27 @@ bound) over CAN FD.
 
 On the board, a device is a resource like any other: the device gateway in the comm core writes
 its record from what it declared and registered (see `docs/comm.md`, "Devices as resources").
+
+### A fleet of boards
+
+Several microcontroller boards on one host work as a fleet, and the device crates hold what
+that takes, all of it `no_std` and without allocation:
+
+- `Subscriptions<N>` (`crates/device/topics`): a firmware subscribes to topics as it publishes
+  them, from constants, and reads arriving samples where they lie in the receive buffer.
+- `SocketDevice` and `StreamDevice` (`crates/device/core`): a device session over a
+  length-prefixed socket or plain `orion+tcp`, beside the serial and CAN ports.
+- The fleet formats (`crates/core/wire`) with a publisher and a subscriber for each
+  (`crates/device/topics`): a directory of the boards by hardware identity with liveness and
+  eviction, clock sync, health, events with replay, parameters, calibration, update delivery
+  (staged, by sector, as a delta, as a rollout), election of a coordinator, and the vision,
+  motion and power data the boards share.
+
+Each format is a topic's payload: the comm core and node logic carry it as bytes and read none
+of it. `crates/testing/device-tests` runs each with five simulated boards against a real comm
+core. Those soaks pace their boards on the clock, so nextest gives each four of its threads
+(`.config/nextest.toml`) and a gate held to a few processors runs its lanes after its tests
+(`docs/flakes.md`); a clock the test steps is open in `TODO.md`.
 
 ## Size and memory
 
