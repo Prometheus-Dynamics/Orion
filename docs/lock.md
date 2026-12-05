@@ -984,6 +984,8 @@ From here the changes landed on `next` directly, without a brief. Each is named 
   the same as at `16b8e448`. No interface changes; no wire changes; level 12.
 - **Round 10, 2026-12-05.** The shm crates are pinned at the device library's `1ac5bf97`; their
   sources are the same as at `16b8e448`. No interface changes; no wire changes; level 12.
+- **Round 11, 2026-12-05.** The shm crates are pinned at the device library's `67152c12`; their
+  sources are the same as at `16b8e448`. No interface changes; no wire changes; level 12.
 
 ## Builds
 
