@@ -982,6 +982,8 @@ From here the changes landed on `next` directly, without a brief. Each is named 
   once the function is back (`9af880cf`); endpoints offered non-blocking are made blocking
   (`a8219971`). The shm crates are pinned at the device library's `ca72f3a4`; their sources are
   the same as at `16b8e448`. No interface changes; no wire changes; level 12.
+- **Round 10, 2026-12-05.** The shm crates are pinned at the device library's `1ac5bf97`; their
+  sources are the same as at `16b8e448`. No interface changes; no wire changes; level 12.
 
 ## Builds
 
