@@ -67,10 +67,14 @@ impl Sent {
     }
 }
 
+/// The largest frame the host's welcome says it takes, and so the most its decoder holds: the
+/// two are one number, so the host never promises a frame it cannot read.
+pub const MAX_FRAME: usize = 4096;
+
 /// The host's end of the stream.
 #[derive(Debug, Default)]
 pub struct Host {
-    rx: StreamDecoder<1024>,
+    rx: StreamDecoder<MAX_FRAME>,
     seq: u16,
     session: u32,
 }
@@ -103,7 +107,7 @@ impl Host {
             node: "board".parse().expect("name"),
             session: self.session,
             heartbeat_ms: 100,
-            max_frame: 4096,
+            max_frame: u32::try_from(MAX_FRAME).expect("a frame length"),
             revision: 1,
             idle_ms: 0,
             level: orion_wire::INTERFACE_LEVEL,
