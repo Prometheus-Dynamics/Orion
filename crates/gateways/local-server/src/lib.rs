@@ -60,7 +60,9 @@ pub use orion_nt4::{
 pub use orion_server::{Limits as CommLimits, Security as CommSecurity, Stats as CommStats};
 
 #[cfg(feature = "devices")]
-pub use orion_serial_ports::{Candidate, PortSource, PortState, PortStatus, PortsConfig, UsbIds};
+pub use orion_serial_ports::{
+    Candidate, Fault, PortSource, PortState, PortStatus, PortsConfig, UNFRAMED, UsbIds,
+};
 use worker::{Command, StartedInfo, run_worker};
 
 /// Default Orion TCP peer port (`9200`).

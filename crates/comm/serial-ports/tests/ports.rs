@@ -1,18 +1,23 @@
 //! Ports found and served by what they answer, over pseudo-terminals standing in for USB
 //! serial ports: a device's port becomes its link, a silent one is left alone and closed, two
-//! devices of one name are not both served, and a port unplugged, plugged in again or let go
-//! is followed.
+//! devices of one name are not both served, a port unplugged, plugged in again or let go is
+//! followed, and what a device says as it panics is kept as its port's last fault.
 
+use std::cell::Cell;
 use std::fs::File;
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use orion_msg_session::{Hello, Ping, Roles};
 use orion_scratch::Scratch;
 use orion_serial_ports::list::usb_ports_in;
-use orion_serial_ports::{Candidate, DevicePorts, PortSource, PortState, PortsConfig, UsbIds};
+use orion_serial_ports::{
+    Candidate, DevicePorts, PortSource, PortState, PortStatus, PortsConfig, UsbIds,
+};
 use orion_server::{Comm, Limits, Principal, Security};
 use orion_wire::{Body, StreamDecoder, encode_body, encode_frame, kind};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -42,6 +47,14 @@ fn pty() -> (File, PathBuf) {
 /// A device on a master: says hello until welcomed, then pings, until dropped.
 struct Device(tokio::task::JoinHandle<()>);
 
+/// What a test does to a device: keep it quiet, as a board halted by a panic is, or start it
+/// over, as a board that resets is.
+#[derive(Default)]
+struct Control {
+    quiet: Cell<bool>,
+    restart: Cell<bool>,
+}
+
 impl Drop for Device {
     fn drop(&mut self) {
         self.0.abort();
@@ -66,6 +79,10 @@ async fn send<B: Body>(tx: &pipe::Sender, body: &B, seq: u16) {
 }
 
 fn device(master: &File, name: &'static str) -> Device {
+    controlled(master, name, Rc::default())
+}
+
+fn controlled(master: &File, name: &'static str, control: Rc<Control>) -> Device {
     let rx = pipe::Receiver::from_file_unchecked(master.try_clone().expect("dup")).expect("rx");
     let tx = pipe::Sender::from_file_unchecked(master.try_clone().expect("dup")).expect("tx");
     Device(tokio::task::spawn_local(async move {
@@ -82,7 +99,11 @@ fn device(master: &File, name: &'static str) -> Device {
         let mut welcomed = false;
         loop {
             seq = seq.wrapping_add(1);
-            if welcomed {
+            if control.restart.take() {
+                welcomed = false;
+            }
+            if control.quiet.get() {
+            } else if welcomed {
                 send(&tx, &Ping { now_ms: 0 }, seq).await;
             } else {
                 send(&tx, &hello, seq).await;
@@ -174,6 +195,10 @@ impl Plugged {
             ..PortsConfig::default()
         }
     }
+}
+
+fn status(ports: &DevicePorts, path: &Path) -> Option<PortStatus> {
+    ports.ports().into_iter().find(|port| port.path == path)
 }
 
 fn state(ports: &DevicePorts, path: &Path) -> Option<PortState> {
@@ -357,5 +382,114 @@ fn unplugged_plugged_in_again_and_let_go() {
         // And taken back.
         assert!(ports.listen_again(&path));
         until("served once more", || session(&comm, "arm")).await;
+    });
+}
+
+/// What a firmware's panic handler prints: text, never a frame.
+const PANIC: &str = "\r\n====================== PANIC ======================\r\n\
+    panicked at src/main.rs:42:5:\r\nindex out of bounds: the len is 3 but the index is 7\r\n\
+    \r\nBacktrace:\r\n0x42001234\r\n0x42005678\r\n";
+
+#[test]
+fn what_a_device_says_as_it_panics_is_its_port_s_last_fault_and_it_comes_back_by_itself() {
+    run(async {
+        let comm = comm();
+        let plugged = Plugged::default();
+        let (mut port, path) = pty();
+        plugged.plug(&path, "A");
+        let ports = DevicePorts::start(&comm, plugged.config());
+        let control = Rc::new(Control::default());
+        let _device = controlled(&port, "mcu", control.clone());
+        until("served", || session(&comm, "mcu")).await;
+        until("serving, with no fault", || {
+            status(&ports, &path).is_some_and(|port| {
+                port.state
+                    == PortState::Serving {
+                        device: "mcu".to_owned(),
+                    }
+                    && port.last_fault.is_none()
+            })
+        })
+        .await;
+
+        // It panics and halts: what it printed is the fault once its session ends, and the
+        // port is listened to again.
+        control.quiet.set(true);
+        port.write_all(PANIC.as_bytes()).expect("panic text");
+        until("the session over", || !session(&comm, "mcu")).await;
+        until("listening again, with the fault", || {
+            status(&ports, &path)
+                .is_some_and(|port| port.state == PortState::Listening && port.last_fault.is_some())
+        })
+        .await;
+        let fault = status(&ports, &path)
+            .and_then(|port| port.last_fault)
+            .expect("fault");
+        assert_eq!(fault.text, PANIC.replace('\r', ""));
+
+        // Its watchdog starts it again: back with no unplugging, and the fault still said.
+        control.quiet.set(false);
+        control.restart.set(true);
+        until("served again", || session(&comm, "mcu")).await;
+        until("serving again", || {
+            matches!(state(&ports, &path), Some(PortState::Serving { .. }))
+        })
+        .await;
+        assert_eq!(
+            status(&ports, &path).and_then(|port| port.last_fault),
+            Some(fault.clone())
+        );
+
+        // It panics and starts again at once, its hello inside the session it had: the new
+        // fault replaces the old.
+        port.write_all(b"panicked at src/radio.rs:7:1:\r\nthe second\r\n")
+            .expect("panic text");
+        control.restart.set(true);
+        until("the second fault", || {
+            status(&ports, &path)
+                .and_then(|port| port.last_fault)
+                .is_some_and(|last| {
+                    last.text
+                        .contains("panicked at src/radio.rs:7:1:\nthe second\n")
+                })
+        })
+        .await;
+        until("serving after the second", || session(&comm, "mcu")).await;
+        let last = status(&ports, &path)
+            .and_then(|port| port.last_fault)
+            .expect("fault");
+        assert!(last.at >= fault.at, "{last:?}");
+        assert!(!last.text.contains("PANIC"), "{last:?}");
+    });
+}
+
+#[test]
+fn a_port_gone_with_a_fault_has_it_when_it_is_back() {
+    run(async {
+        let comm = comm();
+        let plugged = Plugged::default();
+        let (mut port, path) = pty();
+        plugged.plug(&path, "SN-1");
+        let ports = DevicePorts::start(&comm, plugged.config());
+        let control = Rc::new(Control::default());
+        let device_on = controlled(&port, "mcu", control.clone());
+        until("served", || session(&comm, "mcu")).await;
+
+        // It panics, and the computer loses it as it resets.
+        control.quiet.set(true);
+        port.write_all(PANIC.as_bytes()).expect("panic text");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        plugged.unplug(&path);
+        drop(device_on);
+        drop(port);
+        until("the port forgotten", || state(&ports, &path).is_none()).await;
+
+        // Back under another name, the same USB device: its fault comes with it.
+        let (port, path) = pty();
+        plugged.plug(&path, "SN-1");
+        let _device_on = device(&port, "mcu");
+        until("served again", || session(&comm, "mcu")).await;
+        let fault = status(&ports, &path).and_then(|port| port.last_fault);
+        assert_eq!(fault.map(|fault| fault.text), Some(PANIC.replace('\r', "")));
     });
 }

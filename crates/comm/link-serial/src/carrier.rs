@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::signed::{self, Frames, Signed};
+use crate::unframed::{LinkEvent, Watch};
 
 /// The largest frame a link carries.
 pub const MAX_FRAME: usize = 8192;
@@ -110,6 +111,7 @@ struct Shared<S> {
     /// is the one: what an ended session still had to send never reaches the next.
     serving: Cell<u64>,
     stats: Cell<LinkStats>,
+    watch: RefCell<Option<Watch>>,
 }
 
 impl<S> Shared<S> {
@@ -122,6 +124,13 @@ impl<S> Shared<S> {
 }
 
 impl<S> Shared<S> {
+    /// Does `what` to the link's watch, if it has one.
+    fn watch(&self, what: impl FnOnce(&mut Watch)) {
+        if let Some(watch) = self.watch.borrow_mut().as_mut() {
+            what(watch);
+        }
+    }
+
     fn count(&self, change: impl FnOnce(&mut LinkStats)) {
         let mut stats = self.stats.get();
         change(&mut stats);
@@ -150,6 +159,8 @@ async fn next_frame<S: ByteStream>(
         let (used, pushed) = reading
             .decoder
             .push_slice_raw(&reading.chunk[reading.at..reading.len]);
+        let framed = matches!(pushed, Ok(Some(_)));
+        shared.watch(|watch| watch.took(&reading.chunk[reading.at..reading.at + used], framed));
         reading.at += used;
         match pushed {
             Ok(Some(raw)) => {
@@ -301,6 +312,7 @@ impl<O: Open> StreamCarrier<O> {
                 failed: Cell::new(false),
                 serving: Cell::new(0),
                 stats: Cell::new(LinkStats::default()),
+                watch: RefCell::new(None),
             }),
             supervisor: Supervisor::new(Path::Access),
             started: Instant::now(),
@@ -322,6 +334,15 @@ impl<O: Open> StreamCarrier<O> {
     #[must_use]
     pub fn reporting(mut self, report: impl Report + 'static) -> Self {
         self.report = Some(Box::new(report));
+        self
+    }
+
+    /// Tells `tell` as each session on the link begins and ends, and keeps for it the newest
+    /// `capacity` bytes since the last whole frame that were not a frame. A link nobody watches
+    /// keeps none.
+    #[must_use]
+    pub fn watching(self, capacity: usize, tell: impl FnMut(LinkEvent<'_>) + 'static) -> Self {
+        *self.shared.watch.borrow_mut() = Some(Watch::new(capacity, tell));
         self
     }
 
@@ -423,6 +444,7 @@ impl<O: Open> Carrier for StreamCarrier<O> {
                         Ok(Ok(signed)) => {
                             info!(link = %self.name, principal = ?signed.principal, "a signed session on the link");
                             self.shared.count(|stats| stats.connections += 1);
+                            self.shared.watch(Watch::began);
                             return Ok(StreamConnection {
                                 name: self.name.clone(),
                                 number: self.shared.next_connection(),
@@ -441,6 +463,7 @@ impl<O: Open> Carrier for StreamCarrier<O> {
                 }
                 Ok(Some(len)) => {
                     self.shared.count(|stats| stats.connections += 1);
+                    self.shared.watch(Watch::began);
                     return Ok(StreamConnection {
                         name: self.name.clone(),
                         number: self.shared.next_connection(),
@@ -478,6 +501,7 @@ pub struct StreamConnection<S: ByteStream> {
 impl<S: ByteStream> Drop for StreamConnection<S> {
     fn drop(&mut self) {
         if let Some(reading) = self.reading.take() {
+            self.shared.watch(Watch::ended);
             *self.shared.reading.borrow_mut() = Some(reading);
             self.shared.home.notify_one();
         }
@@ -603,6 +627,7 @@ impl<S: ByteStream> FrameRead for StreamRead<S> {
                 Ok(Some(len))
                     if starts_over(&buf[..len]) && keep_for_next(reading, &buf[..len]) =>
                 {
+                    self.shared.watch(Watch::keep);
                     // Advance serving immediately so the old session's writer stops draining
                     // pre-reboot frames onto the freshly restarted device.
                     self.shared.next_connection();
@@ -618,6 +643,7 @@ impl<S: ByteStream> FrameRead for StreamRead<S> {
                 if starts_over(&self.sealed[..len])
                     && keep_for_next(reading, &self.sealed[..len]) =>
             {
+                self.shared.watch(Watch::keep);
                 self.shared.next_connection();
                 Ok(None)
             }
@@ -635,6 +661,9 @@ impl<S: ByteStream> FrameRead for StreamRead<S> {
 impl<S: ByteStream> Drop for StreamRead<S> {
     fn drop(&mut self) {
         // The link is free for its next connection.
+        if self.reading.is_some() {
+            self.shared.watch(Watch::ended);
+        }
         *self.shared.reading.borrow_mut() = self.reading.take();
         self.shared.home.notify_one();
     }
@@ -713,6 +742,7 @@ mod tests {
                 failed: Cell::new(false),
                 serving: Cell::new(1),
                 stats: Cell::new(LinkStats::default()),
+                watch: RefCell::new(None),
             });
             let stream = Rc::new(CountingStream {
                 writes: Cell::new(0),

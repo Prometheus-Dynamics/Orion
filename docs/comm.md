@@ -1234,6 +1234,15 @@ CDC-ACM port alike.
 - **One device, one port.** A second port whose device says a name already served waits
   (`Waiting`, naming it) and is tried again every 5 seconds: a resource is one device. A
   firmware gives each board its own hello name (at most 48 bytes).
+- **Why a session ended.** What a served port carries that is not a frame, since its last
+  whole frame, is kept: the newest 4 KiB (`UNFRAMED`). When the device's session ends, for its
+  heartbeat, a hello that starts it over, or an unplugging, that is the port's `last_fault`
+  (`text`, `at`): what a firmware prints as it panics, or its boot loader as it starts again.
+  The text is lossy UTF-8 with no control characters but line breaks and tabs, and is the
+  device's own: untrusted. The fault stays, across the next session and across unplugging for
+  a port that says its USB serial number, until another session ends with one. A port whose
+  link holds it with no session open is `Listening`: a board that restarts after a panic comes
+  back with no unplugging.
 - **Let go on request.** `LocalServer::release_port` closes a port and leaves it alone, for a
   flasher or a console; `listen_again` takes it back. `device_ports()` says each port's state.
 - A port another program has open, or that does not open, waits (`Waiting`, saying why) and is

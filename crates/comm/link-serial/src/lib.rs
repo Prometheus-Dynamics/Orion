@@ -29,6 +29,7 @@ pub mod sealed;
 mod serial;
 mod signed;
 mod threaded;
+mod unframed;
 
 pub use carrier::{
     ByteStream, LinkStats, MAX_FRAME, Open, StreamCarrier, StreamConnection, StreamRead,
@@ -37,3 +38,4 @@ pub use carrier::{
 #[cfg(any(unix, windows))]
 pub use serial::{Serial, SerialLink, SerialPort};
 pub use threaded::ThreadedStream;
+pub use unframed::{LinkEvent, readable};

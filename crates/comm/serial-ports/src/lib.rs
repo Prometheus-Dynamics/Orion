@@ -26,6 +26,14 @@
 //! alone resets then, once, when it is plugged in.
 //!
 //! What each port is doing is [`DevicePorts::ports`].
+//!
+//! **Why a device's session ended.** What a served port carries that is not a frame, since its
+//! last whole frame, is kept: the newest [`UNFRAMED`] bytes. When the session ends they are the
+//! port's [`PortStatus::last_fault`], as text: what a firmware prints as it panics, or its
+//! boot loader as it starts again, lands there rather than nowhere. The port is listened to
+//! again at once, so a board that restarts comes back with no unplugging. The fault stays,
+//! across the next session and an unplugging of a port that says its USB serial number, until
+//! another session ends with one.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
@@ -37,11 +45,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub use list::{Candidate, UsbIds};
 #[cfg(any(unix, windows))]
-use orion_link_serial::{ByteStream, Open, Serial, SerialPort, StreamCarrier};
+use orion_link_serial::{ByteStream, LinkEvent, Open, Serial, SerialPort, StreamCarrier};
 use orion_msg_session::{Hello, Roles};
 use orion_server::{Comm, Principal, WeakComm};
 use orion_types::DeviceName;
@@ -97,10 +105,25 @@ impl Default for PortsConfig {
     }
 }
 
+/// How many bytes that are not frames a served port keeps, the newest, and how long a
+/// [`Fault`]'s text is at most.
+pub const UNFRAMED: usize = 4096;
+
+/// What a device's port said that was not a frame, from its last whole frame to the end of its
+/// session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fault {
+    /// The bytes as text: lossy UTF-8, no control characters but line breaks and tabs, at most
+    /// [`UNFRAMED`] bytes, the newest. Whatever the device sent: not to be trusted.
+    pub text: String,
+    /// When the session ended.
+    pub at: SystemTime,
+}
+
 /// What a port is doing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortState {
-    /// Open, and listened to for a hello.
+    /// Open, and listened to for a hello: a new port, or a device's whose session ended.
     Listening,
     /// A device is on it, served as the link named `device`.
     Serving {
@@ -131,7 +154,46 @@ pub struct PortStatus {
     pub usb: Option<UsbIds>,
     /// What it is doing.
     pub state: PortState,
+    /// Why the last session of a device on it ended, where it said something that was not a
+    /// frame.
+    pub last_fault: Option<Fault>,
 }
+
+/// Who a port is across unplugging: its USB device where that says its serial number, else
+/// its path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PortKey {
+    Usb { vid: u16, pid: u16, serial: String },
+    Path(PathBuf),
+}
+
+impl PortKey {
+    fn of(path: &Path, usb: Option<&UsbIds>) -> Self {
+        match usb {
+            Some(UsbIds {
+                vid,
+                pid,
+                serial: Some(serial),
+                ..
+            }) => Self::Usb {
+                vid: *vid,
+                pid: *pid,
+                serial: serial.clone(),
+            },
+            _ => Self::Path(path.to_owned()),
+        }
+    }
+}
+
+/// What a port's link said of its sessions. Apart from the table: a session ends when the comm
+/// core drops it, which may be while the table is borrowed.
+#[derive(Default)]
+struct Seen {
+    in_session: bool,
+    last_fault: Option<Fault>,
+}
+
+type Sessions = Rc<RefCell<BTreeMap<PortKey, Seen>>>;
 
 struct Port {
     usb: Option<UsbIds>,
@@ -175,6 +237,7 @@ impl Table {
 #[derive(Clone)]
 pub struct DevicePorts {
     table: Rc<RefCell<Table>>,
+    seen: Sessions,
     comm: WeakComm,
     _watch: Rc<Watcher>,
 }
@@ -198,9 +261,12 @@ impl DevicePorts {
     #[must_use]
     pub fn start(comm: &Comm, config: PortsConfig) -> Self {
         let table = Rc::new(RefCell::new(Table::default()));
-        let watch = tokio::task::spawn_local(watch(comm.downgrade(), table.clone(), config));
+        let seen = Sessions::default();
+        let watch =
+            tokio::task::spawn_local(watch(comm.downgrade(), table.clone(), seen.clone(), config));
         Self {
             table,
+            seen,
             comm: comm.downgrade(),
             _watch: Rc::new(Watcher(watch)),
         }
@@ -209,14 +275,26 @@ impl DevicePorts {
     /// Every port, and what it is doing.
     #[must_use]
     pub fn ports(&self) -> Vec<PortStatus> {
+        let seen = self.seen.borrow();
         self.table
             .borrow()
             .ports
             .iter()
-            .map(|(path, port)| PortStatus {
-                path: path.clone(),
-                usb: port.usb.clone(),
-                state: port.state.clone(),
+            .map(|(path, port)| {
+                let seen = seen.get(&PortKey::of(path, port.usb.as_ref()));
+                let state = match &port.state {
+                    // The link holds the port and waits for the device's next hello.
+                    PortState::Serving { .. } if !seen.is_some_and(|seen| seen.in_session) => {
+                        PortState::Listening
+                    }
+                    state => state.clone(),
+                };
+                PortStatus {
+                    path: path.clone(),
+                    usb: port.usb.clone(),
+                    state,
+                    last_fault: seen.and_then(|seen| seen.last_fault.clone()),
+                }
             })
             .collect()
     }
@@ -289,7 +367,7 @@ async fn list(source: &PortSource) -> Vec<Candidate> {
     .unwrap_or_default()
 }
 
-async fn watch(comm: WeakComm, table: Rc<RefCell<Table>>, config: PortsConfig) {
+async fn watch(comm: WeakComm, table: Rc<RefCell<Table>>, seen: Sessions, config: PortsConfig) {
     loop {
         let found = list(&config.source).await;
         let now = Instant::now();
@@ -299,14 +377,22 @@ async fn watch(comm: WeakComm, table: Rc<RefCell<Table>>, config: PortsConfig) {
             // Gone, or another device where it was: let go, and the session of a device that
             // was on it ended now rather than at its heartbeat.
             let mut ended = Vec::new();
+            let mut forgotten = Vec::new();
             table.ports.retain(|path, port| {
                 let here = found
                     .iter()
                     .any(|candidate| &candidate.path == path && candidate.usb == port.usb);
-                if !here && let PortState::Serving { device } = &port.state {
-                    ended.push(device.clone());
+                if !here {
+                    if let PortState::Serving { device } = &port.state {
+                        ended.push(device.clone());
+                    }
+                    forgotten.push(PortKey::of(path, port.usb.as_ref()));
                 }
                 here
+            });
+            // What is kept of a port gone is its fault, for when it is back.
+            seen.borrow_mut().retain(|key, seen| {
+                !forgotten.contains(key) || seen.in_session || seen.last_fault.is_some()
             });
             if let Some(comm) = comm.upgrade() {
                 for device in ended {
@@ -353,10 +439,12 @@ async fn watch(comm: WeakComm, table: Rc<RefCell<Table>>, config: PortsConfig) {
                 }
                 port.state = PortState::Listening;
                 port.retry_at = None;
+                let key = PortKey::of(&path, port.usb.as_ref());
                 port.task = Some(tokio::task::spawn_local(listen(
                     comm.clone(),
                     table.clone(),
                     path,
+                    (key, seen.clone()),
                     config.clone(),
                 )));
             }
@@ -392,7 +480,39 @@ enum Heard {
 }
 
 #[cfg(any(unix, windows))]
-async fn listen(comm: Comm, table: Rc<RefCell<Table>>, path: PathBuf, config: PortsConfig) {
+/// Notes a link's sessions as they begin and end, and a fault when one ends with something
+/// said that was not a frame.
+fn note(seen: &Sessions, key: &PortKey, event: &LinkEvent<'_>) {
+    let mut seen = seen.borrow_mut();
+    match event {
+        LinkEvent::Began => seen.entry(key.clone()).or_default().in_session = true,
+        LinkEvent::Ended { unframed } => {
+            let text = orion_link_serial::readable(unframed, UNFRAMED);
+            let fault = (!text.trim().is_empty()).then(|| Fault {
+                text,
+                at: SystemTime::now(),
+            });
+            if fault.is_none() && !seen.contains_key(key) {
+                return;
+            }
+            let seen = seen.entry(key.clone()).or_default();
+            seen.in_session = false;
+            if let Some(fault) = fault {
+                tracing::info!(?key, fault = %fault.text, "a device's session ended with words that were not frames");
+                seen.last_fault = Some(fault);
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn listen(
+    comm: Comm,
+    table: Rc<RefCell<Table>>,
+    path: PathBuf,
+    (key, seen): (PortKey, Sessions),
+    config: PortsConfig,
+) {
     let serial = Serial {
         path: path.clone(),
         baud: config.baud,
@@ -432,12 +552,19 @@ async fn listen(comm: Comm, table: Rc<RefCell<Table>>, path: PathBuf, config: Po
             first: Some(port),
             serial,
         },
-    );
+    )
+    .watching(UNFRAMED, move |event| note(&seen, &key, &event));
     comm.serve(carrier).await;
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn listen(_comm: Comm, table: Rc<RefCell<Table>>, path: PathBuf, _config: PortsConfig) {
+async fn listen(
+    _comm: Comm,
+    table: Rc<RefCell<Table>>,
+    path: PathBuf,
+    _seen: (PortKey, Sessions),
+    _config: PortsConfig,
+) {
     leave(&table, &path, "no serial ports on this system".to_owned());
 }
 

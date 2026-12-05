@@ -290,7 +290,9 @@ their full names and its actions as `<resource>.<action>`. A client connected to
 finds it with `resources(prefix)`, runs an action with `Target::Resource(name)` and subscribes to
 a topic, as with any board; unplugged it is `Lost`, plugged in again `Ready`. `device_ports()`
 says what each port is doing, `release_port(path)` lets one go for a flasher and
-`listen_again(path)` takes it back ([`comm.md`](comm.md), "Devices on a computer's USB ports").
+`listen_again(path)` takes it back. A port's `last_fault` holds what its device said that was
+not a frame before its last session ended, such as a panic message ([`comm.md`](comm.md),
+"Devices on a computer's USB ports").
 
 **There is one way back.** A call that fails with an error for which `is_lost` is true means
 the connection broke or the comm core went quiet. `reconnect` connects again to the same
