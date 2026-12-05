@@ -962,6 +962,10 @@ From here the changes landed on `next` directly, without a brief. Each is named 
   sources are the same as at `16b8e448`. No interface changes; no wire changes; level 12.
 - **Round 5, 2026-12-05.** The shm crates are pinned at the device library's `81c061c1`; their
   sources are the same as at `16b8e448`. No interface changes; no wire changes; level 12.
+- **Round 6, 2026-12-05.** A served USB port keeps what its device said that was not a frame,
+  and when the session ends that is the port's `last_fault` (`6f008639`). The shm crates are
+  pinned at the device library's `5f54787b`; their sources are the same as at `16b8e448`. No
+  interface changes; no wire changes; level 12.
 
 ## Builds
 
