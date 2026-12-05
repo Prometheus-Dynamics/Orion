@@ -3,7 +3,7 @@ name = "orion-mcu-template"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
+license = "GPL-2.0-or-later"
 publish = false
 description = "A starting point for a microcontroller on Orion's wire: Rust ports for a UART and a CAN controller, and a C API."
 

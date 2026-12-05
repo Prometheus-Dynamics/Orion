@@ -18,3 +18,6 @@ Start with [docs/getting-started.md](docs/getting-started.md); the rest is liste
 
 - [`AGENTS.md`](AGENTS.md): rules for working here.
 - [`TODO.md`](TODO.md): where the work stands.
+
+Licensed under the GNU General Public License, version 2 or (at your option) any later
+version: [`LICENSE`](LICENSE). Third-party code keeps its own licence.

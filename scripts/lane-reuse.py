@@ -94,7 +94,7 @@ PROGRAMS = (
 # is updated. A launcher's key holds the version the browser says it is, too (program_version).
 BROWSERS = ("firefox", "chromium", "chromium-browser", "google-chrome")
 # The notes: what scripts/code-key.sh leaves out. No build or test reads one.
-NOTE = re.compile(r"(\.md$|^docs/|^LICENSE-[^/]*$)")
+NOTE = re.compile(r"(\.md$|^docs/|^LICENSE(-[^/]*)?$)")
 # The variables a test reads that the build does not: the settings of the programs tests start
 # (ORION_..., and the markers a test sets for itself when it runs itself again), whether the
 # namespace tests must run, and the rest named below. A test run's key holds their values;
