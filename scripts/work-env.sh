@@ -26,19 +26,20 @@ at_gate_nice() {
   at_gate_weight
 }
 
-# at_gate_weight: this shell's cgroup at CPU weight 100, the default, and not idle; or fail
-# saying why. Nice ranks processes inside one cgroup only; between systemd's units and scopes
-# their weights share the processors, and weights of 1, 50 and 100 are in use on the machine.
-# Every project's heavy unit or scope runs at CPUWeight=100 with nice 19 inside it: no
-# override, and no idle weight. Not on CI, whose runner is its own.
+# at_gate_weight: this shell's cgroup at CPU weight 100, the default, or less, and not idle; or
+# fail saying why. Nice ranks processes inside one cgroup only; between systemd's units and
+# scopes their weights share the processors. Every project's heavy work runs through the
+# coordinator's run.sh, in a scope of its own at CPUWeight=20 with nice 19 inside it: never
+# above the default, where it would take the desktop's share, and never idle, where it would
+# get none. Not on CI, whose runner is its own.
 at_gate_weight() {
   local cgroup weight idle
   [ -z "${CI:-}" ] || return 0
   cgroup="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
   weight="$(cat "$cgroup/cpu.weight" 2> /dev/null || echo 100)"
   idle="$(cat "$cgroup/cpu.idle" 2> /dev/null || echo 0)"
-  if [ "$weight" != 100 ] || [ "$idle" != 0 ]; then
-    echo "started in $cgroup at CPU weight $weight, idle $idle: heavy work runs at CPUWeight=100, not idle (scripts/work-env.sh); start it there" >&2
+  if [ "$weight" -gt 100 ] || [ "$idle" != 0 ]; then
+    echo "started in $cgroup at CPU weight $weight, idle $idle: heavy work runs at CPUWeight=100 or less, not idle (scripts/work-env.sh); start it there" >&2
     return 1
   fi
 }
