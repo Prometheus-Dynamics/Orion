@@ -275,6 +275,89 @@ mod blocking {
             assert_eq!(payload[0], i as u8);
         }
     }
+
+    #[test]
+    fn partial_tx_error_rearms_leading_delimiter_so_retry_decodes_cleanly() {
+        struct FailSecondWrite {
+            inner: RecordingPort,
+            fail_on_call: Option<usize>,
+            calls: usize,
+        }
+        impl ErrorType for FailSecondWrite {
+            type Error = embedded_io::ErrorKind;
+        }
+        impl ReadReady for FailSecondWrite {
+            fn read_ready(&mut self) -> Result<bool, Self::Error> {
+                Ok(!self.inner.rx.is_empty())
+            }
+        }
+        impl Read for FailSecondWrite {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+                let n = self.inner.rx.len().min(buf.len());
+                for slot in &mut buf[..n] {
+                    *slot = self.inner.rx.pop_front().expect("len checked");
+                }
+                Ok(n)
+            }
+        }
+        impl Write for FailSecondWrite {
+            fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+                self.calls += 1;
+                if self.fail_on_call == Some(self.calls) {
+                    return Err(embedded_io::ErrorKind::Interrupted);
+                }
+                self.inner.write_sizes.push(buf.len());
+                self.inner.tx.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                self.inner.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut port = StreamPort::<FailSecondWrite, 256, 600>::new(
+            FailSecondWrite {
+                inner: RecordingPort::default(),
+                fail_on_call: None,
+                calls: 0,
+            },
+            "retry-delim",
+        );
+        port.poll_and_write(0, |_, _| {}).expect("hello");
+        port.port_mut().inner.rx.extend(welcome_bytes(1, 1024));
+        port.pump_read(|_, _| {}).expect("welcome");
+        port.poll_and_write(1, |_, _| {}).expect("ping");
+        port.port_mut().inner.clear_tx();
+
+        // Stage a 400 B payload (> 256 B COALESCE_BUF) and inject an error on the 2nd write().
+        let payload: Vec<u8> = (0..400_usize).map(|i| (i % 251) as u8 + 1).collect();
+        port.link()
+            .send_with(kind::TOPIC_SAMPLE, |out| {
+                out[..payload.len()].copy_from_slice(&payload);
+                Some(payload.len())
+            })
+            .expect("stage 400B");
+        port.port_mut().calls = 0;
+        port.port_mut().fail_on_call = Some(2);
+        assert_eq!(
+            port.pump_write().expect_err("mid-frame error"),
+            embedded_io::ErrorKind::Interrupted
+        );
+        assert_eq!(port.port_mut().inner.tx.len(), 256);
+
+        // Retry with error cleared: must emit a leading 0x00 to terminate the aborted 256 B
+        // prefix so the host decoder cleanly recovers and decodes the retried frame.
+        port.port_mut().fail_on_call = None;
+        port.pump_write().expect("retry ok");
+        let decoded = decode_all_cobs(&port.port_mut().inner.tx);
+        assert_eq!(
+            decoded.len(),
+            1,
+            "retried frame must decode after 0x00 resync"
+        );
+        assert_eq!(decoded[0].1, payload);
+    }
 }
 
 #[cfg(feature = "embedded-io-async")]

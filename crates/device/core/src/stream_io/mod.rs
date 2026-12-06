@@ -125,3 +125,24 @@ pub(super) fn copy_until_zero(src: &[u8], dst: &mut [u8]) -> (usize, bool) {
     }
     (copied, false)
 }
+
+/// Reusable COBS TX staging state shared by blocking and async stream helpers.
+pub(super) struct TxStage {
+    pub(super) buf: [u8; COALESCE_BUF],
+    pub(super) len: usize,
+    pub(super) total: usize,
+    pub(super) frames: u32,
+    pub(super) led_pending: bool,
+}
+
+impl TxStage {
+    pub(super) const fn new() -> Self {
+        Self {
+            buf: [0; COALESCE_BUF],
+            len: 0,
+            total: 0,
+            frames: 0,
+            led_pending: false,
+        }
+    }
+}

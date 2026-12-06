@@ -621,6 +621,13 @@ mod blocking_tests {
         port.pump_read(|_, frame| rx_full.push(frame.payload().to_vec()))
             .expect("rx exact 64B");
         assert_eq!(rx_full, vec![full_payload]);
+
+        // 4. Zero-length frame prefix must increment rx_errors without stalling subsequent frames.
+        let before_errs = port.stats().rx_errors;
+        port.socket_mut().push_rx(&0_u32.to_le_bytes());
+        port.pump_read(|_, _| panic!("zero-len frame must not dispatch"))
+            .expect("zero-len skipped");
+        assert_eq!(port.stats().rx_errors, before_errs + 1);
     }
 }
 

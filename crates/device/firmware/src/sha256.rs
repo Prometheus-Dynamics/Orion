@@ -149,28 +149,36 @@ impl Sha256 {
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0_u32; 64];
+    // 16-word rolling message schedule (64 B instead of 256 B + by-value zip copy = -448 B stack).
+    let mut w = [0_u32; 16];
     for (i, byte) in block.iter().enumerate() {
         if let Some(word) = w.get_mut(i / 4) {
             *word = (*word << 8) | u32::from(*byte);
         }
     }
-    for i in 16..64 {
-        let (w2, w7, w15, w16) = (w[i - 2], w[i - 7], w[i - 15], w[i - 16]);
-        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
-        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-        w[i] = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
-    }
     let mut v = *state;
-    for (k, w) in K.iter().zip(w) {
+    for (round, &k) in K.iter().enumerate() {
+        let word = if round < 16 {
+            w[round]
+        } else {
+            let w2 = w[(round - 2) & 15];
+            let w7 = w[(round - 7) & 15];
+            let w15 = w[(round - 15) & 15];
+            let w16 = w[round & 15];
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            let next = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+            w[round & 15] = next;
+            next
+        };
         let [a, b, c, d, e, f, g, h] = v;
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ (!e & g);
         let t1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
-            .wrapping_add(*k)
-            .wrapping_add(w);
+            .wrapping_add(k)
+            .wrapping_add(word);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let t2 = s0.wrapping_add(maj);

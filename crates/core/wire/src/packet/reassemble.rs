@@ -42,10 +42,11 @@ impl PacketStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Idle,
-    /// Receiving a message; `last` is the counter of the most recent segment.
+    /// Receiving a message; `last` is the counter of the most recent segment and `single` is
+    /// whether only the start segment has arrived so far.
     Active {
         last: u8,
-        segments: u32,
+        single: bool,
     },
     /// The current message is broken; drop its remaining segments silently until an end or start.
     Discarding,
@@ -169,12 +170,8 @@ impl<const N: usize> Reassembler<N> {
 
         let mut interrupted = false;
         if start {
-            if let State::Active { last, segments } = self.state {
-                if segments == 1
-                    && last == counter
-                    && self.len == data.len()
-                    && self.ends_with(data)
-                {
+            if let State::Active { last, single } = self.state {
+                if single && last == counter && self.len == data.len() && self.ends_with(data) {
                     // The same start segment again, with nothing after it yet: a duplicate. (A new
                     // message after a lost tail differs at least in its sequence number.)
                     self.stats.duplicates = self.stats.duplicates.wrapping_add(1);
@@ -186,7 +183,7 @@ impl<const N: usize> Reassembler<N> {
             self.len = 0;
             self.state = State::Active {
                 last: counter,
-                segments: 1,
+                single: true,
             };
         } else {
             match self.state {
@@ -202,7 +199,7 @@ impl<const N: usize> Reassembler<N> {
                     }
                     return Ok(false);
                 }
-                State::Active { last, segments } => {
+                State::Active { last, .. } => {
                     if counter == last && self.ends_with(data) {
                         self.stats.duplicates = self.stats.duplicates.wrapping_add(1);
                         return Ok(false);
@@ -218,7 +215,7 @@ impl<const N: usize> Reassembler<N> {
                     }
                     self.state = State::Active {
                         last: counter,
-                        segments: segments.saturating_add(1),
+                        single: false,
                     };
                 }
             }

@@ -129,9 +129,16 @@ fn update_software(mut state: u32, bytes: &[u8]) -> u32 {
         )
     ))]
     {
-        let (words, tail) = bytes.as_chunks::<4>();
-        for &word in words {
-            let w = state ^ u32::from_le_bytes(word);
+        // Align the leading 0..3 bytes so strict-alignment 32-bit MCUs (RISC-V, Cortex-M0+)
+        // issue a single 32-bit load per word instead of four byte loads and shifts.
+        // SAFETY: `align_to::<u32>()` reinterprets the aligned middle subslice as `[u32]`,
+        // which has no invalid bit patterns; endianness is normalized via `u32::from_le`.
+        let (head, words, tail) = unsafe { bytes.align_to::<u32>() };
+        for &byte in head {
+            state = update_byte(state, byte);
+        }
+        for &raw in words {
+            let w = state ^ u32::from_le(raw);
             state = SLICE4_TABLE[3][(w & 0xFF) as usize]
                 ^ SLICE4_TABLE[2][((w >> 8) & 0xFF) as usize]
                 ^ SLICE4_TABLE[1][((w >> 16) & 0xFF) as usize]

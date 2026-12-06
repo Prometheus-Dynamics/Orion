@@ -169,15 +169,6 @@ pub struct Link<const TX: usize> {
 
 impl<const TX: usize> Link<TX> {
     pub(crate) const fn new(config: DeviceConfig, rx_max: usize) -> Self {
-        Self::with_prefix(config, rx_max, false)
-    }
-
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    pub(crate) const fn new_socket(config: DeviceConfig, rx_max: usize) -> Self {
-        Self::with_prefix(config, rx_max, true)
-    }
-
-    const fn with_prefix(config: DeviceConfig, rx_max: usize, _socket_prefix: bool) -> Self {
         Self {
             config,
             rx_max: rx_max as u32,
@@ -205,7 +196,7 @@ impl<const TX: usize> Link<TX> {
             out: [0; TX],
             out_len: 0,
             #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-            socket_prefix: _socket_prefix,
+            socket_prefix: false,
             #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
             out_prefixed: false,
             sending: Sending::Nothing,
@@ -213,6 +204,13 @@ impl<const TX: usize> Link<TX> {
             #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
             busy_drops: 0,
         }
+    }
+
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) const fn new_socket(config: DeviceConfig, rx_max: usize) -> Self {
+        let mut link = Self::new(config, rx_max);
+        link.socket_prefix = true;
+        link
     }
 
     #[inline]
@@ -289,11 +287,10 @@ impl<const TX: usize> Link<TX> {
 
     /// The next thing the firmware should know of.
     pub fn next_event(&mut self) -> Option<Event> {
-        let event = self.events.first().copied().flatten()?;
-        self.events.rotate_left(1);
-        if let Some(last) = self.events.last_mut() {
-            *last = None;
-        }
+        let event = self.events[0].take()?;
+        self.events[0] = self.events[1].take();
+        self.events[1] = self.events[2].take();
+        self.events[2] = self.events[3].take();
         Some(event)
     }
 
@@ -321,11 +318,9 @@ impl<const TX: usize> Link<TX> {
         if self.own_len != 0 {
             return false;
         }
-        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-        let socket_prefix = self.socket_prefix;
         let used = {
             #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-            let dst = if socket_prefix {
+            let dst = if self.socket_prefix {
                 self.own.get_mut(LENGTH_LEN..).unwrap_or_default()
             } else {
                 self.own.get_mut(..CONTROL).unwrap_or_default()
@@ -339,7 +334,15 @@ impl<const TX: usize> Link<TX> {
             };
             used
         };
+        self.finish_own(kind, used)
+    }
+
+    /// Non-generic epilogue shared by all [`Link::stage_own`] callsites to avoid
+    /// monomorphizing frame encoding three times on microcontrollers.
+    fn finish_own(&mut self, kind: u8, used: usize) -> bool {
         let seq = self.next_seq();
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        let socket_prefix = self.socket_prefix;
         #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
         let dst = if socket_prefix {
             self.own.get_mut(LENGTH_LEN..).unwrap_or_default()
@@ -431,9 +434,12 @@ impl<const TX: usize> Link<TX> {
             self.state = State::Connecting;
         }
         if matches!(self.state, State::Connected) {
-            let quiet = self
-                .heartbeat_ms
-                .saturating_mul(self.config.missed_heartbeats);
+            // Avoid pulling in a 32-bit multiply helper (`__aeabi_lmul`) on Cortex-M0+ for a
+            // small missed-heartbeat count (default 3).
+            let mut quiet = 0_u32;
+            for _ in 0..self.config.missed_heartbeats {
+                quiet = quiet.saturating_add(self.heartbeat_ms);
+            }
             // Told it has no session there, or quiet too long: gone either way. Hello starts
             // again in this same call.
             if core::mem::take(&mut self.no_session) || now_ms.wrapping_sub(self.last_heard) > quiet
@@ -457,15 +463,15 @@ impl<const TX: usize> Link<TX> {
             }
         }
         if matches!(self.state, State::Connecting) && reached(now_ms, self.next_at) {
-            let config = self.config;
-            let name = config.name.as_bytes();
+            let name = self.config.name.as_bytes();
             let name = name.get(..NAME_MAX).unwrap_or(name);
+            let roles = self.config.roles.0;
             let rx_max = self.rx_max;
             // Hello: name, roles, the longest frame taken, the interface revision.
             let staged = self.stage_own(kind::HELLO, |fields| {
                 fields
                     .bytes(name)
-                    .varint(u64::from(config.roles.0))
+                    .varint(u64::from(roles))
                     .varint(u64::from(rx_max))
                     .varint(u64::from(frame::INTERFACE_REVISION));
             });
@@ -642,6 +648,13 @@ impl<const TX: usize> Link<TX> {
     /// The delimiter owed went out.
     pub(crate) const fn led(&mut self) {
         self.lead = false;
+    }
+
+    /// Marks a leading `0x00` delimiter as owed again (for example after a partial TX write
+    /// error) so the next retry terminates any partial bytes on the wire.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) const fn owe_lead(&mut self) {
+        self.lead = true;
     }
 
     pub(crate) fn transmit(&mut self, out: &mut [u8]) -> usize {

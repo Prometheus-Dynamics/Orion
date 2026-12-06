@@ -41,7 +41,7 @@ enum BlockEnd {
 #[doc(hidden)]
 pub struct EncoderState {
     pos: usize,
-    block_left: usize,
+    block_left: u8,
     block_end: BlockEnd,
     state: State,
 }
@@ -62,7 +62,7 @@ pub struct EncoderState {
 pub struct StreamEncoder<'a> {
     src: FrameSource<'a>,
     pos: usize,
-    block_left: usize,
+    block_left: u8,
     block_end: BlockEnd,
     state: State,
 }
@@ -180,22 +180,6 @@ impl<'a> StreamEncoder<'a> {
             }
         }
         while written < out.len() {
-            // A block's data bytes are copied as runs when `stream-fast` (or `std`) is enabled;
-            // minimal flash-constrained builds keep the smaller byte path.
-            #[cfg(feature = "stream-fast")]
-            if self.state == State::Data && self.block_left > 0 {
-                let room = out.get_mut(written..).unwrap_or_default();
-                let take = self.block_left.min(room.len());
-                let n = self
-                    .src
-                    .copy_to(self.pos, room.get_mut(..take).unwrap_or_default());
-                if n > 0 {
-                    self.pos = self.pos.saturating_add(n);
-                    self.block_left -= n;
-                    written += n;
-                    continue;
-                }
-            }
             match self.next() {
                 Some(byte) => {
                     if let Some(slot) = out.get_mut(written) {
@@ -212,25 +196,19 @@ impl<'a> StreamEncoder<'a> {
     /// Starts the next block at `self.pos` and returns its code byte.
     fn start_block(&mut self) -> u8 {
         let len = self.src.len();
-        #[cfg(feature = "stream-fast")]
-        let (run, zero) = self.src.nonzero_run(self.pos, MAX_RUN);
-        #[cfg(not(feature = "stream-fast"))]
-        let (run, zero) = {
-            let mut run = 0;
-            let mut zero = false;
-            while run < MAX_RUN {
-                match self.src.get(self.pos.saturating_add(run)) {
-                    Some(0) => {
-                        zero = true;
-                        break;
-                    }
-                    Some(_) => run += 1,
-                    None => break,
+        let mut run = 0;
+        let mut zero = false;
+        while run < MAX_RUN {
+            match self.src.get(self.pos.saturating_add(run)) {
+                Some(0) => {
+                    zero = true;
+                    break;
                 }
+                Some(_) => run += 1,
+                None => break,
             }
-            (run, zero)
-        };
-        self.block_left = run;
+        }
+        self.block_left = run as u8;
         self.block_end = if zero {
             BlockEnd::Zero
         } else if run == MAX_RUN && self.pos.saturating_add(run) < len {

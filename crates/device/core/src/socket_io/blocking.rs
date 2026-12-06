@@ -131,7 +131,10 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
         R: Read + ReadReady,
     {
         let mut total = 0;
-        while reader.read_ready().map_err(SocketIoError::Io)? {
+        for _ in 0..MAX_IDLE_ROUNDS * 4 {
+            if !reader.read_ready().map_err(SocketIoError::Io)? {
+                break;
+            }
             let (n, _) = self.read_one_ready(reader, &mut up)?;
             total += n;
         }
@@ -419,7 +422,7 @@ impl<S: Read + ReadReady, const RX: usize, const TX: usize> SocketPort<S, RX, TX
         mut on_frame: impl FnMut(&mut Link<TX>, &FrameView<'_>),
     ) -> Result<usize, SocketIoError<S::Error>> {
         let mut total = 0;
-        loop {
+        for _ in 0..MAX_IDLE_ROUNDS * 4 {
             let ready = match self.socket.read_ready() {
                 Ok(ready) => ready,
                 Err(err) => {
@@ -627,8 +630,11 @@ impl<S: Read + ReadReady + Write, const RX: usize, const TX: usize> SocketPort<S
                             let stats = &mut self.stats;
                             self.device
                                 .finish_rx_bulk(n, &mut |link, frame| {
+                                    if tx_err.is_some() {
+                                        return;
+                                    }
                                     on_frame(link, frame);
-                                    if tx_err.is_none() && !link.is_free() {
+                                    if !link.is_free() {
                                         match write_link_frames(link, socket) {
                                             Ok((w, f)) => {
                                                 tx_total += w;

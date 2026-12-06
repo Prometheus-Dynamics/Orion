@@ -1,7 +1,9 @@
 use embedded_io_async::{Read, Write};
 use orion_wire::FrameView;
 
-use super::{COALESCE_BUF, DEFAULT_RX_BUF, MAX_RUN, StreamIoError, copy_until_zero, find_zero};
+use super::{
+    COALESCE_BUF, DEFAULT_RX_BUF, MAX_RUN, StreamIoError, TxStage, copy_until_zero, find_zero,
+};
 use crate::{BurstError, BurstSlice, DeviceConfig, Event, Link, PortStats, StreamDevice};
 
 async fn flush_stage_async<W: Write>(
@@ -129,51 +131,84 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
     async fn stage_pending_async<W: Write>(
         &mut self,
         writer: &mut W,
-        buf: &mut [u8; COALESCE_BUF],
-        buf_len: &mut usize,
-        total: &mut usize,
-        frames: &mut u32,
-        led_pending: &mut bool,
+        stage: &mut TxStage,
+        flush_each: bool,
     ) -> Result<(), W::Error> {
         if self.link.stream_tx_idle() {
             return Ok(());
         }
         if self.link.stream_tx_in_flight() {
             while self.link.stream_tx_in_flight() {
-                let dst = buf.get_mut(*buf_len..).unwrap_or_default();
+                let dst = stage.buf.get_mut(stage.len..).unwrap_or_default();
                 let n = self.transmit(dst);
                 if n == 0 {
                     break;
                 }
-                *buf_len += n;
-                if *buf_len == COALESCE_BUF {
-                    flush_stage_async(writer, buf, buf_len, total).await?;
+                stage.len += n;
+                if stage.len == COALESCE_BUF {
+                    flush_stage_async(writer, &stage.buf, &mut stage.len, &mut stage.total).await?;
                 }
             }
             if !self.link.stream_tx_in_flight() {
-                *frames = frames.wrapping_add(1);
+                stage.frames = stage.frames.wrapping_add(1);
             }
         }
-        // The delimiter owed after a start, coalesced ahead of the first frame in `buf`.
-        if !*led_pending && self.link.lead_due() {
-            if *buf_len == COALESCE_BUF {
-                flush_stage_async(writer, buf, buf_len, total).await?;
+        // The delimiter owed after a start, coalesced ahead of the first frame in `stage.buf`.
+        if !stage.led_pending && self.link.lead_due() {
+            if stage.len == COALESCE_BUF {
+                flush_stage_async(writer, &stage.buf, &mut stage.len, &mut stage.total).await?;
             }
-            if let Some(slot) = buf.get_mut(*buf_len) {
+            if let Some(slot) = stage.buf.get_mut(stage.len) {
                 *slot = 0;
-                *buf_len += 1;
+                stage.len += 1;
             }
-            *led_pending = true;
+            stage.led_pending = true;
         }
         while let Some((own, bytes)) = self.link.stream_tx_whole() {
-            let res = write_cobs_buffered_async(writer, buf, buf_len, total, bytes).await;
-            if *led_pending && *total > 0 {
-                self.link.led();
-                *led_pending = false;
+            let before = stage.total;
+            let mut res = write_cobs_buffered_async(
+                writer,
+                &mut stage.buf,
+                &mut stage.len,
+                &mut stage.total,
+                bytes,
+            )
+            .await;
+            if res.is_ok() && flush_each {
+                res = flush_stage_async(writer, &stage.buf, &mut stage.len, &mut stage.total).await;
             }
-            res?;
+            if stage.led_pending && stage.total > 0 {
+                self.link.led();
+                stage.led_pending = false;
+            }
+            if let Err(err) = res {
+                if stage.total > before {
+                    self.link.owe_lead();
+                }
+                return Err(err);
+            }
             self.link.stream_tx_done(own);
-            *frames = frames.wrapping_add(1);
+            stage.frames = stage.frames.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    async fn finish_stage_async<W: Write>(
+        &mut self,
+        writer: &mut W,
+        stage: &mut TxStage,
+    ) -> Result<(), W::Error> {
+        let before = stage.total;
+        let res = flush_stage_async(writer, &stage.buf, &mut stage.len, &mut stage.total).await;
+        if stage.led_pending && stage.total > 0 {
+            self.link.led();
+            stage.led_pending = false;
+        }
+        if let Err(err) = res {
+            if stage.total > before || before > 0 {
+                self.link.owe_lead();
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -188,26 +223,10 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
         if self.link.stream_tx_idle() {
             return Ok((0, 0));
         }
-        let mut total = 0;
-        let mut frames = 0_u32;
-        let mut buf = [0_u8; COALESCE_BUF];
-        let mut buf_len = 0_usize;
-        let mut led_pending = false;
-        self.stage_pending_async(
-            writer,
-            &mut buf,
-            &mut buf_len,
-            &mut total,
-            &mut frames,
-            &mut led_pending,
-        )
-        .await?;
-        let res = flush_stage_async(writer, &buf, &mut buf_len, &mut total).await;
-        if led_pending && total > 0 {
-            self.link.led();
-        }
-        res?;
-        Ok((total, frames))
+        let mut stage = TxStage::new();
+        self.stage_pending_async(writer, &mut stage, true).await?;
+        self.finish_stage_async(writer, &mut stage).await?;
+        Ok((stage.total, stage.frames))
     }
 
     /// Writes all queued frames in COBS format directly without awaiting `writer.flush()`.
@@ -275,36 +294,18 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
     where
         W: Write,
     {
-        let mut bytes = 0_usize;
-        let mut tx_frames = 0_u32;
-        let mut buf = [0_u8; COALESCE_BUF];
-        let mut buf_len = 0_usize;
-        let mut led_pending = false;
-        self.stage_pending_async(
-            writer,
-            &mut buf,
-            &mut buf_len,
-            &mut bytes,
-            &mut tx_frames,
-            &mut led_pending,
-        )
-        .await
-        .map_err(BurstError::Io)?;
+        let mut stage = TxStage::new();
+        self.stage_pending_async(writer, &mut stage, false)
+            .await
+            .map_err(BurstError::Io)?;
         let mut frames = 0_usize;
         let mut more = false;
         while frames < max_frames {
             match produce(&mut self.link) {
                 Ok(true) => {
-                    self.stage_pending_async(
-                        writer,
-                        &mut buf,
-                        &mut buf_len,
-                        &mut bytes,
-                        &mut tx_frames,
-                        &mut led_pending,
-                    )
-                    .await
-                    .map_err(BurstError::Io)?;
+                    self.stage_pending_async(writer, &mut stage, false)
+                        .await
+                        .map_err(BurstError::Io)?;
                     frames += 1;
                     if frames == max_frames {
                         more = true;
@@ -313,28 +314,24 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
                 }
                 Ok(false) => break,
                 Err(err) => {
-                    let res = flush_stage_async(writer, &buf, &mut buf_len, &mut bytes).await;
-                    if led_pending && bytes > 0 {
-                        self.link.led();
-                    }
-                    res.map_err(BurstError::Io)?;
-                    if bytes > 0 {
+                    self.finish_stage_async(writer, &mut stage)
+                        .await
+                        .map_err(BurstError::Io)?;
+                    if stage.total > 0 {
                         writer.flush().await.map_err(BurstError::Io)?;
                     }
                     return Err(BurstError::Produce(err));
                 }
             }
         }
-        let res = flush_stage_async(writer, &buf, &mut buf_len, &mut bytes).await;
-        if led_pending && bytes > 0 {
-            self.link.led();
-        }
-        res.map_err(BurstError::Io)?;
-        if bytes > 0 {
+        self.finish_stage_async(writer, &mut stage)
+            .await
+            .map_err(BurstError::Io)?;
+        if stage.total > 0 {
             writer.flush().await.map_err(BurstError::Io)?;
         }
         Ok(BurstSlice {
-            bytes,
+            bytes: stage.total,
             frames,
             more,
         })
@@ -533,23 +530,14 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
         max_frames: usize,
         mut produce: impl FnMut(&mut Link<TX>) -> Result<bool, U>,
     ) -> Result<BurstSlice, BurstError<S::Error, U>> {
-        let mut bytes = 0_usize;
-        let mut tx_frames = 0_u32;
-        let mut buf = [0_u8; COALESCE_BUF];
-        let mut buf_len = 0_usize;
-        let mut led_pending = false;
+        let mut stage = TxStage::new();
         if let Err(io) = self
             .device
-            .stage_pending_async(
-                &mut self.port,
-                &mut buf,
-                &mut buf_len,
-                &mut bytes,
-                &mut tx_frames,
-                &mut led_pending,
-            )
+            .stage_pending_async(&mut self.port, &mut stage, false)
             .await
         {
+            self.stats.tx_bytes = self.stats.tx_bytes.wrapping_add(stage.total as u64);
+            self.stats.tx_frames = self.stats.tx_frames.wrapping_add(stage.frames);
             self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
             return Err(BurstError::Io(io));
         }
@@ -560,18 +548,11 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
                 Ok(true) => {
                     if let Err(io) = self
                         .device
-                        .stage_pending_async(
-                            &mut self.port,
-                            &mut buf,
-                            &mut buf_len,
-                            &mut bytes,
-                            &mut tx_frames,
-                            &mut led_pending,
-                        )
+                        .stage_pending_async(&mut self.port, &mut stage, false)
                         .await
                     {
-                        self.stats.tx_bytes = self.stats.tx_bytes.wrapping_add(bytes as u64);
-                        self.stats.tx_frames = self.stats.tx_frames.wrapping_add(tx_frames);
+                        self.stats.tx_bytes = self.stats.tx_bytes.wrapping_add(stage.total as u64);
+                        self.stats.tx_frames = self.stats.tx_frames.wrapping_add(stage.frames);
                         self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
                         return Err(BurstError::Io(io));
                     }
@@ -583,18 +564,17 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
                 }
                 Ok(false) => break,
                 Err(err) => {
-                    let res =
-                        flush_stage_async(&mut self.port, &buf, &mut buf_len, &mut bytes).await;
-                    if led_pending && bytes > 0 {
-                        self.device.link.led();
-                    }
-                    self.stats.tx_bytes = self.stats.tx_bytes.wrapping_add(bytes as u64);
-                    self.stats.tx_frames = self.stats.tx_frames.wrapping_add(tx_frames);
+                    let res = self
+                        .device
+                        .finish_stage_async(&mut self.port, &mut stage)
+                        .await;
+                    self.stats.tx_bytes = self.stats.tx_bytes.wrapping_add(stage.total as u64);
+                    self.stats.tx_frames = self.stats.tx_frames.wrapping_add(stage.frames);
                     if let Err(io) = res {
                         self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
                         return Err(BurstError::Io(io));
                     }
-                    if bytes > 0
+                    if stage.total > 0
                         && let Err(io) = self.port.flush().await
                     {
                         self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
@@ -604,24 +584,24 @@ impl<S: Read + Write, const RX: usize, const TX: usize, const RX_BUF: usize>
                 }
             }
         }
-        let res = flush_stage_async(&mut self.port, &buf, &mut buf_len, &mut bytes).await;
-        if led_pending && bytes > 0 {
-            self.device.link.led();
-        }
-        self.stats.tx_bytes = self.stats.tx_bytes.wrapping_add(bytes as u64);
-        self.stats.tx_frames = self.stats.tx_frames.wrapping_add(tx_frames);
+        let res = self
+            .device
+            .finish_stage_async(&mut self.port, &mut stage)
+            .await;
+        self.stats.tx_bytes = self.stats.tx_bytes.wrapping_add(stage.total as u64);
+        self.stats.tx_frames = self.stats.tx_frames.wrapping_add(stage.frames);
         if let Err(io) = res {
             self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
             return Err(BurstError::Io(io));
         }
-        if bytes > 0
+        if stage.total > 0
             && let Err(io) = self.port.flush().await
         {
             self.stats.tx_errors = self.stats.tx_errors.wrapping_add(1);
             return Err(BurstError::Io(io));
         }
         Ok(BurstSlice {
-            bytes,
+            bytes: stage.total,
             frames,
             more,
         })

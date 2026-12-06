@@ -345,16 +345,21 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
         let mut pos = 0;
         let mut counts = RxCounts::default();
         while self.rx_len - pos >= LENGTH_LEN {
-            let Some(prefix) = self.rx.get(pos..pos + LENGTH_LEN) else {
+            let Some(prefix) = self
+                .rx
+                .get(pos..)
+                .and_then(<[u8]>::first_chunk::<LENGTH_LEN>)
+            else {
                 break;
             };
-            let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+            let len = u32::from_le_bytes(*prefix) as usize;
             if len > RX {
                 let error = SocketError::TooLarge { len, max: RX };
                 self.preamble = Preamble::Failed(error);
                 return Err(error);
             }
             if len == 0 {
+                counts.bad = counts.bad.wrapping_add(1);
                 pos += LENGTH_LEN;
                 continue;
             }
