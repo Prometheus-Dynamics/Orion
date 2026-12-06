@@ -164,6 +164,11 @@ impl<const N: usize> StreamDecoder<N> {
             while let Some(&byte) = bytes.get(index) {
                 if self.block_left == 0 {
                     if byte == 0 {
+                        if self.code == 0 {
+                            // Leading or repeated empty delimiter: skip without leaving the fast path.
+                            index += 1;
+                            continue;
+                        }
                         // Delimiter: let the byte path validate and complete the packet.
                         break;
                     }

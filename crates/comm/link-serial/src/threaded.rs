@@ -20,7 +20,7 @@ use crate::carrier::ByteStream;
 /// How many bytes each ring holds.
 const RING: usize = 16 * 1024;
 /// How many bytes a thread moves in one call.
-const CHUNK: usize = 4096;
+const CHUNK: usize = 8192;
 
 /// Bytes waiting in one direction, and how that direction ended.
 struct Ring {
@@ -48,8 +48,15 @@ impl Ring {
     /// Puts as much of `from` as fits, and says how much.
     fn push(&mut self, from: &[u8]) -> usize {
         let n = from.len().min(self.room());
-        for (i, byte) in from[..n].iter().enumerate() {
-            self.bytes[(self.head + self.len + i) % RING] = *byte;
+        if n == 0 {
+            return 0;
+        }
+        let tail = (self.head + self.len) % RING;
+        let first = (RING - tail).min(n);
+        self.bytes[tail..tail + first].copy_from_slice(&from[..first]);
+        let second = n - first;
+        if second > 0 {
+            self.bytes[..second].copy_from_slice(&from[first..n]);
         }
         self.len += n;
         n
@@ -58,8 +65,14 @@ impl Ring {
     /// Takes as much as fits in `into`, and says how much.
     fn take(&mut self, into: &mut [u8]) -> usize {
         let n = into.len().min(self.len);
-        for (i, byte) in into[..n].iter_mut().enumerate() {
-            *byte = self.bytes[(self.head + i) % RING];
+        if n == 0 {
+            return 0;
+        }
+        let first = (RING - self.head).min(n);
+        into[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
+        let second = n - first;
+        if second > 0 {
+            into[first..n].copy_from_slice(&self.bytes[..second]);
         }
         self.head = (self.head + n) % RING;
         self.len -= n;
@@ -189,7 +202,7 @@ fn read_thread(inner: &Inner, mut reader: impl Read) {
 fn write_thread(inner: &Inner, mut writer: impl Write) {
     let mut chunk = [0_u8; CHUNK];
     loop {
-        let n = {
+        let (n, drained) = {
             let mut ring = lock(&inner.tx);
             while ring.len == 0 && !inner.stop.load(Ordering::Relaxed) {
                 ring = inner
@@ -200,7 +213,8 @@ fn write_thread(inner: &Inner, mut writer: impl Write) {
             if inner.stop.load(Ordering::Relaxed) {
                 return;
             }
-            ring.take(&mut chunk)
+            let n = ring.take(&mut chunk);
+            (n, ring.len == 0)
         };
         inner.writable.notify_one();
         let mut sent = 0;
@@ -214,14 +228,16 @@ fn write_thread(inner: &Inner, mut writer: impl Write) {
                     return;
                 }
                 Ok(wrote) => sent += wrote,
-                Err(error) if again(&error) => {}
+                Err(error) if again(&error) => std::thread::yield_now(),
                 Err(error) => {
                     end_writing(inner, Some(error.kind()));
                     return;
                 }
             }
         }
-        let _ = writer.flush();
+        if drained {
+            let _ = writer.flush();
+        }
     }
 }
 

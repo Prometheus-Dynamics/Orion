@@ -19,5 +19,8 @@ mod socket;
 #[path = "socket_io.rs"]
 mod socket_io;
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+#[path = "stream_coalesce.rs"]
+mod stream_coalesce;
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
 #[path = "stream_io.rs"]
 mod stream_io;

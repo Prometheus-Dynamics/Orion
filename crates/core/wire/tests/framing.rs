@@ -733,3 +733,48 @@ fn param_set_and_ack_codec_round_trip_and_fail_closed() {
     abuf[3] = 99; // invalid status
     assert_eq!(ParamAck::decode(&abuf), Err(ParamError::Malformed));
 }
+
+#[test]
+fn stream_decoder_skips_leading_delimiters_and_decodes_back_to_back_frames() {
+    let payload_a: Vec<u8> = (0..512_usize)
+        .map(|i| if i % 73 == 0 { 0 } else { (i % 251) as u8 + 1 })
+        .collect();
+    let payload_b: Vec<u8> = (0..300_usize)
+        .map(|i| ((i * 29 + 3) & 0xFF) as u8)
+        .collect();
+    let mut wire = vec![0_u8, 0_u8, 0_u8];
+    let mut buf = [0_u8; 600];
+    let n1 = encode_message(
+        FrameHeader::new(kind::TOPIC_SAMPLE, 1),
+        &payload_a,
+        &mut buf,
+    )
+    .expect("encode a");
+    wire.extend_from_slice(&buf[..n1]);
+    wire.extend_from_slice(&[0_u8, 0_u8]);
+    let n2 = encode_message(
+        FrameHeader::new(kind::TOPIC_SAMPLE, 2),
+        &payload_b,
+        &mut buf,
+    )
+    .expect("encode b");
+    wire.extend_from_slice(&buf[..n2]);
+
+    let mut dec = StreamDecoder::<600>::new();
+    let (u1, f1) = dec.push_slice(&wire);
+    let f1 = f1.expect("ok a").expect("frame a");
+    assert_eq!(
+        (u1, f1.seq(), f1.payload()),
+        (3 + n1, 1, payload_a.as_slice())
+    );
+
+    let (u2, f2) = dec.push_slice(&wire[u1..]);
+    let f2 = f2.expect("ok b").expect("frame b");
+    assert_eq!(
+        (u2, f2.seq(), f2.payload()),
+        (2 + n2, 2, payload_b.as_slice())
+    );
+    assert_eq!(u1 + u2, wire.len());
+    assert_eq!(dec.stats().frames, 2);
+    assert_eq!(dec.stats().dropped(), 0);
+}

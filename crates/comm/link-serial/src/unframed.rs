@@ -4,8 +4,6 @@
 //! Kept only for a link someone watches ([`crate::StreamCarrier::watching`]), in a ring of fixed
 //! size: the newest bytes win. Nothing is allocated once it is made.
 
-use std::collections::VecDeque;
-
 /// What happens to a link's sessions, told to whoever watches it
 /// ([`crate::StreamCarrier::watching`]).
 #[derive(Debug)]
@@ -38,6 +36,14 @@ impl Watch {
 
     /// The decoder took `bytes`, and they ended a whole frame or not.
     pub(crate) fn took(&mut self, bytes: &[u8], framed: bool) {
+        // Steady-state fast path: after a valid frame (`stale`), a single-chunk valid COBS frame
+        // with no leading `0x00` delimiter would clear the ring, copy its bytes, and immediately
+        // truncate all of them away. Skip the copy and scan completely.
+        if framed && self.unframed.stale && bytes.first() != Some(&0) {
+            self.unframed.clear();
+            self.unframed.stale = true;
+            return;
+        }
         self.unframed.push(bytes);
         if framed {
             self.unframed.framed();
@@ -63,8 +69,11 @@ impl Watch {
 
 /// The ring. See the module's notes.
 struct Unframed {
-    bytes: VecDeque<u8>,
-    capacity: usize,
+    buf: Box<[u8]>,
+    /// Index of the oldest byte held in `buf`.
+    head: usize,
+    /// Number of bytes currently held (`<= buf.len()`).
+    len: usize,
     /// Bytes pushed since the last delimiter.
     in_packet: usize,
     /// The bytes of the last whole packet, its delimiter with them.
@@ -76,8 +85,9 @@ struct Unframed {
 impl Unframed {
     fn new(capacity: usize) -> Self {
         Self {
-            bytes: VecDeque::with_capacity(capacity),
-            capacity,
+            buf: vec![0; capacity].into_boxed_slice(),
+            head: 0,
+            len: 0,
             in_packet: 0,
             last_packet: 0,
             stale: false,
@@ -86,31 +96,46 @@ impl Unframed {
 
     /// Notes bytes the decoder took.
     fn push(&mut self, from: &[u8]) {
-        if self.capacity == 0 {
+        let cap = self.buf.len();
+        if cap == 0 || from.is_empty() {
             return;
         }
         if self.stale {
             self.clear();
         }
-        for &byte in from {
-            if self.bytes.len() == self.capacity {
-                self.bytes.pop_front();
+        if let Some(last_zero) = from.iter().rposition(|&b| b == 0) {
+            self.last_packet = match from[..last_zero].iter().rposition(|&b| b == 0) {
+                Some(prev_zero) => last_zero - prev_zero,
+                None => self.in_packet + last_zero + 1,
+            };
+            self.in_packet = from.len() - 1 - last_zero;
+        } else {
+            self.in_packet += from.len();
+        }
+        if from.len() >= cap {
+            self.buf.copy_from_slice(&from[from.len() - cap..]);
+            self.head = 0;
+            self.len = cap;
+        } else {
+            let drop_count = (self.len + from.len()).saturating_sub(cap);
+            self.head = (self.head + drop_count) % cap;
+            self.len -= drop_count;
+            let tail = (self.head + self.len) % cap;
+            let first = (cap - tail).min(from.len());
+            self.buf[tail..tail + first].copy_from_slice(&from[..first]);
+            let second = from.len() - first;
+            if second > 0 {
+                self.buf[..second].copy_from_slice(&from[first..]);
             }
-            self.bytes.push_back(byte);
-            if byte == 0 {
-                self.last_packet = self.in_packet + 1;
-                self.in_packet = 0;
-            } else {
-                self.in_packet += 1;
-            }
+            self.len += from.len();
         }
     }
 
     /// The last packet pushed was a whole frame: its bytes are not kept, and what came before
     /// it is over unless [`Unframed::keep`] says otherwise.
     fn framed(&mut self) {
-        let frame = self.last_packet.min(self.bytes.len());
-        self.bytes.truncate(self.bytes.len() - frame);
+        let frame = self.last_packet.min(self.len);
+        self.len -= frame;
         self.last_packet = 0;
         self.stale = true;
     }
@@ -127,11 +152,19 @@ impl Unframed {
             self.clear();
         }
         self.stale = true;
-        self.bytes.make_contiguous()
+        if self.len == 0 {
+            return &[];
+        }
+        if self.head + self.len > self.buf.len() {
+            self.buf.rotate_left(self.head);
+            self.head = 0;
+        }
+        &self.buf[self.head..self.head + self.len]
     }
 
     fn clear(&mut self) {
-        self.bytes.clear();
+        self.head = 0;
+        self.len = 0;
         self.in_packet = 0;
         self.last_packet = 0;
         self.stale = false;
@@ -187,6 +220,30 @@ mod tests {
         let mut ring = Unframed::new(4);
         ring.push(b"abcdef");
         assert_eq!(ring.take(), b"cdef");
+    }
+
+    #[test]
+    fn wraparound_and_fast_path_preserve_exact_semantics() {
+        // Wrap around the ring buffer and truncate a trailing frame that crosses the boundary.
+        let mut ring = Unframed::new(8);
+        ring.push(b"12345");
+        ring.push(b"abc\0\x03xy\0");
+        ring.framed();
+        ring.keep();
+        assert_eq!(ring.take(), b"abc\0");
+
+        // Steady-state Watch fast path: stale + framed + no leading zero stays empty even if kept.
+        let mut watch = Watch::new(16, |_| {});
+        watch.took(b"\x03hi\0", true);
+        watch.took(b"\x05abcd\0", true);
+        watch.keep();
+        assert_eq!(watch.unframed.take(), b"");
+
+        // Leading zero after stale is still preserved if the new frame starts a new session.
+        watch.took(b"\x03hi\0", true);
+        watch.took(b"\0\x03ok\0", true);
+        watch.keep();
+        assert_eq!(watch.unframed.take(), b"\0");
     }
 
     #[test]

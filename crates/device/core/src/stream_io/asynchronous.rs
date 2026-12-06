@@ -1,71 +1,62 @@
 use embedded_io_async::{Read, Write};
 use orion_wire::FrameView;
 
-use super::{COALESCE_BUF, CobsBlocks, DEFAULT_RX_BUF, DIRECT_MIN, StreamIoError};
+use super::{COALESCE_BUF, CobsBlocks, DEFAULT_RX_BUF, StreamIoError};
 use crate::{BurstError, BurstSlice, DeviceConfig, Event, Link, PortStats, StreamDevice};
 
-async fn write_cobs_direct_async<W: Write>(
+async fn flush_stage_async<W: Write>(
     writer: &mut W,
-    bytes: &[u8],
-) -> Result<usize, W::Error> {
-    let mut small = [0_u8; COALESCE_BUF];
-    let mut small_len = 0_usize;
-    let mut total = 0_usize;
+    buf: &[u8; COALESCE_BUF],
+    buf_len: &mut usize,
+    total: &mut usize,
+) -> Result<(), W::Error> {
+    if *buf_len > 0 {
+        writer
+            .write_all(buf.get(..*buf_len).unwrap_or_default())
+            .await?;
+        *total += *buf_len;
+        *buf_len = 0;
+    }
+    Ok(())
+}
 
-    for (code, data) in CobsBlocks::new(bytes) {
-        if data.len() >= DIRECT_MIN {
-            if small_len == COALESCE_BUF {
-                writer.write_all(&small).await?;
-                total += small_len;
-                small_len = 0;
+async fn write_cobs_buffered_async<W: Write>(
+    writer: &mut W,
+    buf: &mut [u8; COALESCE_BUF],
+    buf_len: &mut usize,
+    total: &mut usize,
+    bytes: &[u8],
+) -> Result<(), W::Error> {
+    for (code, mut data) in CobsBlocks::new(bytes) {
+        if *buf_len == COALESCE_BUF {
+            flush_stage_async(writer, buf, buf_len, total).await?;
+        }
+        if let Some(slot) = buf.get_mut(*buf_len) {
+            *slot = code;
+            *buf_len += 1;
+        }
+        while !data.is_empty() {
+            if *buf_len == COALESCE_BUF {
+                flush_stage_async(writer, buf, buf_len, total).await?;
             }
-            if let Some(slot) = small.get_mut(small_len) {
-                *slot = code;
-                small_len += 1;
+            let take = data.len().min(COALESCE_BUF - *buf_len);
+            if let (Some(dst), Some(src)) =
+                (buf.get_mut(*buf_len..*buf_len + take), data.get(..take))
+            {
+                dst.copy_from_slice(src);
+                *buf_len += take;
             }
-            writer
-                .write_all(small.get(..small_len).unwrap_or_default())
-                .await?;
-            total += small_len;
-            small_len = 0;
-            writer.write_all(data).await?;
-            total += data.len();
-        } else {
-            let need = 1 + data.len();
-            if small_len + need > COALESCE_BUF {
-                writer
-                    .write_all(small.get(..small_len).unwrap_or_default())
-                    .await?;
-                total += small_len;
-                small_len = 0;
-            }
-            if let Some(slot) = small.get_mut(small_len) {
-                *slot = code;
-                small_len += 1;
-            }
-            if let Some(dst) = small.get_mut(small_len..small_len + data.len()) {
-                for (to, from) in dst.iter_mut().zip(data) {
-                    *to = *from;
-                }
-                small_len += data.len();
-            }
+            data = data.get(take..).unwrap_or_default();
         }
     }
-
-    if small_len == COALESCE_BUF {
-        writer.write_all(&small).await?;
-        total += small_len;
-        small_len = 0;
+    if *buf_len == COALESCE_BUF {
+        flush_stage_async(writer, buf, buf_len, total).await?;
     }
-    if let Some(slot) = small.get_mut(small_len) {
+    if let Some(slot) = buf.get_mut(*buf_len) {
         *slot = 0;
-        small_len += 1;
+        *buf_len += 1;
     }
-    writer
-        .write_all(small.get(..small_len).unwrap_or_default())
-        .await?;
-    total += small_len;
-    Ok(total)
+    Ok(())
 }
 
 impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
@@ -102,33 +93,56 @@ impl<const RX: usize, const TX: usize> StreamDevice<RX, TX> {
     where
         W: Write,
     {
+        if self.link.stream_tx_idle() {
+            return Ok((0, 0));
+        }
         let mut total = 0;
         let mut frames = 0_u32;
+        let mut buf = [0_u8; COALESCE_BUF];
+        let mut buf_len = 0_usize;
         if self.link.stream_tx_in_flight() {
-            let mut buf = [0_u8; COALESCE_BUF];
             while self.link.stream_tx_in_flight() {
                 let n = self.transmit(&mut buf);
                 if n == 0 {
                     break;
                 }
-                writer.write_all(buf.get(..n).unwrap_or_default()).await?;
-                total += n;
+                buf_len = n;
+                if buf_len == COALESCE_BUF {
+                    flush_stage_async(writer, &buf, &mut buf_len, &mut total).await?;
+                }
             }
             if !self.link.stream_tx_in_flight() {
                 frames = frames.wrapping_add(1);
             }
         }
-        // The delimiter owed after a start, so the frame is a packet of its own.
+        // The delimiter owed after a start, coalesced ahead of the first frame in `buf`.
+        let mut led_pending = false;
         if self.link.lead_due() {
-            writer.write_all(&[0]).await?;
-            total += 1;
-            self.link.led();
+            if buf_len == COALESCE_BUF {
+                flush_stage_async(writer, &buf, &mut buf_len, &mut total).await?;
+            }
+            if let Some(slot) = buf.get_mut(buf_len) {
+                *slot = 0;
+                buf_len += 1;
+            }
+            led_pending = true;
         }
         while let Some((own, bytes)) = self.link.stream_tx_whole() {
-            total += write_cobs_direct_async(writer, bytes).await?;
+            let res =
+                write_cobs_buffered_async(writer, &mut buf, &mut buf_len, &mut total, bytes).await;
+            if led_pending && total > 0 {
+                self.link.led();
+                led_pending = false;
+            }
+            res?;
             self.link.stream_tx_done(own);
             frames = frames.wrapping_add(1);
         }
+        let res = flush_stage_async(writer, &buf, &mut buf_len, &mut total).await;
+        if led_pending && total > 0 {
+            self.link.led();
+        }
+        res?;
         Ok((total, frames))
     }
 

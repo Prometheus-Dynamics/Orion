@@ -696,6 +696,12 @@ impl<const TX: usize> Link<TX> {
         matches!(self.sending, Sending::Stream { .. })
     }
 
+    /// Whether no stream frame is in flight or waiting in `own` or `out`.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) const fn stream_tx_idle(&self) -> bool {
+        self.own_len == 0 && self.out_len == 0 && !self.stream_tx_in_flight()
+    }
+
     /// Marks the active stream frame finished after its COBS bytes have been written directly.
     #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
     pub(crate) fn stream_tx_done(&mut self, own: bool) {

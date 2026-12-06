@@ -1,10 +1,10 @@
-//! `no_std` `embedded-io` and `embedded-io-async` zero-copy TX and bulk-chunk RX adapters for
-//! [`StreamDevice`] (UART, RS-485, USB-Serial-JTAG, USB-CDC).
+//! `no_std` `embedded-io` and `embedded-io-async` coalesced COBS TX and bulk-chunk RX adapters
+//! for [`StreamDevice`] (UART, RS-485, USB-Serial-JTAG, USB-CDC).
 //!
-//! TX emits COBS data runs directly from [`Link`]'s internal frame slice without bouncing
-//! multi-kilobyte payloads through an intermediate buffer, while coalescing tiny runs (`< 32`
-//! bytes) into a small stack staging buffer so dense-zero payloads never spam 1-byte writes.
-//! RX reads bulk chunks (`RX_BUF`, default 256 bytes) straight into [`StreamDevice::receive`].
+//! TX streams COBS code bytes, data runs, and delimiters through a single 256-byte stack staging
+//! buffer (an exact 4×64-byte USB full-speed packet multiple) so frames never emit 1-byte writes
+//! to USB/UART drivers. RX reads bulk chunks (`RX_BUF`, default 256 bytes) straight into
+//! [`StreamDevice::receive`].
 
 use core::fmt;
 
@@ -22,10 +22,7 @@ pub use blocking::StreamPort;
 pub(super) const DEFAULT_RX_BUF: usize = 256;
 /// Longest COBS run: 254 non-zero data bytes behind a `0xFF` code byte.
 const MAX_RUN: usize = 254;
-/// Runs at or above this length are written zero-copy directly from `Link`'s buffer; shorter
-/// runs are coalesced into [`COALESCE_BUF`] so dense-zero payloads avoid tiny writes.
-pub(super) const DIRECT_MIN: usize = 32;
-/// Stack staging buffer for coalescing COBS code bytes, delimiters, and short runs.
+/// Stack staging buffer for coalescing COBS TX writes (4 × 64-byte USB-FS packets).
 pub(super) const COALESCE_BUF: usize = 256;
 /// Maximum RX iterations per `pump_until_idle` call so a peer flood cannot starve the main loop.
 #[cfg(feature = "embedded-io")]

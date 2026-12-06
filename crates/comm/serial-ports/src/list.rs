@@ -130,11 +130,19 @@ pub fn open_elsewhere(paths: &[PathBuf]) -> Vec<PathBuf> {
         if paths.is_empty() {
             return open;
         }
+        let unique = paths
+            .iter()
+            .enumerate()
+            .filter(|(i, path)| !paths[..*i].contains(*path))
+            .count();
         let me = std::process::id().to_string();
         let Ok(processes) = std::fs::read_dir("/proc") else {
             return open;
         };
         for process in processes.filter_map(Result::ok) {
+            if open.len() == unique {
+                break;
+            }
             let name = process.file_name();
             let Some(name) = name.to_str() else { continue };
             if name == me || !name.bytes().all(|b| b.is_ascii_digit()) {
@@ -150,6 +158,9 @@ pub fn open_elsewhere(paths: &[PathBuf]) -> Vec<PathBuf> {
                     && !open.contains(&target)
                 {
                     open.push(target);
+                    if open.len() == unique {
+                        break;
+                    }
                 }
             }
         }
