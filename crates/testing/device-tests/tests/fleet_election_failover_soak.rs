@@ -5,10 +5,11 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::election_soak::{
     PEER_IDS, Shared, spawn_mcu0_primary, spawn_pty_elect_peer, spawn_tcp_elect_peer,
 };
@@ -32,12 +33,13 @@ fn run_election_soak(cycles: u32, min_tags: u32, print_report: bool) {
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let m0_h = spawn_mcu0_primary(tcp_addr, Arc::clone(&sh));
-    let p0_h = spawn_tcp_elect_peer(0, tcp_addr, Arc::clone(&sh));
-    let p1_h = spawn_tcp_elect_peer(1, tcp_addr, Arc::clone(&sh));
-    let p2_h = spawn_tcp_elect_peer(2, tcp_addr, Arc::clone(&sh));
-    let p3_h = spawn_pty_elect_peer(3, pty_master, Arc::clone(&sh));
+    let m0_h = spawn_mcu0_primary(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p0_h = spawn_tcp_elect_peer(0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p1_h = spawn_tcp_elect_peer(1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p2_h = spawn_tcp_elect_peer(2, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p3_h = spawn_pty_elect_peer(3, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected & subscribed", || {
         sh.all_ready().then_some(())
@@ -115,7 +117,7 @@ fn run_election_soak(cycles: u32, min_tags: u32, print_report: bool) {
     let split_brain = sh.split_brain_ticks.load(Ordering::Acquire);
     let stale_denials = sh.stale_denials_rx.load(Ordering::Acquire);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let m0 = m0_h.join().expect("m0 join");
     let peers = [
@@ -124,9 +126,11 @@ fn run_election_soak(cycles: u32, min_tags: u32, print_report: bool) {
         p2_h.join().expect("p2 join"),
         p3_h.join().expect("p3 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet election failover teardown");
 
     assert_eq!(split_brain, 0, "ZERO split-brain invariant violated!");
     assert_eq!(m0.port.busy_drops, 0, "m0 busy_drops");

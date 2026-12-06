@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion_device_core::{PortStats, SocketPort, StreamPort};
 use orion_device_topics::{
@@ -20,10 +20,16 @@ use super::{
     MCU_TX, MCU1_SUBS, MCU1_TOPICS, Mcu1ExpReport, PEER_IDS, PRIORITIES, Shared, elector_cfg,
     now_host_us, subs_ready, topics_ready_exact,
 };
+use crate::common::clock::ClockHandle;
 use crate::common::{PollPty, PollTcp};
 
-pub fn spawn_mcu1_runner_up(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu1ExpReport> {
+pub fn spawn_mcu1_runner_up(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<Mcu1ExpReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, MCU_RX, MCU_TX>::client(PollTcp::connect(addr), "exps-ncm-1");
         let mut topics = Topics::<4>::new(&MCU1_TOPICS);
@@ -41,10 +47,9 @@ pub fn spawn_mcu1_runner_up(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu
         let mut step = 0_u32;
         let mut last_bcast_us = 0_u64;
         let mut last_bcast_seq = 0_u32;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -166,6 +171,7 @@ pub fn spawn_mcu1_runner_up(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu
                         .unwrap_or(false))
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(1, false);
@@ -286,8 +292,10 @@ pub fn spawn_tcp_follower(
     fidx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<FollowerExpReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = if fidx == 0 {
             "exps-wifi-2"
         } else {
@@ -296,9 +304,8 @@ pub fn spawn_tcp_follower(
         let mut port = SocketPort::<PollTcp, MCU_RX, MCU_TX>::client(PollTcp::connect(addr), name);
         let mut st = FollowerState::new(fidx);
         let board_idx = fidx + 2;
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -335,6 +342,7 @@ pub fn spawn_tcp_follower(
                         .unwrap_or(false))
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(board_idx, false);
@@ -346,15 +354,16 @@ pub fn spawn_pty_follower(
     fidx: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<FollowerExpReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             StreamPort::<PollPty, MCU_RX, MCU_TX>::new(PollPty::new(master), "exps-uart-4");
         let mut st = FollowerState::new(fidx);
         let board_idx = fidx + 2;
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -391,6 +400,7 @@ pub fn spawn_pty_follower(
                         .unwrap_or(false))
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(board_idx, false);

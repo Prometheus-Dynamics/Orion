@@ -14,11 +14,12 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_device_topics::DENSE_TAG_MAX_DETECTIONS;
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::mesh_soak::{
     BOARDS, LEASE_MS, NODE_IDS, Shared, now_host_us, spawn_camera_mcu, spawn_pty_consumer,
     spawn_tcp_consumer,
@@ -35,12 +36,13 @@ fn run_mesh_soak(primary_target: u32, failover_target: u32, print_report: bool) 
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let cam0_h = spawn_camera_mcu(0, tcp_addr, Arc::clone(&sh));
-    let cam1_h = spawn_camera_mcu(1, tcp_addr, Arc::clone(&sh));
-    let cons2_h = spawn_tcp_consumer(2, 0, tcp_addr, Arc::clone(&sh));
-    let cons3_h = spawn_tcp_consumer(3, 1, tcp_addr, Arc::clone(&sh));
-    let cons4_h = spawn_pty_consumer(4, 2, pty_master, Arc::clone(&sh));
+    let cam0_h = spawn_camera_mcu(0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let cam1_h = spawn_camera_mcu(1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let cons2_h = spawn_tcp_consumer(2, 0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let cons3_h = spawn_tcp_consumer(3, 1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let cons4_h = spawn_pty_consumer(4, 2, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until(
         "all 5 MCUs ClockSync settled, topics open, & subscribed",
@@ -92,7 +94,7 @@ fn run_mesh_soak(primary_target: u32, failover_target: u32, print_report: bool) 
 
     // Clean teardown.
     let run_elapsed = run_t0.elapsed();
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let cam1 = cam1_h.join().expect("cam1 join");
     let consumers = [
@@ -100,9 +102,11 @@ fn run_mesh_soak(primary_target: u32, failover_target: u32, print_report: bool) 
         cons3_h.join().expect("cons3 join"),
         cons4_h.join().expect("cons4 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet mesh dense tags teardown");
 
     // Zero-error / zero-drop / zero-gap assertions across all 5 MCUs.
     for cam in [&cam0, &cam1] {

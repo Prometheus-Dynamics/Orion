@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::SampleTime;
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
@@ -21,6 +21,7 @@ use orion_device_topics::{
 };
 use orion_wire::election::ELECT_HEALTH_OK;
 
+use super::clock::ClockHandle;
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -267,8 +268,13 @@ pub struct PeerElectReport {
     pub tag_lat_us: Vec<u64>,
 }
 
-pub fn spawn_mcu0_primary(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0Report> {
+pub fn spawn_mcu0_primary(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<Mcu0Report> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, MCU_RX, MCU_TX>::client(PollTcp::connect(addr), "elect-eth-0");
         let mut topics = Topics::<4>::new(&MCU0_TOPICS);
@@ -284,10 +290,9 @@ pub fn spawn_mcu0_primary(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0R
         let mut next_tag_us = 0_u64;
         let mut last_cmd_seen = 0_u32;
         let mut fault_seq = 0_u16;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -374,13 +379,10 @@ pub fn spawn_mcu0_primary(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0R
                 sh.update_coord_bit(0, elector.is_coordinator());
                 sh.elected[0].store(elector.elected_peer_id().unwrap_or(0), Ordering::Release);
 
-                if pending_tags.is_none() && (next_tag_us == 0 || host_us >= next_tag_us) {
+                let clk_us = clk.now_us();
+                if pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
                     pending_tags = Some((host_us, make_tags_16(tpub.next_seq())));
-                    next_tag_us = if next_tag_us == 0 || host_us > next_tag_us + TAG_PERIOD_US * 2 {
-                        host_us + TAG_PERIOD_US
-                    } else {
-                        next_tag_us + TAG_PERIOD_US
-                    };
+                    next_tag_us = clk_us + TAG_PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(16, |link| -> Result<bool, ()> {
@@ -434,6 +436,7 @@ pub fn spawn_mcu0_primary(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0R
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -520,8 +523,10 @@ pub fn spawn_tcp_elect_peer(
     pidx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerElectReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = match pidx {
             0 => "elect-usbncm-1",
             1 => "elect-wifi-2",
@@ -530,9 +535,8 @@ pub fn spawn_tcp_elect_peer(
         let mut port = SocketPort::<PollTcp, MCU_RX, MCU_TX>::client(PollTcp::connect(addr), name);
         let mut st = PeerElectState::new(pidx);
         let board_idx = pidx + 1;
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -561,6 +565,7 @@ pub fn spawn_tcp_elect_peer(
                         .unwrap_or(false))
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(board_idx, false);
@@ -572,15 +577,16 @@ pub fn spawn_pty_elect_peer(
     pidx: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerElectReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             StreamPort::<PollPty, MCU_RX, MCU_TX, 512>::new(PollPty::new(master), "elect-uart-4");
         let mut st = PeerElectState::new(pidx);
         let board_idx = pidx + 1;
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -609,6 +615,7 @@ pub fn spawn_pty_elect_peer(
                         .unwrap_or(false))
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(board_idx, false);

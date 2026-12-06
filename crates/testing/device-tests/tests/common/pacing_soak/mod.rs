@@ -8,7 +8,6 @@ pub use peers::{
     spawn_thermal_crc_mcu,
 };
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -137,13 +136,6 @@ pub static NODE_105_TOPICS: [TopicSpec; 2] = [
 ];
 pub static NODE_PC_SUB: [SubscribeSpec; 1] = [SubscribeSpec::new(TOPIC_PC)];
 
-pub fn swap_symlink(link: &Path, target: &Path) {
-    let tmp = link.with_extension("new");
-    let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(target, &tmp).expect("tmp symlink");
-    std::fs::rename(&tmp, link).expect("atomic symlink swap");
-}
-
 pub struct Shared {
     pub epoch0: Instant,
     pub ready: [AtomicBool; 5],
@@ -218,11 +210,6 @@ impl Shared {
     #[must_use]
     pub fn now_us(&self) -> u64 {
         self.epoch0.elapsed().as_micros() as u64
-    }
-
-    #[must_use]
-    pub fn now_ms(&self) -> u32 {
-        self.epoch0.elapsed().as_millis() as u32
     }
 
     #[must_use]

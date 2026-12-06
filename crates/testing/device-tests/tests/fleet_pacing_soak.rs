@@ -16,10 +16,11 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::pacing_soak::{
     Shared, spawn_coordinator_mcu, spawn_loop_breach_mcu, spawn_nominal_clamp_mcu,
     spawn_pty_reconnect_mcu, spawn_thermal_crc_mcu,
@@ -45,12 +46,13 @@ fn run_pacing_soak(extra_cycles: u32, min_tags: u32, print_report: bool) {
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let c_h = spawn_coordinator_mcu(tcp_addr, Arc::clone(&sh));
-    let n2_h = spawn_nominal_clamp_mcu(tcp_addr, Arc::clone(&sh));
-    let n3_h = spawn_loop_breach_mcu(tcp_addr, Arc::clone(&sh));
-    let n4_h = spawn_thermal_crc_mcu(tcp_addr, Arc::clone(&sh));
-    let n5_h = spawn_pty_reconnect_mcu(pty_master, pty_link, Arc::clone(&sh));
+    let c_h = spawn_coordinator_mcu(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let n2_h = spawn_nominal_clamp_mcu(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let n3_h = spawn_loop_breach_mcu(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let n4_h = spawn_thermal_crc_mcu(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let n5_h = spawn_pty_reconnect_mcu(pty_master, pty_link, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected & subscribed", || {
         sh.all_ready().then_some(())
@@ -169,11 +171,13 @@ fn run_pacing_soak(extra_cycles: u32, min_tags: u32, print_report: bool) {
     let n3 = n3_h.join().expect("n3 join");
     let n4 = n4_h.join().expect("n4 join");
     let n5 = n5_h.join().expect("n5 join");
+    drop(sim_clk);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet pacing teardown");
 
     let tag_sub = n2.tag_sub.expect("n2 tag stats");
 

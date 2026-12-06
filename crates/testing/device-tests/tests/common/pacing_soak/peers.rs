@@ -23,8 +23,8 @@ use orion_device_topics::{
 use super::{
     COORD_ID, COORD_SUBS, COORD_TOPICS, DEVICE_RX, DEVICE_TX, NODE_102_SUBS, NODE_102_TOPICS,
     NODE_103_TOPICS, NODE_104_TOPICS, NODE_105_TOPICS, NODE_IDS, NODE_PC_SUB, Shared, VH_PERIOD_US,
-    swap_symlink,
 };
+use crate::common::clock::{ClockHandle, swap_symlink};
 use crate::common::{PollPty, PollTcp, pty};
 
 pub struct CoordReport {
@@ -96,8 +96,13 @@ fn nominal_vh(det_max: u32, loop_max: u32, temp_dc: i16) -> VisionHealthSample {
 
 /// Coordinator MCU 101 (Ethernet/TCP): closed-loop `"VH"` -> `"PC"` -> `"PA"` pacing coordinator +
 /// concurrent 60 Hz 16-tag `DenseTagPublisher`.
-pub fn spawn_coordinator_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordReport> {
+pub fn spawn_coordinator_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<CoordReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "pc-coord");
         let mut topics = Topics::<2>::new(&COORD_TOPICS);
@@ -131,7 +136,7 @@ pub fn spawn_coordinator_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Co
         let mut pc_pa_rtt_us = Vec::with_capacity(128);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame)
@@ -251,17 +256,17 @@ pub fn spawn_coordinator_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Co
                     sh.coord_cmd_ack.store(cmd_val, Ordering::Release);
                 }
 
-                let now_us = sh.now_us();
-                if pending_tags.is_none() && (next_tag_us == 0 || now_us >= next_tag_us) {
-                    pending_tags = Some((now_us, make_tags_16(tpub.next_seq())));
-                    next_tag_us = now_us + VH_PERIOD_US;
+                let clk_us = clk.now_us();
+                if pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
+                    pending_tags = Some((sh.now_us(), make_tags_16(tpub.next_seq())));
+                    next_tag_us = clk_us + VH_PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(12, |link| -> Result<bool, ()> {
                     pacer.schedule_one(link, |lane, link| match lane {
                         Lane::Urgent => {
                             let tus = sh.now_us();
-                            let tms = sh.now_ms();
+                            let tms = clk.now_ms();
                             if !raw_inject_queue.is_empty()
                                 && link.is_free()
                                 && topics.is_open(0)
@@ -319,6 +324,7 @@ pub fn spawn_coordinator_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Co
                     }
                 }
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -333,8 +339,13 @@ pub fn spawn_coordinator_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Co
 
 /// MCU 102 (USB-NCM/TCP): exercises out-of-range VTS clamping + idempotent duplicate replay +
 /// concurrent 60 Hz 16-tag subscriber.
-pub fn spawn_nominal_clamp_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_nominal_clamp_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "pc-ncm");
         let mut topics = Topics::<2>::new(&NODE_102_TOPICS);
@@ -349,7 +360,7 @@ pub fn spawn_nominal_clamp_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
         let mut tag_lat_us = Vec::with_capacity(256);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -390,10 +401,10 @@ pub fn spawn_nominal_clamp_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
             }
 
             if sh.start.load(Ordering::Acquire) {
-                let now_us = sh.now_us();
-                if next_vh_us == 0 || now_us >= next_vh_us {
+                let clk_us = clk.now_us();
+                if next_vh_us == 0 || clk_us >= next_vh_us {
                     let _ = vh_rep.stage(nominal_vh(3_400, 8_200, 480));
-                    next_vh_us = now_us + VH_PERIOD_US;
+                    next_vh_us = clk_us + VH_PERIOD_US;
                 }
                 let _ = port.pump_burst_n(8, |link| -> Result<bool, ()> {
                     pacer.schedule_one(link, |lane, link| match lane {
@@ -413,6 +424,7 @@ pub fn spawn_nominal_clamp_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -431,8 +443,13 @@ pub fn spawn_nominal_clamp_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
 
 /// MCU 103 (Wi-Fi/TCP): closed-loop loop-max breach (`28_500 us`) -> auto `ThrottleFps` -> cool ->
 /// auto `RestoreDefault`.
-pub fn spawn_loop_breach_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_loop_breach_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "pc-wf1");
         let mut topics = Topics::<2>::new(&NODE_103_TOPICS);
@@ -445,7 +462,7 @@ pub fn spawn_loop_breach_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
         let mut pc_delivery_us = Vec::with_capacity(64);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame)
@@ -473,15 +490,15 @@ pub fn spawn_loop_breach_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
             }
 
             if sh.start.load(Ordering::Acquire) {
-                let now_us = sh.now_us();
-                if next_vh_us == 0 || now_us >= next_vh_us {
+                let clk_us = clk.now_us();
+                if next_vh_us == 0 || clk_us >= next_vh_us {
                     let loop_max = if sh.fault_103_loop.load(Ordering::Acquire) {
                         28_500
                     } else {
                         9_200
                     };
                     let _ = vh_rep.stage(nominal_vh(3_600, loop_max, 510));
-                    next_vh_us = now_us + VH_PERIOD_US;
+                    next_vh_us = clk_us + VH_PERIOD_US;
                 }
                 let _ = port.pump_burst_n(8, |link| -> Result<bool, ()> {
                     pacer.schedule_one(link, |lane, link| match lane {
@@ -501,6 +518,7 @@ pub fn spawn_loop_breach_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -519,8 +537,13 @@ pub fn spawn_loop_breach_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
 
 /// MCU 104 (Wi-Fi/TCP): closed-loop thermal warn (`82.0 C`) -> auto `ThrottleFps` + rejects 4
 /// corrupted-CRC `"PC"` packets fail-closed -> cool -> auto `RestoreDefault`.
-pub fn spawn_thermal_crc_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_thermal_crc_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "pc-wf2");
         let mut topics = Topics::<2>::new(&NODE_104_TOPICS);
@@ -533,7 +556,7 @@ pub fn spawn_thermal_crc_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
         let mut pc_delivery_us = Vec::with_capacity(64);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -564,8 +587,8 @@ pub fn spawn_thermal_crc_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
             }
 
             if sh.start.load(Ordering::Acquire) {
-                let now_us = sh.now_us();
-                if next_vh_us == 0 || now_us >= next_vh_us {
+                let clk_us = clk.now_us();
+                if next_vh_us == 0 || clk_us >= next_vh_us {
                     let sample = if sh.fault_104_thermal.load(Ordering::Acquire) {
                         VisionHealthSample {
                             temp_dc: 820,
@@ -576,7 +599,7 @@ pub fn spawn_thermal_crc_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
                         nominal_vh(3_700, 9_400, 500)
                     };
                     let _ = vh_rep.stage(sample);
-                    next_vh_us = now_us + VH_PERIOD_US;
+                    next_vh_us = clk_us + VH_PERIOD_US;
                 }
                 let _ = port.pump_burst_n(8, |link| -> Result<bool, ()> {
                     pacer.schedule_one(link, |lane, link| match lane {
@@ -596,6 +619,7 @@ pub fn spawn_thermal_crc_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -618,8 +642,10 @@ pub fn spawn_pty_reconnect_mcu(
     master: File,
     pty_link: PathBuf,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = Some(StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             "pc-pty4",
@@ -638,7 +664,7 @@ pub fn spawn_pty_reconnect_mcu(
         let mut recorded_rec_lat = false;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
 
             if !disconnected && sh.disconnect_105.load(Ordering::Acquire) {
                 disconnected = true;
@@ -701,10 +727,10 @@ pub fn spawn_pty_reconnect_mcu(
                 }
 
                 if sh.start.load(Ordering::Acquire) {
-                    let now_us = sh.now_us();
-                    if next_vh_us == 0 || now_us >= next_vh_us {
+                    let clk_us = clk.now_us();
+                    if next_vh_us == 0 || clk_us >= next_vh_us {
                         let _ = vh_rep.stage(nominal_vh(3_500, 8_800, 495));
-                        next_vh_us = now_us + VH_PERIOD_US;
+                        next_vh_us = clk_us + VH_PERIOD_US;
                     }
                     let _ = p.pump_burst_n(8, |link| -> Result<bool, ()> {
                         pacer.schedule_one(link, |lane, link| match lane {
@@ -726,6 +752,7 @@ pub fn spawn_pty_reconnect_mcu(
                 }
                 last_port_stats = p.stats();
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 

@@ -11,17 +11,17 @@ use std::time::{Duration, Instant};
 use orion::topics::SampleTime;
 use orion_device_core::{PortStats, SocketPort, StreamPort};
 use orion_device_topics::{
-    ClockConfig, ClockSync, DENSE_TAG_BATCH_MAX_LEN, DENSE_TAG_FLAG_CLOCK_LOCKED,
-    DENSE_TAG_FLAG_EXPOSURE_VALID, DENSE_TAG_MAX_DETECTIONS, DenseTag2d, DenseTagEntry,
-    DenseTagPose, DenseTagPubStats, DenseTagPublisher, DenseTagSubStats, DenseTagSubscriber, Field,
-    FieldType, MCU_PEER_BEACON_LEN, MESH_CAP_CAMERA, MESH_CAP_DISPLAY, MESH_CAP_VISION,
-    MESH_CAP_WEB_UI, MESH_FLAG_CLOCK_LOCKED, MESH_FLAG_PRIMARY_CLAIM, MESH_FLAG_STREAMING,
-    McuPeerBeacon, McuPeerTableConfig, McuPeerTableStats, McuTransportKind, MeshBeaconConfig,
-    MeshBeaconPubStats, MeshBeaconPublisher, MeshBeaconSubStats, MeshBeaconSubscriber,
-    SubscribeSpec, SubscriptionHeard, SubscriptionState, Subscriptions, TopicSpec, Topics,
-    tag_family,
+    ClockSync, DENSE_TAG_BATCH_MAX_LEN, DENSE_TAG_FLAG_CLOCK_LOCKED, DENSE_TAG_FLAG_EXPOSURE_VALID,
+    DENSE_TAG_MAX_DETECTIONS, DenseTag2d, DenseTagEntry, DenseTagPose, DenseTagPubStats,
+    DenseTagPublisher, DenseTagSubStats, DenseTagSubscriber, Field, FieldType, MCU_PEER_BEACON_LEN,
+    MESH_CAP_CAMERA, MESH_CAP_DISPLAY, MESH_CAP_VISION, MESH_CAP_WEB_UI, MESH_FLAG_CLOCK_LOCKED,
+    MESH_FLAG_PRIMARY_CLAIM, MESH_FLAG_STREAMING, McuPeerBeacon, McuPeerTableConfig,
+    McuPeerTableStats, McuTransportKind, MeshBeaconConfig, MeshBeaconPubStats, MeshBeaconPublisher,
+    MeshBeaconSubStats, MeshBeaconSubscriber, SubscribeSpec, SubscriptionHeard, SubscriptionState,
+    Subscriptions, TopicSpec, Topics, tag_family,
 };
 
+use super::clock::{ClockHandle, soak_clock_cfg};
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -94,17 +94,6 @@ static CONS4_SUBS: [SubscribeSpec; 6] = [
 
 pub fn now_host_us() -> u64 {
     SampleTime::now().as_nanos() / 1_000
-}
-
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
 }
 
 fn beacon_cfg() -> MeshBeaconConfig {
@@ -297,9 +286,11 @@ pub fn spawn_camera_mcu(
     idx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<CameraNodeReport> {
     assert!(idx < 2);
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = if idx == 0 { "mesh-cam-0" } else { "mesh-cam-1" };
         let topics_spec = if idx == 0 { &CAM0_TOPICS } else { &CAM1_TOPICS };
         let subs_spec = if idx == 0 { &CAM0_SUBS } else { &CAM1_SUBS };
@@ -308,7 +299,7 @@ pub fn spawn_camera_mcu(
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), name);
         let mut topics = Topics::<2>::new(topics_spec);
         let mut subs = Subscriptions::<4>::new(subs_spec);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut bpub = MeshBeaconPublisher::with_config(make_peer_beacon(idx), beacon_cfg());
         let mut bsub = MeshBeaconSubscriber::<16>::with_config(table_cfg());
         let mut tpub = DenseTagPublisher::new(node_id, idx as u16, 1280, 800);
@@ -324,7 +315,7 @@ pub fn spawn_camera_mcu(
             if idx == 0 && sh.drop_primary.load(Ordering::Acquire) {
                 break;
             }
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             let uptime_s = 10 + (now_ms / 1_000);
             let _ = port.pump_until_idle(|_, frame| {
@@ -358,17 +349,13 @@ pub fn spawn_camera_mcu(
             }
 
             let hns = clock.to_host_ns(local_ns());
-            let host_us = orion_wire::ns_to_us_u64(hns);
+            let clk_us = clk.now_us();
 
-            if streaming && pending_tags.is_none() && (next_tag_us == 0 || host_us >= next_tag_us) {
+            if streaming && pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
                 let seq = tpub.next_seq();
                 let real_us = now_host_us();
                 pending_tags = Some((real_us, hns, make_64_tags(seq, node_id)));
-                next_tag_us = if next_tag_us == 0 || host_us > next_tag_us + TAG_PERIOD_US * 2 {
-                    host_us + TAG_PERIOD_US
-                } else {
-                    next_tag_us + TAG_PERIOD_US
-                };
+                next_tag_us = clk_us + TAG_PERIOD_US;
             } else if !streaming {
                 next_tag_us = 0;
                 pending_tags = None;
@@ -417,6 +404,7 @@ pub fn spawn_camera_mcu(
                 bsub.primary_camera_node_id().unwrap_or(0),
                 Ordering::Release,
             );
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -460,7 +448,7 @@ impl ConsumerState {
         Self {
             topics: Topics::new(topics_spec),
             subs: Subscriptions::new(subs_spec),
-            clock: ClockSync::with_config(clock_cfg()),
+            clock: ClockSync::with_config(soak_clock_cfg()),
             bpub: MeshBeaconPublisher::with_config(make_peer_beacon(idx), beacon_cfg()),
             bsub: MeshBeaconSubscriber::<16>::with_config(table_cfg()),
             tsub: DenseTagSubscriber::new(),
@@ -555,8 +543,10 @@ pub fn spawn_tcp_consumer(
     cons_slot: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<ConsumerNodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = if idx == 2 {
             "mesh-cons-2"
         } else {
@@ -570,7 +560,7 @@ pub fn spawn_tcp_consumer(
         let local_ns = || local_offset_ns + boot.elapsed().as_nanos() as u64;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             let uptime_s = 10 + (now_ms / 1_000);
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, lns));
@@ -585,6 +575,7 @@ pub fn spawn_tcp_consumer(
                 Ok(st.publish_self_beacon(link, now_ms, uptime_s, hns))
             });
             st.publish_shared(idx, cons_slot, &sh);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(NODE_IDS[idx], port.stats())
@@ -596,8 +587,10 @@ pub fn spawn_pty_consumer(
     cons_slot: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<ConsumerNodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 512>::new(
             PollPty::new(master),
             "mesh-cons-4",
@@ -608,7 +601,7 @@ pub fn spawn_pty_consumer(
         let local_ns = || local_offset_ns + boot.elapsed().as_nanos() as u64;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             let uptime_s = 10 + (now_ms / 1_000);
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, lns));
@@ -623,6 +616,7 @@ pub fn spawn_pty_consumer(
                 Ok(st.publish_self_beacon(link, now_ms, uptime_s, hns))
             });
             st.publish_shared(idx, cons_slot, &sh);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(NODE_IDS[idx], port.stats())
