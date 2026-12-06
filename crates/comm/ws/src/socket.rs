@@ -39,8 +39,31 @@ struct Writer {
     out: Vec<u8>,
 }
 
+const SERVER_TX_BUF: usize = 32 * 1024;
+
+fn unmask(bytes: &mut [u8], mask: [u8; 4], offset: usize) {
+    let shift = offset & 3;
+    let mut rotated = [0_u8; 4];
+    for i in 0..4 {
+        rotated[i] = mask[(i + shift) & 3];
+    }
+    let word = u32::from_ne_bytes(rotated);
+    let (chunks, tail) = bytes.as_chunks_mut::<4>();
+    for chunk in chunks {
+        let v = u32::from_ne_bytes(*chunk) ^ word;
+        *chunk = v.to_ne_bytes();
+    }
+    for (i, byte) in tail.iter_mut().enumerate() {
+        *byte ^= rotated[i];
+    }
+}
+
 impl Writer {
     async fn frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+        self.frame_more(opcode, payload, false).await
+    }
+
+    async fn frame_more(&mut self, opcode: u8, payload: &[u8], more: bool) -> io::Result<()> {
         let mut head = [0_u8; 14];
         head[0] = 0x80 | opcode;
         let mask_bit = if self.masks { 0x80 } else { 0 };
@@ -61,8 +84,20 @@ impl Writer {
             }
         };
         if !self.masks {
-            self.stream.write_all(&head[..len]).await?;
-            return self.stream.write_all(payload).await;
+            // Coalesce WebSocket header + payload (and back-to-back `more` bursts up to
+            // `SERVER_TX_BUF`) into one TCP write so `TCP_NODELAY` never emits 2–4 byte header
+            // segments.
+            self.out.extend_from_slice(&head[..len]);
+            self.out.extend_from_slice(payload);
+            if more && self.out.len() < SERVER_TX_BUF {
+                return Ok(());
+            }
+            let sent = self.stream.write_all(&self.out).await;
+            self.out.clear();
+            if self.out.capacity() > 64 * 1024 {
+                self.out = Vec::new();
+            }
+            return sent;
         }
         self.masked = self
             .masked
@@ -73,12 +108,9 @@ impl Writer {
         len += 4;
         self.out.clear();
         self.out.extend_from_slice(&head[..len]);
-        self.out.extend(
-            payload
-                .iter()
-                .enumerate()
-                .map(|(index, byte)| byte ^ mask[index % 4]),
-        );
+        let start = self.out.len();
+        self.out.extend_from_slice(payload);
+        unmask(&mut self.out[start..], mask, 0);
         let sent = self.stream.write_all(&self.out).await;
         // One large message is not a reason to hold that much for good.
         if self.out.capacity() > 64 * 1024 {
@@ -239,9 +271,7 @@ impl WsRead {
                 .ok_or_else(|| broken("a message longer than is taken"))?;
             self.stream.read_exact(&mut buf[filled..end]).await?;
             if masked {
-                for (index, byte) in buf[filled..end].iter_mut().enumerate() {
-                    *byte ^= mask[index % 4];
-                }
+                unmask(&mut buf[filled..end], mask, 0);
             }
             filled = end;
             if last {
@@ -388,9 +418,7 @@ impl WsRead {
                     &mut self.step.message[from..]
                 };
                 if let Some(mask) = frame.mask {
-                    for (index, byte) in into.iter_mut().enumerate() {
-                        *byte ^= mask[(frame.done + index) % 4];
-                    }
+                    unmask(into, mask, frame.done);
                 }
                 frame.done += take;
                 self.stream.consume(take);
@@ -455,7 +483,25 @@ impl WsWrite {
     ///
     /// If the connection is broken.
     pub async fn send_binary(&mut self, payload: &[u8]) -> io::Result<()> {
-        self.writer.lock().await.frame(BINARY, payload).await
+        self.writer
+            .lock()
+            .await
+            .frame_more(BINARY, payload, false)
+            .await
+    }
+
+    /// Sends `payload` as one binary message, buffering server frames while `more` is `true`
+    /// until the coalescing buffer fills or `more` is `false`.
+    ///
+    /// # Errors
+    ///
+    /// If the connection is broken.
+    pub async fn send_binary_more(&mut self, payload: &[u8], more: bool) -> io::Result<()> {
+        self.writer
+            .lock()
+            .await
+            .frame_more(BINARY, payload, more)
+            .await
     }
 
     /// Sends `text` as one text message.

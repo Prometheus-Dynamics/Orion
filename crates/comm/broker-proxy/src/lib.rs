@@ -32,12 +32,14 @@ use shm_ring::{FieldId, Flags};
 pub struct BrokerProxy {
     topics: Rc<RefCell<Topics>>,
     policy: Policy,
-    writing: Vec<Writing>,
+    /// Indexed by [`TopicId::slot`] for O(1) steady-state lookup.
+    writing: Vec<Option<Writing>>,
 }
 
 impl std::fmt::Debug for BrokerProxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "BrokerProxy({} topics)", self.writing.len())
+        let active = self.writing.iter().filter(|w| w.is_some()).count();
+        write!(f, "BrokerProxy({active} topics)")
     }
 }
 
@@ -61,22 +63,19 @@ impl BrokerProxy {
         if topic.publisher != Some(from) || topic.publisher_shared {
             return Err(Error::Denied);
         }
-        let at = match self
-            .writing
-            .iter()
-            .position(|writing| writing.topic == topic.id)
-        {
-            Some(at) => at,
-            None => {
-                self.writing.push(Writing::new(topic)?);
-                self.writing.len() - 1
-            }
-        };
-        if self.writing[at].epoch != topic.epoch {
-            // The ring, the publisher or the subscribers changed since the last sample.
-            self.writing[at] = Writing::new(topic)?;
+        let slot = topic.id.slot();
+        if self.writing.len() <= slot {
+            self.writing.resize_with(slot + 1, || None);
         }
-        Ok(&mut self.writing[at])
+        let entry = &mut self.writing[slot];
+        let stale = entry
+            .as_ref()
+            .is_none_or(|w| w.topic != topic.id || w.epoch != topic.epoch);
+        if stale {
+            // The ring, the publisher or the subscribers changed since the last sample.
+            *entry = Some(Writing::new(topic)?);
+        }
+        entry.as_mut().ok_or(Error::Internal)
     }
 }
 
@@ -139,11 +138,15 @@ impl Service for BrokerProxy {
     fn closed(&mut self, _session: SessionId, _sessions: &mut Sessions) {
         // Drop what was kept for topics that are gone or changed hands.
         let topics = self.topics.borrow();
-        self.writing.retain(|writing| {
-            topics
-                .get(writing.topic)
-                .is_some_and(|topic| topic.epoch == writing.epoch)
-        });
+        for slot in &mut self.writing {
+            if let Some(writing) = slot.as_ref()
+                && !topics
+                    .get(writing.topic)
+                    .is_some_and(|topic| topic.epoch == writing.epoch)
+            {
+                *slot = None;
+            }
+        }
     }
 
     fn quiet(&mut self, _session: SessionId, _quiet_ms: u64, _sessions: &mut Sessions) {}

@@ -1,5 +1,6 @@
 //! The table of sessions, and sending to them.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use orion_check::Principal;
@@ -194,6 +195,9 @@ pub(crate) struct Entry {
     pub(crate) wake: Rc<Notify>,
     /// Stops the session's reader.
     pub(crate) stop: Rc<Notify>,
+    /// Armed by an outbound carrier only when this session's outbox blocked a sample, so
+    /// `Comm::write` wakes the carrier when room frees up without spurious wakes on healthy frames.
+    pub(crate) watch_drain: Rc<Cell<bool>>,
 }
 
 /// What the writer finds when it looks for the next frame.
@@ -328,6 +332,7 @@ impl Sessions {
             why: None,
             wake: Rc::new(Notify::new()),
             stop: Rc::new(Notify::new()),
+            watch_drain: Rc::new(Cell::new(false)),
         });
         self.live += 1;
         Some(id)
@@ -471,9 +476,12 @@ impl Sessions {
             None => frame::encode_in_place(header, payload_len, &mut self.scratch),
         }
         .map_err(|_| Error::BufferTooSmall)?;
+        let was_empty = entry.outbox.is_empty();
         let _ = entry.outbox.push(&self.scratch[..encoded], fds, limit);
         entry.out_seq = entry.out_seq.wrapping_add(1);
-        entry.wake.notify_one();
+        if was_empty {
+            entry.wake.notify_one();
+        }
         Ok(())
     }
 
@@ -529,6 +537,13 @@ impl Sessions {
     pub fn pending(&self, session: SessionId) -> usize {
         self.entry(session)
             .map_or(0, |entry| entry.outbox.pending())
+    }
+
+    /// Asks [`crate::Comm::outbox_drained`] to be notified once `session`'s writer sends a frame.
+    pub fn watch_drain(&mut self, session: SessionId) {
+        if let Some(entry) = self.entry(session) {
+            entry.watch_drain.set(true);
+        }
     }
 
     pub(crate) fn pop(

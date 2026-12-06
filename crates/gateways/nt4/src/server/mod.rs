@@ -56,6 +56,10 @@ pub struct ServerConfig {
     pub client_timeout: Duration,
     /// How often each client is sent a WebSocket ping. Default 1 s.
     pub ping_interval: Duration,
+    /// Whether locally published values (`from_client: None`) emit `ServerEvent::ValueChanged`
+    /// to event listeners. Set `false` when listeners only care about remote client writes,
+    /// avoiding per-value allocations and self-wakeups. Default `true`.
+    pub emit_local_values: bool,
 }
 
 impl Default for ServerConfig {
@@ -66,6 +70,7 @@ impl Default for ServerConfig {
             persist_path: None,
             client_timeout: Duration::from_secs(3),
             ping_interval: Duration::from_secs(1),
+            emit_local_values: true,
         }
     }
 }
@@ -98,7 +103,11 @@ impl Server {
     /// Binds the listener and starts accepting on the current Tokio runtime.
     pub async fn start(config: ServerConfig) -> Result<Self> {
         let (events, _) = broadcast::channel(256);
-        let mut state = State::new(config.persist_path.clone(), events);
+        let mut state = State::new(
+            config.persist_path.clone(),
+            events,
+            config.emit_local_values,
+        );
         state.load_persisted()?;
         let listener = if config.listen {
             Some(TcpListener::bind(config.bind).await?)

@@ -12,12 +12,13 @@ use orion_net_handshake::Seal;
 use orion_server::{Carrier, Connection, FdSet, FrameRead, FrameWrite, OwnedFd, Principal, Roles};
 use orion_supervise::{Decision, Path, Report, Status, Supervisor};
 use orion_types::DeviceName;
-use orion_wire::{StreamDecoder, StreamEncoder};
+use orion_wire::StreamDecoder;
 use orion_wire::{frame, kind};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::signed::{self, Frames, Signed};
+use crate::tx::{write_frame, write_frame_more};
 use crate::unframed::{LinkEvent, Watch};
 
 /// The largest frame a link carries.
@@ -84,10 +85,8 @@ struct Reading {
 /// ends and the hello begins the next, rather than being taken as out of turn and lost, which
 /// would leave the other end waiting for a welcome that never comes.
 fn starts_over(frame: &[u8]) -> bool {
-    (frame.len() >= frame::FRAME_OVERHEAD
-        && frame[1] == kind::HELLO
-        && frame::decode(frame).is_ok())
-        || signed::asks(frame)
+    // `frame` already passed CRC-32C validation inside `StreamDecoder`.
+    (frame.len() >= frame::FRAME_OVERHEAD && frame[1] == kind::HELLO) || signed::asks(frame)
 }
 
 /// Keeps `frame`, which starts over, to begin the next connection.
@@ -100,14 +99,14 @@ fn keep_for_next(reading: &mut Reading, frame: &[u8]) -> bool {
     true
 }
 
-struct Shared<S> {
-    stream: RefCell<Option<Rc<S>>>,
+pub(crate) struct Shared<S> {
+    pub(crate) stream: RefCell<Option<Rc<S>>>,
     /// Home of the reading state while no connection has it.
     reading: RefCell<Option<Box<Reading>>>,
     /// The reading state came home.
     home: Notify,
     /// The stream failed and must be opened again.
-    failed: Cell<bool>,
+    pub(crate) failed: Cell<bool>,
     /// The number of the connection the link carries now. A connection writes only while it
     /// is the one: what an ended session still had to send never reaches the next.
     serving: Cell<u64>,
@@ -132,7 +131,7 @@ impl<S> Shared<S> {
         }
     }
 
-    fn count(&self, change: impl FnOnce(&mut LinkStats)) {
+    pub(crate) fn count(&self, change: impl FnOnce(&mut LinkStats)) {
         let mut stats = self.stats.get();
         change(&mut stats);
         self.stats.set(stats);
@@ -179,77 +178,6 @@ async fn next_frame<S: ByteStream>(
             // Noise, a damaged frame, one too long: dropped, and the stream goes on at the
             // next delimiter.
             Err(_) => shared.count(|stats| stats.dropped += 1),
-        }
-    }
-}
-
-/// Marks `shared.failed` if `write_frame` is cancelled mid-await (for example by a write
-/// deadline or session abort), guarded by `Rc::ptr_eq` so a stale writer never poisons a
-/// newly reopened stream.
-struct FailOnDrop<'a, S> {
-    shared: &'a Shared<S>,
-    stream: &'a Rc<S>,
-    armed: bool,
-}
-
-impl<S> Drop for FailOnDrop<'_, S> {
-    fn drop(&mut self) {
-        if self.armed
-            && self
-                .shared
-                .stream
-                .borrow()
-                .as_ref()
-                .is_some_and(|cur| Rc::ptr_eq(cur, self.stream))
-        {
-            self.shared.failed.set(true);
-        }
-    }
-}
-
-/// Writes `frame` to the stream, encoded, through `out`.
-async fn write_frame<S: ByteStream>(
-    shared: &Shared<S>,
-    stream: &Rc<S>,
-    out: &mut [u8],
-    frame: &[u8],
-) -> io::Result<()> {
-    // The leading delimiter ends any noise since the last frame, so it cannot spoil this one.
-    let mut encoder = StreamEncoder::for_frame(frame).with_leading_delimiter();
-    let mut guard = FailOnDrop {
-        shared,
-        stream,
-        armed: false,
-    };
-    loop {
-        let cap = out.len().saturating_sub(1);
-        let mut len = encoder.fill(&mut out[..cap]);
-        if len == 0 {
-            guard.armed = false;
-            return Ok(());
-        }
-        // If a completed COBS frame lands on a 64-byte USB packet boundary (which covers 64 B
-        // FS, 512 B HS, and 1024 B SS bulk packets), append one extra 0x00 delimiter so bulk
-        // USB endpoints always see a short packet without a separate ZLP syscall.
-        if len >= 2 && out[len - 1] == 0 && len.is_multiple_of(64) {
-            out[len] = 0;
-            len += 1;
-        }
-        let mut sent = 0;
-        while sent < len {
-            guard.armed = true;
-            match stream.write(&out[sent..len]).await {
-                Ok(0) => {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-                Ok(wrote) => {
-                    sent += wrote;
-                    shared.count(|stats| stats.bytes_tx += wrote as u64);
-                }
-                Err(error) => {
-                    return Err(error);
-                }
-            }
         }
     }
 }
@@ -576,6 +504,7 @@ impl<S: ByteStream + 'static> Connection for StreamConnection<S> {
                 shared: self.shared.clone(),
                 stream: self.stream.clone(),
                 out: vec![0; TX_BUF].into_boxed_slice(),
+                pending: 0,
                 sealed: room(&writing),
                 seal: writing,
             },
@@ -615,6 +544,11 @@ impl<S: ByteStream> std::fmt::Debug for StreamRead<S> {
 }
 
 impl<S: ByteStream> FrameRead for StreamRead<S> {
+    fn validates_frames(&self) -> bool {
+        // Unsigned link frames are already CRC-32C validated by `StreamDecoder`.
+        self.seal.is_none()
+    }
+
     async fn recv(&mut self, buf: &mut [u8], _fds: &mut FdSet) -> io::Result<Option<usize>> {
         let Some(reading) = self.reading.as_mut() else {
             return Ok(None);
@@ -685,6 +619,7 @@ pub struct StreamWrite<S: ByteStream> {
     shared: Rc<Shared<S>>,
     stream: Rc<S>,
     out: Box<[u8]>,
+    pending: usize,
     seal: Option<Seal>,
     sealed: Vec<u8>,
 }
@@ -697,6 +632,10 @@ impl<S: ByteStream> std::fmt::Debug for StreamWrite<S> {
 
 impl<S: ByteStream> FrameWrite for StreamWrite<S> {
     async fn send(&mut self, frame: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
+        self.send_more(frame, fds, false).await
+    }
+
+    async fn send_more(&mut self, frame: &[u8], fds: &[OwnedFd], more: bool) -> io::Result<()> {
         if !fds.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -704,15 +643,34 @@ impl<S: ByteStream> FrameWrite for StreamWrite<S> {
             ));
         }
         if self.shared.serving.get() != self.number {
+            self.pending = 0;
             // The link carries the next session now; this one's frames are not for it.
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         match &mut self.seal {
             Some(seal) => {
                 let sealed = signed::seal(seal, frame, &mut self.sealed)?;
-                write_frame(&self.shared, &self.stream, &mut self.out, sealed).await
+                write_frame_more(
+                    &self.shared,
+                    &self.stream,
+                    &mut self.out,
+                    &mut self.pending,
+                    sealed,
+                    more,
+                )
+                .await
             }
-            None => write_frame(&self.shared, &self.stream, &mut self.out, frame).await,
+            None => {
+                write_frame_more(
+                    &self.shared,
+                    &self.stream,
+                    &mut self.out,
+                    &mut self.pending,
+                    frame,
+                    more,
+                )
+                .await
+            }
         }
     }
 }
@@ -784,6 +742,54 @@ mod tests {
                 stream.writes.get()
             );
             assert!(stream.bytes.get() > MAX_FRAME);
+        });
+    }
+
+    #[test]
+    fn stream_write_send_more_coalesces_burst_into_one_stream_write() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let shared = Rc::new(Shared {
+                stream: RefCell::new(None),
+                reading: RefCell::new(None),
+                home: Notify::new(),
+                failed: Cell::new(false),
+                serving: Cell::new(1),
+                stats: Cell::new(LinkStats::default()),
+                watch: RefCell::new(None),
+            });
+            let stream = Rc::new(CountingStream {
+                writes: Cell::new(0),
+                bytes: Cell::new(0),
+            });
+            let conn = StreamConnection {
+                name: "usb0".parse().expect("name"),
+                number: 1,
+                shared,
+                stream: stream.clone(),
+                reading: Some(Box::new(Reading {
+                    decoder: StreamDecoder::new(),
+                    chunk: [0; CHUNK],
+                    at: 0,
+                    len: 0,
+                    first: Vec::new(),
+                    pending: 0,
+                })),
+                first: 0,
+                signed: None,
+            };
+            let (_reader, mut writer) = conn.split();
+            let frame = [0x42_u8; 64];
+            for idx in 0..4 {
+                writer.send_more(&frame, &[], idx < 3).await.expect("send");
+            }
+            assert_eq!(
+                stream.writes.get(),
+                1,
+                "4-frame burst should flush in 1 write"
+            );
         });
     }
 }

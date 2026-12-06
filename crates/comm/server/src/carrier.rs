@@ -21,6 +21,12 @@ pub trait FrameRead {
         buf: &mut [u8],
         fds: &mut FdSet,
     ) -> impl Future<Output = io::Result<Option<usize>>>;
+
+    /// Whether frames returned by [`FrameRead::recv`] have already passed wire CRC-32C
+    /// validation inside the carrier. When `true`, the server skips a redundant second CRC pass.
+    fn validates_frames(&self) -> bool {
+        false
+    }
 }
 
 /// The writing half of a connection.

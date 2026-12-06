@@ -136,9 +136,15 @@ impl Out {
 
     /// Sets the NT4 topic to the field's newest sample if it has a newer one, and withdraws
     /// it if its value has expired.
-    fn turn(&mut self, at: usize, topics: &Topics, far: &mut impl Far, counters: &mut Counters) {
+    fn turn(
+        &mut self,
+        at: usize,
+        now: Instant,
+        topics: &Topics,
+        far: &mut impl Far,
+        counters: &mut Counters,
+    ) {
         self.attach(topics);
-        let now = Instant::now();
         if let (Some(reader), Some((field, ty))) = (&mut self.reader, self.field) {
             let head = reader.lane_head(field);
             if head != 0 && head != self.seen {
@@ -418,9 +424,10 @@ impl Mapped {
     /// One period: every field that goes to NT4 is looked at, set on `far` if it has a
     /// newer sample, and withdrawn if its value has expired.
     pub fn turn(&mut self, far: &mut impl Far) {
+        let now = Instant::now();
         let topics = self.topics.borrow();
         for (at, field) in self.out.iter_mut().enumerate() {
-            field.turn(at, &topics, far, &mut self.counters);
+            field.turn(at, now, &topics, far, &mut self.counters);
         }
     }
 

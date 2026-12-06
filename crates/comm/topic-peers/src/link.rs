@@ -401,23 +401,41 @@ async fn carry(
     stats: &Rc<RefCell<LinkStats>>,
 ) -> std::io::Result<()> {
     let mut fds = FdSet::default();
+    let idle_sleep = tokio::time::sleep(idle);
+    tokio::pin!(idle_sleep);
     loop {
-        let received = tokio::select! {
-            res = tokio::time::timeout(idle, read.recv(buf, &mut fds)) => match res {
-                Ok(res) => res?,
-                Err(_) => {
-                    return Err(std::io::Error::new(
+        let received = {
+            let recv_fut = read.recv(buf, &mut fds);
+            let dead_fut = writer_dead.notified();
+            tokio::pin!(recv_fut, dead_fut);
+            let mut armed = false;
+            std::future::poll_fn(|cx| {
+                if std::future::Future::poll(dead_fut.as_mut(), cx).is_ready() {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "peer link writer ended",
+                    )));
+                }
+                if let std::task::Poll::Ready(res) =
+                    std::future::Future::poll(recv_fut.as_mut(), cx)
+                {
+                    return std::task::Poll::Ready(res);
+                }
+                if !armed {
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + idle);
+                    armed = true;
+                }
+                if std::future::Future::poll(idle_sleep.as_mut(), cx).is_ready() {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "peer link went silent past idle timeout",
-                    ));
+                    )));
                 }
-            },
-            () = writer_dead.notified() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "peer link writer ended",
-                ));
-            }
+                std::task::Poll::Pending
+            })
+            .await?
         };
         let Some(len) = received else {
             return Ok(());
@@ -437,17 +455,10 @@ async fn carry(
                 let Ok(batch) = SampleBatch::decode(payload) else {
                     continue;
                 };
-                for item in batch.samples.iter().flatten() {
-                    let sample = Sample {
-                        handle: batch.handle,
-                        field: item.field,
-                        time: item.time,
-                        flags: item.flags,
-                        payload: item.payload,
-                    };
-                    if write_sample(shared, session, &sample).is_ok() {
-                        stats.borrow_mut().samples += 1;
-                    }
+                if let Ok(written) = write_sample_batch(shared, session, &batch)
+                    && written > 0
+                {
+                    stats.borrow_mut().samples += written;
                 }
             }
             kind::TOPIC_DECLARE => {
@@ -619,6 +630,51 @@ fn write_sample(
     )?;
     writing.wake();
     Ok(())
+}
+
+/// Writes an entire sample batch into the topic's ring with one lookup and one wake.
+fn write_sample_batch(
+    shared: &Rc<Shared>,
+    session: &Rc<RefCell<Session>>,
+    batch: &SampleBatch<'_>,
+) -> Result<u64, Error> {
+    let mut session = session.borrow_mut();
+    let offset_ns = session.offset_ns;
+    let mirror = session
+        .mirrors
+        .iter_mut()
+        .find(|mirror| mirror.handle == Some(batch.handle))
+        .ok_or(Error::NotFound)?;
+    let topics = shared.topics.borrow();
+    let topic = topics.get(mirror.id).ok_or(Error::NotFound)?;
+    if mirror
+        .writing
+        .as_ref()
+        .is_none_or(|writing| writing.epoch != topic.epoch)
+    {
+        mirror.writing = Some(Writing::new(topic)?);
+    }
+    drop(topics);
+    let writing = mirror.writing.as_mut().ok_or(Error::Internal)?;
+    let mut written = 0_u64;
+    for item in batch.samples.iter().flatten() {
+        let time = SampleTime::from_nanos(item.time.as_nanos().saturating_add_signed(offset_ns));
+        if writing
+            .publish(
+                FieldId(item.field),
+                time,
+                Flags(item.flags.0),
+                item.payload.0,
+            )
+            .is_ok()
+        {
+            written += 1;
+        }
+    }
+    if written > 0 {
+        writing.wake();
+    }
+    Ok(written)
 }
 
 #[cfg(test)]

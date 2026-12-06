@@ -82,6 +82,7 @@ pub(super) struct State {
     /// A persistent topic changed since the last write. Cleared when the writer takes the job.
     persist_dirty: bool,
     events: broadcast::Sender<ServerEvent>,
+    emit_local_values: bool,
     /// The recipients of the value being fanned out, kept between values.
     fanout: Vec<u64>,
 }
@@ -103,7 +104,11 @@ fn json(control: &Control) -> Result<String> {
 }
 
 impl State {
-    pub fn new(persist_path: Option<PathBuf>, events: broadcast::Sender<ServerEvent>) -> Self {
+    pub fn new(
+        persist_path: Option<PathBuf>,
+        events: broadcast::Sender<ServerEvent>,
+        emit_local_values: bool,
+    ) -> Self {
         Self {
             topics: BTreeMap::new(),
             names: HashMap::new(),
@@ -113,6 +118,7 @@ impl State {
             persist_path,
             persist_dirty: false,
             events,
+            emit_local_values,
             fanout: Vec::new(),
         }
     }
@@ -403,12 +409,14 @@ impl State {
             self.queue(cid, Outgoing::Binary(frame.clone()), Some(id));
         }
         self.fanout = targets;
-        self.emit(|| ServerEvent::ValueChanged {
-            name: name.to_owned(),
-            value: value.clone(),
-            timestamp_us,
-            client: from_client,
-        });
+        if self.emit_local_values || from_client.is_some() {
+            self.emit(|| ServerEvent::ValueChanged {
+                name: name.to_owned(),
+                value: value.clone(),
+                timestamp_us,
+                client: from_client,
+            });
+        }
         if let Some(topic) = self.topics.get_mut(name) {
             topic.value = Some((timestamp_us, value));
         }

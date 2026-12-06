@@ -243,7 +243,13 @@ fn hand_ring(
     }
 }
 
-/// Tells a topic's publisher about one subscriber: its doorbell, and what it asked for.
+/// Synthetic subscriber id used for the shared off-board outbound doorbell on a local SHM
+/// publisher, so N off-board subscribers attach one `Bell` (one `eventfd` write per wake) instead
+/// of N duplicates. `SessionId::slot()` is bounded below `u16::MAX`, so `u32::MAX` never collides.
+const OFFBOARD_BELL_ID: u32 = u32::MAX;
+
+/// Tells a topic's publisher about one subscriber: its doorbell (unless already shared via
+/// [`OFFBOARD_BELL_ID`]), and what it asked for.
 fn tell_publisher(
     sessions: &mut Sessions,
     publisher: SessionId,
@@ -251,11 +257,19 @@ fn tell_publisher(
     id: TopicId,
     count: u32,
     subscription: &Subscription,
+    send_bell: bool,
 ) {
-    if shared && let Some(Ok(fds)) = subscription.bell.as_ref().map(clone_bell) {
+    if shared
+        && send_bell
+        && let Some(Ok(fds)) = subscription.bell.as_ref().map(clone_bell)
+    {
         let bell = Bell {
             handle: id.0,
-            subscriber: subscription.session.0,
+            subscriber: if subscription.shared {
+                subscription.session.0
+            } else {
+                OFFBOARD_BELL_ID
+            },
             present: true,
         };
         let _ = sessions.send_with_fds(publisher, &bell, fds, Delivery::Must);
@@ -414,6 +428,7 @@ fn declare(
     // Subscribers that were here first: waiting for the topic, or left by a publisher that
     // went away.
     let sessions = cx.sessions();
+    let mut sent_offboard_bell = false;
     for subscription in &topic.subscribers {
         if resumed {
             let state = TopicState {
@@ -425,7 +440,15 @@ fn declare(
         } else {
             let _ = hand_ring(sessions, id, &topic.declare, ring, subscription);
         }
-        tell_publisher(sessions, from, shared, id, count, subscription);
+        let send_bell = if subscription.shared {
+            true
+        } else if !sent_offboard_bell && subscription.bell.is_some() {
+            sent_offboard_bell = true;
+            true
+        } else {
+            false
+        };
+        tell_publisher(sessions, from, shared, id, count, subscription, send_bell);
     }
     topics.tell(id, |watcher, topic| watcher.declared(topic, sessions));
     if new {
@@ -461,10 +484,15 @@ fn subscribe(
     };
     let id = topics.find_or_add_on(remote, &subscribe.topic.topic)?;
     let topic = topics.get_mut(id).ok_or(Error::NotFound)?;
+    let had_offboard_bell = topic
+        .subscribers
+        .iter()
+        .any(|subscription| !subscription.shared && subscription.bell.is_some());
     // Subscribing again replaces the subscription: a client that reconnected its doorbell.
     topic
         .subscribers
         .retain(|subscription| subscription.session != from);
+    let sub_shared = shares(cx);
     topic.subscribers.push(Subscription {
         session: from,
         request_seq: cx.request_seq(),
@@ -473,7 +501,7 @@ fn subscribe(
         request: subscribe.request.to_vec(),
         max_held: subscribe.max_held,
         max_hold_ms: subscribe.max_hold_ms,
-        shared: shares(cx),
+        shared: sub_shared,
         history: History {
             back_ms: subscribe.back_ms,
             count: subscribe.count,
@@ -504,7 +532,16 @@ fn subscribe(
     match topic.publisher {
         Some(publisher) => {
             let shared = topic.publisher_shared;
-            tell_publisher(sessions, publisher, shared, id, count, subscription);
+            let send_bell = sub_shared || !had_offboard_bell;
+            tell_publisher(
+                sessions,
+                publisher,
+                shared,
+                id,
+                count,
+                subscription,
+                send_bell,
+            );
         }
         // The comm core publishes this one itself: there is no session, and nobody is gone.
         None if topic.internal => {}
@@ -534,13 +571,17 @@ fn leave(
     session: SessionId,
 ) -> Result<(), Error> {
     let topic = topics.get_mut(id).ok_or(Error::NotFound)?;
-    let before = topic.subscribers.len();
+    let removed = topic
+        .subscribers
+        .iter()
+        .find(|subscription| subscription.session == session)
+        .map(|subscription| (subscription.shared, subscription.bell.is_some()));
+    let Some((was_shared, had_bell)) = removed else {
+        return Err(Error::NotFound);
+    };
     topic
         .subscribers
         .retain(|subscription| subscription.session != session);
-    if topic.subscribers.len() == before {
-        return Err(Error::NotFound);
-    }
     topic.epoch += 1;
     let count = topic.subscriber_count();
     if let Some(ring) = &topic.ring {
@@ -548,12 +589,26 @@ fn leave(
     }
     if let Some(publisher) = topic.publisher {
         if topic.publisher_shared {
-            let bell = Bell {
-                handle: id.0,
-                subscriber: session.0,
-                present: false,
+            let drop_bell = if was_shared {
+                Some(session.0)
+            } else if had_bell
+                && !topic
+                    .subscribers
+                    .iter()
+                    .any(|subscription| !subscription.shared && subscription.bell.is_some())
+            {
+                Some(OFFBOARD_BELL_ID)
+            } else {
+                None
             };
-            let _ = sessions.send(publisher, &bell, Delivery::Must);
+            if let Some(subscriber) = drop_bell {
+                let bell = Bell {
+                    handle: id.0,
+                    subscriber,
+                    present: false,
+                };
+                let _ = sessions.send(publisher, &bell, Delivery::Must);
+            }
         }
         let demand = Demand {
             handle: id.0,

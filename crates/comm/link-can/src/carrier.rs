@@ -494,6 +494,10 @@ impl<I> std::fmt::Debug for CanRead<I> {
 }
 
 impl<I> FrameRead for CanRead<I> {
+    fn validates_frames(&self) -> bool {
+        true
+    }
+
     async fn recv(&mut self, buf: &mut [u8], _fds: &mut FdSet) -> io::Result<Option<usize>> {
         loop {
             {

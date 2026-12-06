@@ -282,10 +282,11 @@ impl State {
     #[inline(never)]
     fn turn(&mut self, sessions: &mut Sessions, sweep_full: bool) -> bool {
         let mut made_progress = false;
-        // A session that ended is the broker's to tell of. Until it has, nothing is read
-        // for it.
-        self.carried
-            .retain(|carried| sessions.get(carried.session).is_some());
+        if sweep_full {
+            // A session that ended is the broker's to tell of. Sweep as a backstop.
+            self.carried
+                .retain(|carried| sessions.get(carried.session).is_some());
+        }
         let (limits, counters) = (self.limits, &mut self.counters);
         let yield_mark = limits.max_bytes.saturating_sub(limits.max_bytes / 4);
         for carried in &mut self.carried {
@@ -361,6 +362,7 @@ impl State {
                     // and must not throttle smaller samples behind it.
                     if now_pending > 0 {
                         carried.blocked_at = Some(now_pending);
+                        sessions.watch_drain(carried.session);
                         if !sweep_full {
                             break;
                         }
@@ -434,16 +436,35 @@ impl Outbound {
         });
         let (comm, running) = (comm.clone(), state.clone());
         let task = tokio::task::spawn_local(async move {
-            let mut last_sweep = tokio::time::Instant::now();
+            enum Woke {
+                Bell,
+                Notify,
+                Sweep,
+            }
+            const SWEEP_PERIOD: Duration = Duration::from_millis(20);
+            let mut next_sweep = tokio::time::Instant::now() + SWEEP_PERIOD;
+            let sweep_sleep = tokio::time::sleep_until(next_sweep);
+            tokio::pin!(sweep_sleep);
+            let mut sweep_armed = true;
+            let mut sweep = false;
             loop {
-                let sweep = last_sweep.elapsed() >= Duration::from_millis(20);
-                if sweep {
-                    last_sweep = tokio::time::Instant::now();
-                }
-                let busy = {
+                let (busy, empty) = {
                     let mut state = running.borrow_mut();
-                    comm.with(|sessions, _| state.turn(sessions, sweep))
+                    if state.carried.is_empty() {
+                        (false, true)
+                    } else {
+                        let busy = comm.with_sessions(|sessions| state.turn(sessions, sweep));
+                        (busy, state.carried.is_empty())
+                    }
                 };
+                sweep = false;
+                if empty {
+                    // Nothing carried: sleep with zero timer ticks until a subscription joins.
+                    wake.notified().await;
+                    next_sweep = tokio::time::Instant::now() + SWEEP_PERIOD;
+                    sweep_armed = false;
+                    continue;
+                }
                 if busy {
                     // More may be waiting. Let the sessions write what was queued first.
                     tokio::task::yield_now().await;
@@ -454,35 +475,49 @@ impl Outbound {
                 doorbell.arm();
                 let again = {
                     let mut state = running.borrow_mut();
-                    comm.with(|sessions, _| state.turn(sessions, false))
+                    comm.with_sessions(|sessions| state.turn(sessions, false))
                 };
-                if !again {
-                    // Wake immediately on a doorbell ring, a new/redeclared subscription, or a
-                    // session outbox draining; fall back to 20 ms for un-polled SHM publishers
-                    // and overrun accounting.
-                    let ready = waiter.ready(Interest::READABLE);
-                    let woken = wake.notified();
-                    tokio::pin!(ready, woken);
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(20),
-                        std::future::poll_fn(|cx| {
-                            if std::future::Future::poll(ready.as_mut(), cx).is_ready() {
-                                let _ = waiter.try_io(Interest::READABLE, || {
-                                    Err::<(), _>(std::io::Error::from(
-                                        std::io::ErrorKind::WouldBlock,
-                                    ))
-                                });
-                                return std::task::Poll::Ready(());
-                            }
-                            if std::future::Future::poll(woken.as_mut(), cx).is_ready() {
-                                return std::task::Poll::Ready(());
-                            }
-                            std::task::Poll::Pending
-                        }),
-                    )
-                    .await;
+                if again {
+                    // Clear the sleeping flag without a wasted `read(eventfd)` syscall.
+                    doorbell.awake();
+                    continue;
                 }
-                doorbell.disarm();
+                // Wake immediately on a doorbell ring, a new/redeclared subscription, or a
+                // blocked session's outbox draining; fall back to 20 ms for un-polled SHM
+                // publishers and overrun accounting.
+                if !sweep_armed {
+                    sweep_sleep.as_mut().reset(next_sweep);
+                    sweep_armed = true;
+                }
+                let ready = waiter.ready(Interest::READABLE);
+                let woken = wake.notified();
+                tokio::pin!(ready, woken);
+                let woke = std::future::poll_fn(|cx| {
+                    if std::future::Future::poll(ready.as_mut(), cx).is_ready() {
+                        let _ = waiter.try_io(Interest::READABLE, || {
+                            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                        });
+                        return std::task::Poll::Ready(Woke::Bell);
+                    }
+                    if std::future::Future::poll(woken.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(Woke::Notify);
+                    }
+                    if std::future::Future::poll(sweep_sleep.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(Woke::Sweep);
+                    }
+                    std::task::Poll::Pending
+                })
+                .await;
+                match woke {
+                    Woke::Bell => doorbell.disarm(),
+                    Woke::Notify => doorbell.awake(),
+                    Woke::Sweep => {
+                        doorbell.awake();
+                        sweep = true;
+                        next_sweep = tokio::time::Instant::now() + SWEEP_PERIOD;
+                        sweep_armed = false;
+                    }
+                }
             }
         });
         Ok(Self { state, task })

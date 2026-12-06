@@ -46,6 +46,25 @@ impl Watch {
             self.unframed.stale = true;
             return;
         }
+        // Multi-chunk steady-state fast path: when the final chunk of a valid multi-chunk frame
+        // ends with `0x00` and contains no earlier `0x00`, copying `bytes` into the ring only to
+        // truncate the whole packet right back out wastes both copies; just drop `in_packet` bytes
+        // already buffered for this packet.
+        if framed
+            && !self.unframed.stale
+            && !bytes.is_empty()
+            && bytes[bytes.len() - 1] == 0
+            && !bytes[..bytes.len() - 1].contains(&0)
+        {
+            let drop_prev = self.unframed.in_packet.min(self.unframed.bytes.len());
+            self.unframed
+                .bytes
+                .truncate(self.unframed.bytes.len() - drop_prev);
+            self.unframed.in_packet = 0;
+            self.unframed.last_packet = 0;
+            self.unframed.stale = true;
+            return;
+        }
         self.unframed.push(bytes);
         if framed {
             self.unframed.framed();

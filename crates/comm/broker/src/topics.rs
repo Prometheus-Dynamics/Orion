@@ -16,7 +16,9 @@ impl TopicId {
         Self((slot as u32 + 1) | (generation as u32) << 16)
     }
 
-    const fn slot(self) -> usize {
+    /// Dense slot index of this topic handle.
+    #[must_use]
+    pub const fn slot(self) -> usize {
         ((self.0 & 0xFFFF) as usize).wrapping_sub(1)
     }
 

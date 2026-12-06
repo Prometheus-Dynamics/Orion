@@ -495,13 +495,22 @@ impl FrameRead for WsFrameRead {
 
 impl FrameWrite for WsFrameWrite {
     async fn send(&mut self, frame: &[u8], fds: &[orion_server::OwnedFd]) -> io::Result<()> {
+        self.send_more(frame, fds, false).await
+    }
+
+    async fn send_more(
+        &mut self,
+        frame: &[u8],
+        fds: &[orion_server::OwnedFd],
+        more: bool,
+    ) -> io::Result<()> {
         if !fds.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "descriptors do not travel over a WebSocket",
             ));
         }
-        self.0.send_binary(frame).await
+        self.0.send_binary_more(frame, more).await
     }
 }
 

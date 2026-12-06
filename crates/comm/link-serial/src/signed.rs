@@ -147,9 +147,10 @@ pub(crate) fn seal<'o>(seal: &mut Seal, frame: &[u8], out: &'o mut [u8]) -> io::
     )
 }
 
-/// The frame inside the sealed frame `sealed`, checked, copied into `buf`.
+/// The frame inside the sealed frame `sealed` (whose outer CRC-32C was already checked by
+/// `StreamDecoder`), authenticated with HMAC and copied into `buf`.
 pub(crate) fn open(seal: &mut Seal, sealed: &[u8], buf: &mut [u8]) -> io::Result<usize> {
-    let view = frame::decode(sealed).map_err(|_| bad("not a frame"))?;
+    let view = frame::view_unchecked(sealed).ok_or_else(|| bad("not a frame"))?;
     if view.kind() != kind::LINK_SEALED {
         return Err(bad("a frame of a signed session came unsealed"));
     }

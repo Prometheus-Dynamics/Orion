@@ -22,7 +22,6 @@ impl Outbox {
         self.bytes.len() - self.head
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
@@ -60,15 +59,23 @@ impl Outbox {
             return false;
         };
         let end = self.head + len as usize;
-        frame.clear();
-        frame.extend_from_slice(&self.bytes[self.head..end]);
-        self.head = end;
-        if self.frames.is_empty() {
+        if self.head == 0 && self.frames.is_empty() {
+            // Steady-state single-frame fast path: swap buffers in O(1) without copying.
+            std::mem::swap(&mut self.bytes, frame);
             self.bytes.clear();
-            self.head = 0;
+        } else {
+            frame.clear();
+            frame.extend_from_slice(&self.bytes[self.head..end]);
+            self.head = end;
+            if self.frames.is_empty() {
+                self.bytes.clear();
+                self.head = 0;
+            }
         }
         fds.clear();
-        fds.extend(self.fds.drain(..usize::from(count)));
+        if count > 0 {
+            fds.extend(self.fds.drain(..usize::from(count)));
+        }
         true
     }
 }

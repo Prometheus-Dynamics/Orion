@@ -1,8 +1,10 @@
 //! The tasks that move frames between connections and the core.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::io;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 use orion_check::{Grants, Security};
@@ -11,7 +13,7 @@ use orion_supervise::ACCESS_RETRY_MS;
 use orion_types::NodeName;
 use orion_wire::encode_body;
 use tokio::sync::Notify;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::fd::{FdSet, OwnedFd};
 
@@ -125,6 +127,11 @@ impl Comm {
         f(&mut self.core.borrow_mut().sessions, now_ms)
     }
 
+    /// Runs `f` with every session without reading the clock.
+    pub fn with_sessions<R>(&self, f: impl FnOnce(&mut Sessions) -> R) -> R {
+        f(&mut self.core.borrow_mut().sessions)
+    }
+
     /// The last sessions the comm core ended, oldest first, with why. A session its own
     /// program closed is not one.
     #[must_use]
@@ -180,45 +187,80 @@ impl Comm {
             }
             return;
         };
-        let (wake, stop) = {
+        let (wake, stop, watch_drain) = {
             let core = self.core.borrow();
             let entry = core
                 .sessions
                 .entry(session)
                 .expect("a session just opened is there");
-            (entry.wake.clone(), entry.stop.clone())
+            (
+                entry.wake.clone(),
+                entry.stop.clone(),
+                entry.watch_drain.clone(),
+            )
         };
-        let mut writer = tokio::task::spawn_local(self.clone().write(session, wake, write));
+        let mut writer =
+            tokio::task::spawn_local(self.clone().write(session, wake, watch_drain, write));
 
+        let prevalidated = read.validates_frames();
         let mut buf = vec![0_u8; limits.max_frame as usize];
         let mut fds = FdSet::default();
-        // `None` while a local session is quiet past the idle time: it is waited for.
-        let mut deadline = Some(Instant::now() + Duration::from_millis(u64::from(limits.hello_ms)));
+        let idle_dur = Duration::from_millis(limits.idle_ms());
         let mut heard = self.now();
+        // `None` while a local session is quiet past the idle time: it is waited for.
+        let mut deadline =
+            Some(self.started + heard + Duration::from_millis(u64::from(limits.hello_ms)));
+        let idle_sleep = sleep(Duration::from_millis(u64::from(limits.hello_ms)));
+        tokio::pin!(idle_sleep);
+        let mut armed_at: Option<Instant> = None;
+        let mut was_quiet = false;
         let mut turn = 0;
         loop {
-            let received = tokio::select! {
-                received = receive(deadline, read.recv(&mut buf, &mut fds)) => received,
-                () = stop.notified() => {
+            let received = {
+                let recv_fut = read.recv(&mut buf, &mut fds);
+                let stop_fut = stop.notified();
+                tokio::pin!(recv_fut, stop_fut);
+                std::future::poll_fn(|cx| {
+                    if stop_fut.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Received::Stopped);
+                    }
+                    if let Poll::Ready(res) = recv_fut.as_mut().poll(cx) {
+                        return Poll::Ready(Received::Io(res));
+                    }
+                    if let Some(at) = deadline {
+                        if armed_at != Some(at) {
+                            idle_sleep.as_mut().reset(at);
+                            armed_at = Some(at);
+                        }
+                        if idle_sleep.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(Received::TimedOut);
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+            let len = match received {
+                Received::Stopped => {
                     if self.core.borrow().sessions.is_gone(session) {
-                        self.last_words(session, &mut read, &mut buf).await;
+                        self.last_words(session, &mut read, &mut buf, prevalidated)
+                            .await;
                     }
                     break;
                 }
-            };
-            let len = match received {
-                Ok(Ok(Some(len))) => len,
+                Received::Io(Ok(Some(len))) => len,
                 // The other side closed: its own doing, and nothing to say.
-                Ok(Ok(None)) => break,
-                Ok(Err(error)) => {
+                Received::Io(Ok(None)) => break,
+                Received::Io(Err(error)) => {
                     let mut core = self.core.borrow_mut();
                     core.sessions
                         .dropped(session, Dropped::ReadFailed(error.kind()));
                     break;
                 }
-                Err(_) => {
+                Received::TimedOut => {
                     if self.quiet(session, heard) {
                         deadline = None;
+                        was_quiet = true;
                         continue;
                     }
                     break;
@@ -226,18 +268,26 @@ impl Comm {
             };
             let now = self.now();
             let now_ms = now.as_millis() as u64;
-            self.heard(session, now_ms);
+            if was_quiet {
+                self.heard(session, now_ms);
+                was_quiet = false;
+            }
             heard = now;
-            let flow = self
-                .core
-                .borrow_mut()
-                .receive(session, &buf[..len], &mut fds, now_ms);
+            let flow = self.core.borrow_mut().receive(
+                session,
+                &buf[..len],
+                &mut fds,
+                now_ms,
+                prevalidated,
+            );
             // Descriptors the service did not take are closed here.
-            fds = FdSet::default();
+            if !fds.is_empty() {
+                fds = FdSet::default();
+            }
             if flow == Flow::Close {
                 break;
             }
-            deadline = Some(Instant::now() + Duration::from_millis(limits.idle_ms()));
+            deadline = Some(self.started + now + idle_dur);
             turn += 1;
             if turn == TURN {
                 turn = 0;
@@ -367,17 +417,26 @@ impl Comm {
     /// Handles what `session`'s program sent before it closed its end, as far as it is already
     /// here: a client that says why it stops and goes is heard, not taken as gone without a
     /// word. Up to [`LAST_WORDS`] frames, none waited for.
-    async fn last_words(&self, session: SessionId, read: &mut impl FrameRead, buf: &mut [u8]) {
+    async fn last_words(
+        &self,
+        session: SessionId,
+        read: &mut impl FrameRead,
+        buf: &mut [u8],
+        prevalidated: bool,
+    ) {
         for _ in 0..LAST_WORDS {
             let mut fds = FdSet::default();
             let Ok(Ok(Some(len))) = timeout(Duration::ZERO, read.recv(buf, &mut fds)).await else {
                 return;
             };
             let now_ms = self.now_ms();
-            let flow = self
-                .core
-                .borrow_mut()
-                .receive(session, &buf[..len], &mut fds, now_ms);
+            let flow = self.core.borrow_mut().receive(
+                session,
+                &buf[..len],
+                &mut fds,
+                now_ms,
+                prevalidated,
+            );
             if flow == Flow::Close {
                 return;
             }
@@ -403,11 +462,19 @@ impl Comm {
         core.sessions.end(session, Some(why));
     }
 
-    async fn write(self, session: SessionId, wake: Rc<Notify>, mut write: impl FrameWrite) {
+    async fn write(
+        self,
+        session: SessionId,
+        wake: Rc<Notify>,
+        watch_drain: Rc<Cell<bool>>,
+        mut write: impl FrameWrite,
+    ) {
         let write_ms =
             Duration::from_millis(u64::from(self.core.borrow().sessions.limits.write_ms));
         let mut frame = Vec::new();
         let mut fds: Vec<OwnedFd> = Vec::new();
+        let write_sleep = sleep(write_ms);
+        tokio::pin!(write_sleep);
         loop {
             let popped = self
                 .core
@@ -416,15 +483,37 @@ impl Comm {
                 .pop(session, &mut frame, &mut fds);
             match popped {
                 Popped::Frame { more } => {
-                    let sent = timeout(write_ms, write.send_more(&frame, &fds, more)).await;
-                    fds.clear();
+                    let sent = {
+                        let send_fut = write.send_more(&frame, &fds, more);
+                        tokio::pin!(send_fut);
+                        let mut armed = false;
+                        std::future::poll_fn(|cx| {
+                            if let Poll::Ready(res) = send_fut.as_mut().poll(cx) {
+                                return Poll::Ready(Ok(res));
+                            }
+                            if !armed {
+                                write_sleep.as_mut().reset(Instant::now() + write_ms);
+                                armed = true;
+                            }
+                            if write_sleep.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(Err(()));
+                            }
+                            Poll::Pending
+                        })
+                        .await
+                    };
+                    if !fds.is_empty() {
+                        fds.clear();
+                    }
                     let why = match sent {
                         Ok(Ok(())) => {
-                            self.drained.notify_one();
+                            if watch_drain.replace(false) {
+                                self.drained.notify_one();
+                            }
                             continue;
                         }
                         // It is not taking what it is sent.
-                        Err(_) => Dropped::WriteStalled {
+                        Err(()) => Dropped::WriteStalled {
                             kind: frame_kind(&frame),
                             waiting: self.core.borrow().sessions.pending(session),
                             limit_ms: write_ms.as_millis() as u64,
@@ -444,6 +533,12 @@ impl Comm {
     }
 }
 
+enum Received {
+    Io(io::Result<Option<usize>>),
+    Stopped,
+    TimedOut,
+}
+
 /// How long a session heard last at `heard` has been quiet at `now`, both on the server's
 /// clock, in the whole milliseconds the services are told: rounded down, so none is told it
 /// was quiet longer than it was. Each rounded first, the two could make it up to 1 ms more,
@@ -455,17 +550,6 @@ fn quiet_for(heard: Duration, now: Duration) -> u64 {
 /// The kind of an encoded frame, for saying which one was not taken.
 fn frame_kind(frame: &[u8]) -> u8 {
     orion_wire::frame::decode(frame).map_or(0, |view| view.kind())
-}
-
-/// `read`, given up at `deadline` if there is one.
-async fn receive<T>(
-    deadline: Option<Instant>,
-    read: impl Future<Output = T>,
-) -> Result<T, tokio::time::error::Elapsed> {
-    match deadline {
-        Some(deadline) => timeout_at(deadline, read).await,
-        None => Ok(read.await),
-    }
 }
 
 #[cfg(test)]

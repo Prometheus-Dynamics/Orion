@@ -105,7 +105,8 @@ pub(super) async fn serve(
 
     let (tx, mut rx) = mailbox::channel(CONTROL_CAPACITY);
     let client = lock(&state).add_client(name, tx);
-    let mut heard = Instant::now();
+    let idle = tokio::time::sleep_until(Instant::now() + liveness.timeout);
+    tokio::pin!(idle);
     let mut ping = tokio::time::interval(liveness.ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -113,7 +114,7 @@ pub(super) async fn serve(
             incoming = read.next(MAX_MESSAGE) => match incoming {
                 Ok(Some(heard_what)) => {
                     // A pong counts: the client's WebSocket answers the pings below.
-                    heard = Instant::now();
+                    idle.as_mut().reset(Instant::now() + liveness.timeout);
                     match heard_what {
                         Heard::Text => match std::str::from_utf8(read.message()) {
                             Ok(text) => handle_text(&state, client, text),
@@ -130,7 +131,7 @@ pub(super) async fn serve(
                     break;
                 }
             }
-            () = tokio::time::sleep_until(heard + liveness.timeout) => break,
+            () = &mut idle => break,
             outgoing = rx.recv() => {
                 let sent = match outgoing {
                     Some(Outgoing::Text(text)) => write.send_text(&text).await,

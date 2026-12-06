@@ -29,6 +29,7 @@ pub mod sealed;
 mod serial;
 mod signed;
 mod threaded;
+mod tx;
 mod unframed;
 
 pub use carrier::{

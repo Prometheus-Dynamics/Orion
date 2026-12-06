@@ -191,15 +191,21 @@ impl Server {
         );
     }
 
-    /// One frame from `session`.
+    /// One frame from `session`. When `prevalidated` is `true`, the carrier has already checked
+    /// the frame's CRC-32C.
     pub(crate) fn receive(
         &mut self,
         session: SessionId,
         bytes: &[u8],
         fds: &mut FdSet,
         now_ms: u64,
+        prevalidated: bool,
     ) -> Flow {
-        let Ok(frame) = frame::decode(bytes) else {
+        let Some(frame) = (if prevalidated {
+            frame::view_unchecked(bytes)
+        } else {
+            frame::decode(bytes).ok()
+        }) else {
             // A carrier delivers whole frames, so a bad one is not line noise.
             self.stats.dropped += 1;
             self.sessions.dropped(session, Dropped::Damaged);

@@ -21,6 +21,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
@@ -75,6 +76,7 @@ fn tell(error: &io::Error) {
 /// its endpoint go, and whoever waits on either is told. What was read and not taken is still
 /// read first.
 fn gone(shared: &Shared) {
+    shared.stop_read.store(true, Ordering::Release);
     {
         let mut incoming = lock(&shared.incoming);
         incoming.closed = true;
@@ -112,6 +114,7 @@ struct Outgoing {
 
 #[derive(Default)]
 struct Shared {
+    stop_read: AtomicBool,
     incoming: Mutex<Incoming>,
     /// Room was made in `incoming`, or it is time to stop.
     room: Condvar,
@@ -170,7 +173,7 @@ pub(crate) struct Blocking(Arc<Shared>);
 fn reading(mut read: impl Read, shared: &Shared) {
     let mut chunk = [0_u8; RX_CHUNK];
     loop {
-        if lock(&shared.incoming).stop {
+        if shared.stop_read.load(Ordering::Acquire) {
             return;
         }
         let len = match read.read(&mut chunk) {
@@ -340,6 +343,7 @@ impl Drop for Blocking {
         // read cannot be taken back, only outlived, and its descriptor closes with it. What
         // was read and not taken goes to whoever took over, under the lock the thread hands
         // on under, so it stays ahead of anything the thread reads after.
+        self.0.stop_read.store(true, Ordering::Release);
         {
             let mut incoming = lock(&self.0.incoming);
             incoming.stop = true;

@@ -91,6 +91,10 @@ macro_rules! carriers {
             async fn recv(&mut self, buf: &mut [u8], fds: &mut orion_server::FdSet) -> std::io::Result<Option<usize>> {
                 match self { $( $(#[$cfg])* Self::$variant(read) => read.recv(buf, fds).await, )* }
             }
+
+            fn validates_frames(&self) -> bool {
+                match self { $( $(#[$cfg])* Self::$variant(read) => read.validates_frames(), )* }
+            }
         }
 
         impl orion_server::FrameWrite for Writes {

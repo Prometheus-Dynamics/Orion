@@ -245,3 +245,161 @@ fn a_healthy_shm_burst_past_outbox_limit_delivers_all_samples_over_tcp() {
         seen.len()
     );
 }
+
+fn proc_schedstat_totals() -> (u64, u64) {
+    let mut cpu_ns = 0_u64;
+    let mut slices = 0_u64;
+    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+        for entry in entries.flatten() {
+            if let Ok(text) = std::fs::read_to_string(entry.path().join("schedstat")) {
+                let mut parts = text.split_whitespace();
+                let c: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let _w: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let s: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                cpu_ns += c;
+                slices += s;
+            }
+        }
+    }
+    (cpu_ns, slices)
+}
+
+#[test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn bench_steady_state_fanout() {
+    let board = Board::start("fanout-bench");
+    let on_board = Address::Local(board.socket().to_owned());
+    let across: Address = format!("orion+tcp://{}", board.network())
+        .parse()
+        .expect("address");
+
+    let producer = Orion::connect(&on_board, "vision-sim").expect("connect");
+    let mut detections = producer
+        .declare(&TopicDecl {
+            name: "detections",
+            fields: &fields![frame: Bytes ""],
+            history: 64,
+            expiry_ms: 0,
+            max_payload: 512,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare detections");
+    let mut imu = producer
+        .declare(&TopicDecl {
+            name: "board.imu",
+            fields: &fields![sample: Bytes ""],
+            history: 64,
+            expiry_ms: 0,
+            max_payload: 128,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare imu");
+    let mut preview = producer
+        .declare(&TopicDecl {
+            name: "preview",
+            fields: &fields![jpeg: Bytes ""],
+            history: 16,
+            expiry_ms: 0,
+            max_payload: 32 * 1024,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare preview");
+
+    const TICKS: u32 = 600;
+    const PREVIEW_EVERY: u32 = 4;
+    const SUBS: usize = 3;
+    const EXPECT_DET: u32 = TICKS;
+    const EXPECT_IMU: u32 = TICKS;
+    const EXPECT_PREV: u32 = TICKS / PREVIEW_EVERY;
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let mut readers = Vec::with_capacity(SUBS);
+    for idx in 0..SUBS {
+        let addr = across.clone();
+        let tx = ready_tx.clone();
+        readers.push(std::thread::spawn(move || {
+            let client = Orion::connect(&addr, &format!("viewer-{idx}")).expect("connect tcp");
+            let mut s_det = client.subscribe("detections").expect("sub det");
+            let mut s_imu = client.subscribe("board.imu").expect("sub imu");
+            let mut s_prev = client.subscribe("preview").expect("sub prev");
+            tx.send(()).expect("ready");
+            let (mut n_det, mut n_imu, mut n_prev) = (0_u32, 0_u32, 0_u32);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while (n_det < EXPECT_DET || n_imu < EXPECT_IMU || n_prev < EXPECT_PREV)
+                && Instant::now() < deadline
+            {
+                let mut got = false;
+                while let Next::Sample(_) = s_det.next() {
+                    n_det += 1;
+                    got = true;
+                }
+                while let Next::Sample(_) = s_imu.next() {
+                    n_imu += 1;
+                    got = true;
+                }
+                while let Next::Sample(_) = s_prev.next() {
+                    n_prev += 1;
+                    got = true;
+                }
+                if !got {
+                    let _ = s_det.wait(Duration::from_millis(1));
+                }
+            }
+            (n_det, n_imu, n_prev)
+        }));
+    }
+    for _ in 0..SUBS {
+        ready_rx.recv().expect("sub ready");
+    }
+    while detections.subscribers() < SUBS as u32
+        || imu.subscribers() < SUBS as u32
+        || preview.subscribers() < SUBS as u32
+    {
+        let _ = detections.poll();
+        let _ = imu.poll();
+        let _ = preview.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let det_buf = [0x11_u8; 512];
+    let imu_buf = [0x22_u8; 128];
+    let prev_buf = [0x33_u8; 32 * 1024];
+
+    let (cpu0, slices0) = proc_schedstat_totals();
+    let t0 = Instant::now();
+    for tick in 0..TICKS {
+        let ts = SampleTime::from_nanos(u64::from(tick) * 8_333_333 + 1);
+        detections
+            .publish(FieldId(0), ts, &det_buf)
+            .expect("pub det");
+        imu.publish(FieldId(0), ts, &imu_buf).expect("pub imu");
+        if tick % PREVIEW_EVERY == 0 {
+            preview
+                .publish(FieldId(0), ts, &prev_buf)
+                .expect("pub prev");
+        }
+        // ~1 kHz steady-state pacing without overflowing default 128 KiB outbox.
+        std::thread::sleep(Duration::from_micros(600));
+    }
+    let counts: Vec<_> = readers
+        .into_iter()
+        .map(|h| h.join().expect("reader join"))
+        .collect();
+    let wall = t0.elapsed();
+    let (cpu1, slices1) = proc_schedstat_totals();
+    let cpu_ms = (cpu1.saturating_sub(cpu0)) as f64 / 1_000_000.0;
+    let total_frames: u64 = counts
+        .iter()
+        .map(|(a, b, c)| u64::from(*a) + u64::from(*b) + u64::from(*c))
+        .sum();
+    println!(
+        "Fanout bench ({SUBS} TCP subs, {total_frames} frames delivered): wall={:.2}ms | proc_cpu={:.2}ms ({:.2} us/frame) | sched_slices={}",
+        wall.as_secs_f64() * 1_000.0,
+        cpu_ms,
+        (cpu_ms * 1_000.0) / total_frames.max(1) as f64,
+        slices1.saturating_sub(slices0),
+    );
+    for (idx, got) in counts.iter().enumerate() {
+        assert_eq!(*got, (EXPECT_DET, EXPECT_IMU, EXPECT_PREV), "sub {idx}");
+    }
+}

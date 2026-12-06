@@ -416,3 +416,33 @@ fn another_subprotocol_shares_the_listener() {
         assert_eq!(next(&mut orion).await.0, kind::WELCOME);
     });
 }
+
+#[test]
+fn server_send_binary_more_coalesces_and_delivers_burst_in_order() {
+    run(async {
+        let (addr, mut echo) = board(WsOptions::default()).await;
+        tokio::task::spawn_local(async move {
+            let mut socket = echo.next().await.expect("socket");
+            for idx in 0_u32..8 {
+                let mut payload = vec![idx as u8; 128];
+                payload[..4].copy_from_slice(&idx.to_le_bytes());
+                socket
+                    .write
+                    .send_binary_more(&payload, idx < 7)
+                    .await
+                    .expect("send_more");
+            }
+        });
+        let mut client = connect(addr, "/nt/burst", "echo", None)
+            .await
+            .expect("connect");
+        let mut buf = vec![0_u8; 256];
+        for idx in 0_u32..8 {
+            assert_eq!(
+                client.read.recv(&mut buf).await.expect("recv"),
+                Some(Message::Binary(128))
+            );
+            assert_eq!(u32::from_le_bytes(buf[..4].try_into().expect("u32")), idx);
+        }
+    });
+}

@@ -122,6 +122,7 @@ impl Gateway {
                 Nt4Listen::Ws => SocketAddr::from(([0, 0, 0, 0], 0)),
             },
             listen: matches!(config.listen, Nt4Listen::Port(_)),
+            emit_local_values: false,
             ..ServerConfig::default()
         })
         .await

@@ -410,3 +410,23 @@ async fn the_server_keeps_the_time_a_client_gives_a_value_and_stamps_its_own() {
     let at = host.topic("/cam/local").unwrap().timestamp_us.unwrap();
     assert!((before..=orion_nt4::now_micros()).contains(&at), "{at}");
 }
+
+#[tokio::test]
+async fn emit_local_values_false_suppresses_local_value_events() {
+    let server = Server::start(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        emit_local_values: false,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let host = server.handle();
+    host.publish("/local/v", "int", Properties::new()).unwrap();
+    let mut events = host.events();
+    host.set_value("/local/v", Value::Int(42)).unwrap();
+    let got = timeout(Duration::from_millis(50), events.recv()).await;
+    assert!(
+        got.is_err(),
+        "local write should not emit ValueChanged when emit_local_values is false: {got:?}"
+    );
+}
