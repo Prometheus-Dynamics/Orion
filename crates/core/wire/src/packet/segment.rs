@@ -199,9 +199,17 @@ impl<'a> Segmenter<'a> {
         }
         if let Some(slot) = out.first_mut() {
             *slot = header;
-            let data = out.get_mut(1..).unwrap_or_default();
-            for (offset, slot) in data.iter_mut().take(chunk).enumerate() {
-                *slot = self.src.get(self.pos.saturating_add(offset)).unwrap_or(0);
+            #[cfg(feature = "stream-fast")]
+            {
+                let data = out.get_mut(1..1 + chunk).unwrap_or_default();
+                self.src.copy_to(self.pos, data);
+            }
+            #[cfg(not(feature = "stream-fast"))]
+            {
+                let data = out.get_mut(1..).unwrap_or_default();
+                for (offset, slot) in data.iter_mut().take(chunk).enumerate() {
+                    *slot = self.src.get(self.pos.saturating_add(offset)).unwrap_or(0);
+                }
             }
         }
         self.pos = self.pos.saturating_add(chunk);

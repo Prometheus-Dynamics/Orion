@@ -97,7 +97,7 @@ pub enum SendError {
 
 /// Which buffer is going out, and how far it has got.
 #[derive(Clone, Copy, Debug)]
-enum Sending {
+pub(crate) enum Sending {
     Nothing,
     Fresh { own: bool },
     Stream { own: bool, at: EncoderState },
@@ -139,25 +139,45 @@ pub struct Link<const TX: usize> {
     next_at: u32,
     events: [Option<Event>; EVENTS],
     /// The session's own frame waiting to go, if `own_len` is not zero.
-    own: [u8; CONTROL],
-    own_len: u8,
+    /// Extra `LENGTH_LEN` bytes (only when socket adapters are compiled in) let socket
+    /// transports prepend the 4-byte length in place.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) own: [u8; LENGTH_LEN + CONTROL],
+    #[cfg(not(any(feature = "embedded-io", feature = "embedded-io-async")))]
+    pub(crate) own: [u8; CONTROL],
+    pub(crate) own_len: u8,
     /// A pong owed to the host, sent when the session's buffer is free.
     owed_pong: Option<u64>,
     /// The frame from above waiting to go, if `out_len` is not zero.
-    out: [u8; TX],
-    out_len: usize,
-    sending: Sending,
+    pub(crate) out: [u8; TX],
+    pub(crate) out_len: usize,
+    /// Whether this link serves a length-prefixed socket transport.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) socket_prefix: bool,
+    /// Whether `self.out` currently holds `[u32 LE len][frame]` starting at index 0.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) out_prefixed: bool,
+    pub(crate) sending: Sending,
     /// A delimiter goes on a byte stream before the next frame: the device started, or a
     /// session ended. What the device printed before it (boot text, a panic) is then a packet
     /// of its own, and the hello after it decodes the first time.
     lead: bool,
     /// Attempts rejected with `SendError::Busy` (tracked only with embedded-io adapters).
     #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    busy_drops: u32,
+    pub(crate) busy_drops: u32,
 }
 
 impl<const TX: usize> Link<TX> {
     pub(crate) const fn new(config: DeviceConfig, rx_max: usize) -> Self {
+        Self::with_prefix(config, rx_max, false)
+    }
+
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) const fn new_socket(config: DeviceConfig, rx_max: usize) -> Self {
+        Self::with_prefix(config, rx_max, true)
+    }
+
+    const fn with_prefix(config: DeviceConfig, rx_max: usize, _socket_prefix: bool) -> Self {
         Self {
             config,
             rx_max: rx_max as u32,
@@ -176,16 +196,42 @@ impl<const TX: usize> Link<TX> {
             last_heard: 0,
             next_at: 0,
             events: [None; EVENTS],
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            own: [0; LENGTH_LEN + CONTROL],
+            #[cfg(not(any(feature = "embedded-io", feature = "embedded-io-async")))]
             own: [0; CONTROL],
             own_len: 0,
             owed_pong: None,
             out: [0; TX],
             out_len: 0,
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            socket_prefix: _socket_prefix,
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            out_prefixed: false,
             sending: Sending::Nothing,
             lead: true,
             #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
             busy_drops: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn own_frame_bytes(&self) -> Option<&[u8]> {
+        let len = usize::from(self.own_len);
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        if self.socket_prefix {
+            return self.own.get(LENGTH_LEN..LENGTH_LEN + len);
+        }
+        self.own.get(..len)
+    }
+
+    #[inline]
+    pub(crate) fn out_frame_bytes(&self) -> Option<&[u8]> {
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        if self.out_prefixed {
+            return self.out.get(LENGTH_LEN..LENGTH_LEN + self.out_len);
+        }
+        self.out.get(..self.out_len)
     }
 
     /// Where the session is.
@@ -275,14 +321,39 @@ impl<const TX: usize> Link<TX> {
         if self.own_len != 0 {
             return false;
         }
-        let mut writer = Writer::new(frame::payload_area(&mut self.own));
-        write(&mut writer);
-        let Some(used) = writer.finish() else {
-            return false;
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        let socket_prefix = self.socket_prefix;
+        let used = {
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            let dst = if socket_prefix {
+                self.own.get_mut(LENGTH_LEN..).unwrap_or_default()
+            } else {
+                self.own.get_mut(..CONTROL).unwrap_or_default()
+            };
+            #[cfg(not(any(feature = "embedded-io", feature = "embedded-io-async")))]
+            let dst = &mut self.own[..];
+            let mut writer = Writer::new(frame::payload_area(dst));
+            write(&mut writer);
+            let Some(used) = writer.finish() else {
+                return false;
+            };
+            used
         };
         let seq = self.next_seq();
-        match frame::encode_in_place(FrameHeader::new(kind, seq), used, &mut self.own) {
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        let dst = if socket_prefix {
+            self.own.get_mut(LENGTH_LEN..).unwrap_or_default()
+        } else {
+            self.own.get_mut(..CONTROL).unwrap_or_default()
+        };
+        #[cfg(not(any(feature = "embedded-io", feature = "embedded-io-async")))]
+        let dst = &mut self.own[..];
+        match frame::encode_in_place(FrameHeader::new(kind, seq), used, dst) {
             Ok(len) => {
+                #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+                if socket_prefix && let Some(head) = self.own.first_chunk_mut::<LENGTH_LEN>() {
+                    *head = (len as u32).to_le_bytes();
+                }
                 self.own_len = len as u8;
                 true
             }
@@ -299,6 +370,10 @@ impl<const TX: usize> Link<TX> {
         if !matches!(self.sending, Sending::Socket { own: false, .. }) {
             // What was waiting was for a session that is over.
             self.out_len = 0;
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            {
+                self.out_prefixed = false;
+            }
             if matches!(
                 self.sending,
                 Sending::Fresh { own: false }
@@ -326,6 +401,10 @@ impl<const TX: usize> Link<TX> {
         self.no_session = false;
         self.own_len = 0;
         self.out_len = 0;
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        {
+            self.out_prefixed = false;
+        }
         self.owed_pong = None;
         self.sending = Sending::Nothing;
         self.lead = true;
@@ -490,11 +569,28 @@ impl<const TX: usize> Link<TX> {
             return Err(SendError::Busy);
         }
         let limit = self.max_frame();
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        let pre = self.socket_prefix && TX >= LENGTH_LEN && limit <= TX - LENGTH_LEN;
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        let offset = if pre { LENGTH_LEN } else { 0 };
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        let room = self
+            .out
+            .get_mut(offset..offset + limit)
+            .ok_or(SendError::TooLarge)?;
+        #[cfg(not(any(feature = "embedded-io", feature = "embedded-io-async")))]
         let room = self.out.get_mut(..limit).ok_or(SendError::TooLarge)?;
         let used = write(frame::payload_area(room)).ok_or(SendError::TooLarge)?;
         let seq = self.seq.wrapping_add(1);
         let len = frame::encode_in_place(FrameHeader::new(kind, seq), used, room)
             .map_err(|_| SendError::TooLarge)?;
+        #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+        {
+            if pre && let Some(head) = self.out.first_chunk_mut::<LENGTH_LEN>() {
+                *head = (len as u32).to_le_bytes();
+            }
+            self.out_prefixed = pre;
+        }
         self.seq = seq;
         self.out_len = len;
         Ok(seq)
@@ -502,7 +598,7 @@ impl<const TX: usize> Link<TX> {
 
     /// The frame to send now and whether it is the session's own, starting one if none is
     /// going. The session's own go first.
-    fn current(&mut self) -> Option<bool> {
+    pub(crate) fn current(&mut self) -> Option<bool> {
         match self.sending {
             Sending::Nothing => {
                 let own = if self.own_len != 0 {
@@ -522,11 +618,15 @@ impl<const TX: usize> Link<TX> {
         }
     }
 
-    fn finished(&mut self, own: bool) {
+    pub(crate) fn finished(&mut self, own: bool) {
         if own {
             self.own_len = 0;
         } else {
             self.out_len = 0;
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            {
+                self.out_prefixed = false;
+            }
         }
         self.sending = Sending::Nothing;
     }
@@ -559,9 +659,9 @@ impl<const TX: usize> Link<TX> {
                 break;
             };
             let bytes = if own {
-                self.own.get(..usize::from(self.own_len))
+                self.own_frame_bytes()
             } else {
-                self.out.get(..self.out_len)
+                self.out_frame_bytes()
             };
             let Some(bytes) = bytes else {
                 break;
@@ -586,9 +686,9 @@ impl<const TX: usize> Link<TX> {
     pub(crate) fn next_segment(&mut self, mtu: SegmentMtu, out: &mut [u8]) -> Option<usize> {
         let own = self.current()?;
         let bytes = if own {
-            self.own.get(..usize::from(self.own_len))?
+            self.own_frame_bytes()?
         } else {
-            self.out.get(..self.out_len)?
+            self.out_frame_bytes()?
         };
         let mut segmenter = match self.sending {
             Sending::Packet { at, .. } => Segmenter::resume(bytes, mtu, at),
@@ -613,9 +713,9 @@ impl<const TX: usize> Link<TX> {
                 break;
             };
             let bytes = if own {
-                self.own.get(..usize::from(self.own_len))
+                self.own_frame_bytes()
             } else {
-                self.out.get(..self.out_len)
+                self.out_frame_bytes()
             };
             let Some(bytes) = bytes else {
                 break;
@@ -649,75 +749,5 @@ impl<const TX: usize> Link<TX> {
             }
         }
         written
-    }
-
-    /// Borrows the next queued socket frame (`(own, len_prefix, body, already_sent)`) directly
-    /// out of `self.own` or `self.out` with zero bounce copy.
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    pub(crate) fn socket_tx_slices(&mut self) -> Option<(bool, [u8; LENGTH_LEN], &[u8], usize)> {
-        let own = self.current()?;
-        let bytes = if own {
-            self.own.get(..usize::from(self.own_len))?
-        } else {
-            self.out.get(..self.out_len)?
-        };
-        let at = match self.sending {
-            Sending::Socket { at, .. } => at,
-            _ => 0,
-        };
-        Some((own, (bytes.len() as u32).to_le_bytes(), bytes, at))
-    }
-
-    /// Marks the active socket frame finished after its bytes have been written directly.
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    pub(crate) fn socket_tx_done(&mut self, own: bool) {
-        self.finished(own);
-    }
-
-    /// Borrows the next whole queued stream frame directly out of `self.own` or `self.out`
-    /// when no partial byte-stream transmission is already in flight.
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    pub(crate) fn stream_tx_whole(&mut self) -> Option<(bool, &[u8])> {
-        if matches!(self.sending, Sending::Stream { .. }) {
-            return None;
-        }
-        let own = self.current()?;
-        let bytes = if own {
-            self.own.get(..usize::from(self.own_len))?
-        } else {
-            self.out.get(..self.out_len)?
-        };
-        Some((own, bytes))
-    }
-
-    /// Whether a partial `StreamDevice::transmit` call is currently mid-frame.
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    pub(crate) const fn stream_tx_in_flight(&self) -> bool {
-        matches!(self.sending, Sending::Stream { .. })
-    }
-
-    /// Whether no stream frame is in flight or waiting in `own` or `out`.
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    pub(crate) const fn stream_tx_idle(&self) -> bool {
-        self.own_len == 0 && self.out_len == 0 && !self.stream_tx_in_flight()
-    }
-
-    /// Marks the active stream frame finished after its COBS bytes have been written directly.
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    pub(crate) fn stream_tx_done(&mut self, own: bool) {
-        self.finished(own);
-    }
-
-    /// Number of [`Link::send_with`] calls rejected with [`SendError::Busy`] (wrapping).
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    #[must_use]
-    pub const fn busy_drops(&self) -> u32 {
-        self.busy_drops
-    }
-
-    /// Resets the [`Link::busy_drops`] counter to zero.
-    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-    pub fn reset_busy_drops(&mut self) {
-        self.busy_drops = 0;
     }
 }

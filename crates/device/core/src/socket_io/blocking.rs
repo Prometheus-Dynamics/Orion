@@ -3,17 +3,56 @@ use orion_wire::FrameView;
 use orion_wire::socket::LENGTH_LEN;
 
 use super::{MAX_IDLE_ROUNDS, SocketIoError};
-use crate::socket::{RxOutcome, RxTarget, TxPhase};
+use crate::link_io::SocketTx;
+use crate::socket::{RxCounts, RxTarget, TxPhase};
 use crate::{
     BurstError, BurstSlice, DeviceConfig, Event, Link, PLAIN_PREAMBLE, PortStats, SocketDevice,
 };
+
+fn write_link_frames<W: Write, const TX: usize>(
+    link: &mut Link<TX>,
+    writer: &mut W,
+) -> Result<(usize, u32), W::Error> {
+    let mut total = 0;
+    let mut frames = 0_u32;
+    while let Some(tx) = link.socket_tx_next() {
+        let own = match tx {
+            SocketTx::Contiguous { own, bytes } => {
+                writer.write_all(bytes)?;
+                total += bytes.len();
+                own
+            }
+            SocketTx::Split {
+                own,
+                prefix,
+                body,
+                at,
+            } => {
+                if at < LENGTH_LEN {
+                    let head = prefix.get(at..LENGTH_LEN).unwrap_or_default();
+                    writer.write_all(head)?;
+                    writer.write_all(body)?;
+                    total += head.len() + body.len();
+                } else {
+                    let rest = body.get(at - LENGTH_LEN..).unwrap_or_default();
+                    writer.write_all(rest)?;
+                    total += rest.len();
+                }
+                own
+            }
+        };
+        link.socket_tx_done(own);
+        frames = frames.wrapping_add(1);
+    }
+    Ok((total, frames))
+}
 
 impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
     fn read_one_ready<R>(
         &mut self,
         reader: &mut R,
         up: &mut impl FnMut(&mut Link<TX>, &FrameView<'_>),
-    ) -> Result<(usize, RxOutcome), SocketIoError<R::Error>>
+    ) -> Result<(usize, RxCounts), SocketIoError<R::Error>>
     where
         R: Read,
     {
@@ -26,7 +65,7 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                 }
                 self.finish_rx_preamble(status[0])
                     .map_err(SocketIoError::Protocol)?;
-                Ok((n, RxOutcome::Pending))
+                Ok((n, RxCounts::default()))
             }
             RxTarget::Prefix(dst) => {
                 let n = reader.read(dst).map_err(SocketIoError::Io)?;
@@ -34,15 +73,25 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                     return Err(SocketIoError::Closed);
                 }
                 self.finish_rx_prefix(n).map_err(SocketIoError::Protocol)?;
-                Ok((n, RxOutcome::Pending))
+                Ok((n, RxCounts::default()))
             }
             RxTarget::Body(dst) => {
                 let n = reader.read(dst).map_err(SocketIoError::Io)?;
                 if n == 0 {
                     return Err(SocketIoError::Closed);
                 }
-                let outcome = self.finish_rx_body(n, up);
-                Ok((n, outcome))
+                let counts = self.finish_rx_body(n, up);
+                Ok((n, counts))
+            }
+            RxTarget::Bulk(dst) => {
+                let n = reader.read(dst).map_err(SocketIoError::Io)?;
+                if n == 0 {
+                    return Err(SocketIoError::Closed);
+                }
+                let counts = self
+                    .finish_rx_bulk(n, up)
+                    .map_err(SocketIoError::Protocol)?;
+                Ok((n, counts))
             }
         }
     }
@@ -59,25 +108,7 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                 self.mark_preamble_sent();
                 Ok((rest.len(), 0))
             }
-            TxPhase::Frames => {
-                let mut total = 0;
-                let mut frames = 0_u32;
-                while let Some((own, prefix, body, at)) = self.link.socket_tx_slices() {
-                    if at < LENGTH_LEN {
-                        let head = prefix.get(at..LENGTH_LEN).unwrap_or_default();
-                        writer.write_all(head)?;
-                        writer.write_all(body)?;
-                        total += head.len() + body.len();
-                    } else {
-                        let rest = body.get(at - LENGTH_LEN..).unwrap_or_default();
-                        writer.write_all(rest)?;
-                        total += rest.len();
-                    }
-                    self.link.socket_tx_done(own);
-                    frames = frames.wrapping_add(1);
-                }
-                Ok((total, frames))
-            }
+            TxPhase::Frames => write_link_frames(&mut self.link, writer),
         }
     }
 
@@ -364,13 +395,10 @@ impl<S, const RX: usize, const TX: usize> SocketPort<S, RX, TX> {
         self.socket
     }
 
-    fn record_rx(&mut self, bytes: usize, outcome: RxOutcome) {
+    fn record_rx(&mut self, bytes: usize, counts: RxCounts) {
         self.stats.rx_bytes = self.stats.rx_bytes.wrapping_add(bytes as u64);
-        match outcome {
-            RxOutcome::Pending => {}
-            RxOutcome::Frame => self.stats.rx_frames = self.stats.rx_frames.wrapping_add(1),
-            RxOutcome::BadFrame => self.stats.rx_errors = self.stats.rx_errors.wrapping_add(1),
-        }
+        self.stats.rx_frames = self.stats.rx_frames.wrapping_add(counts.frames);
+        self.stats.rx_errors = self.stats.rx_errors.wrapping_add(counts.bad);
     }
 
     fn record_tx(&mut self, bytes: usize, frames: u32) {
@@ -558,10 +586,74 @@ impl<S: Read + ReadReady + Write, const RX: usize, const TX: usize> SocketPort<S
             if !ready {
                 break;
             }
-            match self.device.read_one_ready(&mut self.socket, &mut on_frame) {
-                Ok((n, outcome)) => {
+            let mut tx_err: Option<S::Error> = None;
+            let res = {
+                let target = self
+                    .device
+                    .next_rx_target()
+                    .map_err(SocketIoError::Protocol);
+                match target {
+                    Err(err) => Err(err),
+                    Ok(RxTarget::Preamble) => {
+                        let mut status = [0_u8; 1];
+                        match self.socket.read(&mut status) {
+                            Ok(0) => Err(SocketIoError::Closed),
+                            Ok(n) => self
+                                .device
+                                .finish_rx_preamble(status[0])
+                                .map(|()| (n, RxCounts::default()))
+                                .map_err(SocketIoError::Protocol),
+                            Err(err) => Err(SocketIoError::Io(err)),
+                        }
+                    }
+                    Ok(RxTarget::Prefix(dst)) => match self.socket.read(dst) {
+                        Ok(0) => Err(SocketIoError::Closed),
+                        Ok(n) => self
+                            .device
+                            .finish_rx_prefix(n)
+                            .map(|()| (n, RxCounts::default()))
+                            .map_err(SocketIoError::Protocol),
+                        Err(err) => Err(SocketIoError::Io(err)),
+                    },
+                    Ok(RxTarget::Body(dst)) => match self.socket.read(dst) {
+                        Ok(0) => Err(SocketIoError::Closed),
+                        Ok(n) => Ok((n, self.device.finish_rx_body(n, &mut on_frame))),
+                        Err(err) => Err(SocketIoError::Io(err)),
+                    },
+                    Ok(RxTarget::Bulk(dst)) => match self.socket.read(dst) {
+                        Ok(0) => Err(SocketIoError::Closed),
+                        Ok(n) => {
+                            let socket = &mut self.socket;
+                            let stats = &mut self.stats;
+                            self.device
+                                .finish_rx_bulk(n, &mut |link, frame| {
+                                    on_frame(link, frame);
+                                    if tx_err.is_none() && !link.is_free() {
+                                        match write_link_frames(link, socket) {
+                                            Ok((w, f)) => {
+                                                tx_total += w;
+                                                stats.tx_bytes =
+                                                    stats.tx_bytes.wrapping_add(w as u64);
+                                                stats.tx_frames = stats.tx_frames.wrapping_add(f);
+                                            }
+                                            Err(err) => {
+                                                stats.tx_errors = stats.tx_errors.wrapping_add(1);
+                                                tx_err = Some(err);
+                                            }
+                                        }
+                                    }
+                                })
+                                .map(|counts| (n, counts))
+                                .map_err(SocketIoError::Protocol)
+                        }
+                        Err(err) => Err(SocketIoError::Io(err)),
+                    },
+                }
+            };
+            match res {
+                Ok((n, counts)) => {
                     rx_total += n;
-                    self.record_rx(n, outcome);
+                    self.record_rx(n, counts);
                 }
                 Err(err) => {
                     if matches!(err, SocketIoError::Protocol(_) | SocketIoError::Io(_)) {
@@ -569,6 +661,9 @@ impl<S: Read + ReadReady + Write, const RX: usize, const TX: usize> SocketPort<S
                     }
                     return Err(err);
                 }
+            }
+            if let Some(err) = tx_err {
+                return Err(SocketIoError::Io(err));
             }
             tx_total += self.write_pending().map_err(SocketIoError::Io)?;
         }

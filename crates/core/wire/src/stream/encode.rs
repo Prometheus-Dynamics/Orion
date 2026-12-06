@@ -134,6 +134,51 @@ impl<'a> StreamEncoder<'a> {
     /// written. Returns 0 once the frame is complete.
     pub fn fill(&mut self, out: &mut [u8]) -> usize {
         let mut written = 0;
+        #[cfg(feature = "stream-fast")]
+        {
+            if self.state == State::Leading
+                && let Some(slot) = out.get_mut(written)
+            {
+                *slot = 0;
+                written += 1;
+                self.state = State::Code;
+            }
+            if self.state == State::Code {
+                let src_len = self.src.len();
+                while self.state == State::Code {
+                    let room = out.len() - written;
+                    let src_rem = src_len.saturating_sub(self.pos);
+                    let max_block = MAX_RUN.min(src_rem);
+                    if room < max_block + 1 {
+                        break;
+                    }
+                    let code_at = written;
+                    let data_start = written + 1;
+                    let (run, zero) = match out.get_mut(data_start..data_start + max_block) {
+                        Some(dst) => self.src.copy_nonzero_run(self.pos, dst),
+                        None => break,
+                    };
+                    if let Some(code) = out.get_mut(code_at) {
+                        *code = (run as u8).wrapping_add(1);
+                    }
+                    written = data_start + run;
+                    self.pos = self.pos.saturating_add(run);
+                    if zero {
+                        self.pos = self.pos.saturating_add(1);
+                    } else if run == MAX_RUN && self.pos < src_len {
+                        // Full 254-byte block; next block starts at self.pos without skipping a zero.
+                    } else if let Some(slot) = out.get_mut(written) {
+                        *slot = 0;
+                        written += 1;
+                        self.state = State::Done;
+                        return written;
+                    } else {
+                        self.state = State::Delimiter;
+                        return written;
+                    }
+                }
+            }
+        }
         while written < out.len() {
             // A block's data bytes are copied as runs when `stream-fast` (or `std`) is enabled;
             // minimal flash-constrained builds keep the smaller byte path.

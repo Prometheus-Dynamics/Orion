@@ -34,6 +34,7 @@ pub enum Request {
 pub struct Requests<const N: usize> {
     states: [Request; N],
     session: Option<u32>,
+    pending: usize,
 }
 
 impl<const N: usize> Default for Requests<N> {
@@ -49,6 +50,7 @@ impl<const N: usize> Requests<N> {
         Self {
             states: [Request::Unsent; N],
             session: None,
+            pending: N,
         }
     }
 
@@ -72,8 +74,9 @@ impl<const N: usize> Requests<N> {
         if new_session {
             self.session = link.session();
             self.states = [Request::Unsent; N];
+            self.pending = N;
         }
-        if self.session.is_none() || !link.is_free() {
+        if self.pending == 0 || self.session.is_none() || !link.is_free() {
             return new_session;
         }
         for (index, state) in self.states.iter_mut().enumerate() {
@@ -108,6 +111,7 @@ impl<const N: usize> Requests<N> {
         )?;
         if let Some(state) = self.states.get_mut(index) {
             *state = to;
+            self.pending = self.pending.saturating_sub(1);
         }
         Some(index)
     }

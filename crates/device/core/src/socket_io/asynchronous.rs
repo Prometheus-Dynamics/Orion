@@ -3,7 +3,8 @@ use orion_wire::FrameView;
 use orion_wire::socket::LENGTH_LEN;
 
 use super::SocketIoError;
-use crate::socket::{RxOutcome, RxTarget, TxPhase};
+use crate::link_io::SocketTx;
+use crate::socket::{RxCounts, RxTarget, TxPhase};
 use crate::{
     BurstError, BurstSlice, DeviceConfig, Event, Link, PLAIN_PREAMBLE, PortStats, SocketDevice,
 };
@@ -13,7 +14,7 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
         &mut self,
         reader: &mut R,
         up: &mut impl FnMut(&mut Link<TX>, &FrameView<'_>),
-    ) -> Result<(usize, RxOutcome), SocketIoError<R::Error>>
+    ) -> Result<(usize, RxCounts), SocketIoError<R::Error>>
     where
         R: Read,
     {
@@ -26,7 +27,7 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                 }
                 self.finish_rx_preamble(status[0])
                     .map_err(SocketIoError::Protocol)?;
-                Ok((n, RxOutcome::Pending))
+                Ok((n, RxCounts::default()))
             }
             RxTarget::Prefix(dst) => {
                 let n = reader.read(dst).await.map_err(SocketIoError::Io)?;
@@ -34,15 +35,25 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                     return Err(SocketIoError::Closed);
                 }
                 self.finish_rx_prefix(n).map_err(SocketIoError::Protocol)?;
-                Ok((n, RxOutcome::Pending))
+                Ok((n, RxCounts::default()))
             }
             RxTarget::Body(dst) => {
                 let n = reader.read(dst).await.map_err(SocketIoError::Io)?;
                 if n == 0 {
                     return Err(SocketIoError::Closed);
                 }
-                let outcome = self.finish_rx_body(n, up);
-                Ok((n, outcome))
+                let counts = self.finish_rx_body(n, up);
+                Ok((n, counts))
+            }
+            RxTarget::Bulk(dst) => {
+                let n = reader.read(dst).await.map_err(SocketIoError::Io)?;
+                if n == 0 {
+                    return Err(SocketIoError::Closed);
+                }
+                let counts = self
+                    .finish_rx_bulk(n, up)
+                    .map_err(SocketIoError::Protocol)?;
+                Ok((n, counts))
             }
         }
     }
@@ -65,17 +76,32 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
             TxPhase::Frames => {
                 let mut total = 0;
                 let mut frames = 0_u32;
-                while let Some((own, prefix, body, at)) = self.link.socket_tx_slices() {
-                    if at < LENGTH_LEN {
-                        let head = prefix.get(at..LENGTH_LEN).unwrap_or_default();
-                        writer.write_all(head).await?;
-                        writer.write_all(body).await?;
-                        total += head.len() + body.len();
-                    } else {
-                        let rest = body.get(at - LENGTH_LEN..).unwrap_or_default();
-                        writer.write_all(rest).await?;
-                        total += rest.len();
-                    }
+                while let Some(tx) = self.link.socket_tx_next() {
+                    let own = match tx {
+                        SocketTx::Contiguous { own, bytes } => {
+                            writer.write_all(bytes).await?;
+                            total += bytes.len();
+                            own
+                        }
+                        SocketTx::Split {
+                            own,
+                            prefix,
+                            body,
+                            at,
+                        } => {
+                            if at < LENGTH_LEN {
+                                let head = prefix.get(at..LENGTH_LEN).unwrap_or_default();
+                                writer.write_all(head).await?;
+                                writer.write_all(body).await?;
+                                total += head.len() + body.len();
+                            } else {
+                                let rest = body.get(at - LENGTH_LEN..).unwrap_or_default();
+                                writer.write_all(rest).await?;
+                                total += rest.len();
+                            }
+                            own
+                        }
+                    };
                     self.link.socket_tx_done(own);
                     frames = frames.wrapping_add(1);
                 }
@@ -324,17 +350,10 @@ impl<S: Read + Write, const RX: usize, const TX: usize> AsyncSocketPort<S, RX, T
             .read_one_async_counted(&mut self.socket, &mut up)
             .await
         {
-            Ok((n, outcome)) => {
+            Ok((n, counts)) => {
                 self.stats.rx_bytes = self.stats.rx_bytes.wrapping_add(n as u64);
-                match outcome {
-                    RxOutcome::Pending => {}
-                    RxOutcome::Frame => {
-                        self.stats.rx_frames = self.stats.rx_frames.wrapping_add(1);
-                    }
-                    RxOutcome::BadFrame => {
-                        self.stats.rx_errors = self.stats.rx_errors.wrapping_add(1);
-                    }
-                }
+                self.stats.rx_frames = self.stats.rx_frames.wrapping_add(counts.frames);
+                self.stats.rx_errors = self.stats.rx_errors.wrapping_add(counts.bad);
                 Ok(n)
             }
             Err(err) => {

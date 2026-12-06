@@ -39,6 +39,8 @@
 
 pub mod codec;
 mod link;
+#[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+mod link_io;
 mod pacer;
 mod requests;
 mod socket;

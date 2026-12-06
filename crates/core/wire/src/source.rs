@@ -89,6 +89,27 @@ impl<'a> FrameSource<'a> {
         written
     }
 
+    /// Copies nonzero bytes starting at `index` into `dst` in a single SWAR pass, stopping at the
+    /// first `0x00` byte, the end of `dst`, or the end of the source. Returns `(copied, found_zero)`.
+    #[cfg(feature = "stream-fast")]
+    pub(crate) fn copy_nonzero_run(&self, mut index: usize, dst: &mut [u8]) -> (usize, bool) {
+        let mut written = 0;
+        while written < dst.len() {
+            let part = self.run_at(index);
+            if part.is_empty() {
+                return (written, false);
+            }
+            let out = dst.get_mut(written..).unwrap_or_default();
+            let (copied, zero) = copy_until_zero(part, out);
+            written += copied;
+            if zero {
+                return (written, true);
+            }
+            index += copied;
+        }
+        (written, false)
+    }
+
     /// From `index`, the number of nonzero bytes (at most `max`) and whether a zero follows them.
     #[cfg(feature = "stream-fast")]
     pub(crate) fn nonzero_run(&self, mut index: usize, max: usize) -> (usize, bool) {
@@ -123,4 +144,45 @@ impl<'a> FrameSource<'a> {
             None
         }
     }
+}
+
+/// Single-pass SWAR copy-until-zero: reads each native word once, checks for any `0x00` byte,
+/// and copies non-zero words directly to `dst`.
+#[cfg(feature = "stream-fast")]
+#[inline]
+fn copy_until_zero(src: &[u8], dst: &mut [u8]) -> (usize, bool) {
+    const W: usize = core::mem::size_of::<usize>();
+    const LO: usize = usize::from_ne_bytes([0x01; W]);
+    const HI: usize = usize::from_ne_bytes([0x80; W]);
+
+    let limit = src.len().min(dst.len());
+    let (Some(s), Some(d)) = (src.get(..limit), dst.get_mut(..limit)) else {
+        return (0, false);
+    };
+    let (src_chunks, src_tail) = s.as_chunks::<W>();
+    let (dst_chunks, dst_tail) = d.as_chunks_mut::<W>();
+    let mut copied = 0;
+    for (&chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let word = usize::from_ne_bytes(chunk);
+        if (word.wrapping_sub(LO) & !word & HI) != 0 {
+            for (&b, slot) in chunk.iter().zip(out.iter_mut()) {
+                if b == 0 {
+                    return (copied, true);
+                }
+                *slot = b;
+                copied += 1;
+            }
+            return (copied, true);
+        }
+        *out = chunk;
+        copied += W;
+    }
+    for (&b, slot) in src_tail.iter().zip(dst_tail.iter_mut()) {
+        if b == 0 {
+            return (copied, true);
+        }
+        *slot = b;
+        copied += 1;
+    }
+    (copied, false)
 }

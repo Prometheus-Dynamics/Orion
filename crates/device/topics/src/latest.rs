@@ -210,18 +210,16 @@ impl<const SLOTS: usize, const MAX: usize> LatestQueue<SLOTS, MAX> {
         let mut match_idx: Option<usize> = None;
         let mut free_idx: Option<usize> = None;
         let mut oldest_idx: Option<usize> = None;
+        let mut oldest_order = 0_u32;
         for (idx, slot) in self.slots.iter().enumerate() {
             if slot.occupied {
                 if slot.topic == topic && slot.field == field {
                     match_idx = Some(idx);
                     break;
                 }
-                if oldest_idx.is_none_or(|best| {
-                    self.slots
-                        .get(best)
-                        .is_some_and(|b| older(slot.order, b.order))
-                }) {
+                if oldest_idx.is_none() || older(slot.order, oldest_order) {
                     oldest_idx = Some(idx);
+                    oldest_order = slot.order;
                 }
             } else if free_idx.is_none() {
                 free_idx = Some(idx);
@@ -298,13 +296,15 @@ impl<const SLOTS: usize, const MAX: usize> LatestQueue<SLOTS, MAX> {
             return Err(SendError::TooLarge);
         }
         if link.is_free() && topics.is_open(topic) {
-            // Drop any stale queued sample for the same `(topic, field)`.
-            for slot in &mut self.slots {
-                if slot.occupied && slot.topic == topic && slot.field == field {
-                    slot.occupied = false;
-                    self.len = self.len.saturating_sub(1);
-                    self.stats.coalesced = self.stats.coalesced.wrapping_add(1);
-                    break;
+            // Drop any stale queued sample for the same `(topic, field)` when non-empty.
+            if self.len > 0 {
+                for slot in &mut self.slots {
+                    if slot.occupied && slot.topic == topic && slot.field == field {
+                        slot.occupied = false;
+                        self.len = self.len.saturating_sub(1);
+                        self.stats.coalesced = self.stats.coalesced.wrapping_add(1);
+                        break;
+                    }
                 }
             }
             match topics.publish_parts_flagged(link, topic, field, time_ns, flags, &[payload]) {
@@ -362,6 +362,7 @@ impl<const SLOTS: usize, const MAX: usize> LatestQueue<SLOTS, MAX> {
             return Ok(false);
         }
         let mut pick: Option<usize> = None;
+        let mut pick_order = 0_u32;
         for idx in 0..SLOTS {
             let Some(slot) = self.slots.get_mut(idx) else {
                 break;
@@ -377,11 +378,9 @@ impl<const SLOTS: usize, const MAX: usize> LatestQueue<SLOTS, MAX> {
                         continue;
                     }
                     let order = slot.order;
-                    let is_older = pick.is_none_or(|best| {
-                        self.slots.get(best).is_some_and(|b| older(order, b.order))
-                    });
-                    if is_older {
+                    if pick.is_none() || older(order, pick_order) {
                         pick = Some(idx);
+                        pick_order = order;
                     }
                 }
                 Some(TopicState::Refused { .. }) | None => {

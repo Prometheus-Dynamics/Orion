@@ -417,10 +417,7 @@ impl<const N: usize> Topics<N> {
                 .finish()?;
             let start = head + len_len;
             if start != at {
-                for i in 0..len {
-                    let byte = *out.get(at + i)?;
-                    *out.get_mut(start + i)? = byte;
-                }
+                out.copy_within(at..at + len, start);
             }
             Some(start + len)
         })

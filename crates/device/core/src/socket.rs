@@ -87,6 +87,9 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
             expected: 0,
             rx: [0; RX],
             rx_len: 0,
+            #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+            link: Link::new_socket(config, RX),
+            #[cfg(not(any(feature = "embedded-io", feature = "embedded-io-async")))]
             link: Link::new(config, RX),
         }
     }
@@ -240,6 +243,8 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
     }
 
     /// Returns the next uncopied destination slice inside this device for direct socket reads.
+    /// In steady state (`expected == 0 && prefix_len == 0`) this returns the remaining `self.rx`
+    /// buffer so `[u32 LE len][frame]` (or a burst of frames) arrives in a single `read()`.
     #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
     pub(crate) fn next_rx_target(&mut self) -> Result<RxTarget<'_>, SocketError> {
         if let Preamble::Failed(error) = self.preamble {
@@ -248,17 +253,22 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
         if matches!(self.preamble, Preamble::Pending { .. }) {
             return Ok(RxTarget::Preamble);
         }
-        if self.prefix_len < LENGTH_LEN {
+        if self.expected > 0 {
+            return Ok(RxTarget::Body(
+                self.rx
+                    .get_mut(self.rx_len..self.expected)
+                    .unwrap_or_default(),
+            ));
+        }
+        if self.prefix_len > 0 {
             return Ok(RxTarget::Prefix(
                 self.prefix
                     .get_mut(self.prefix_len..LENGTH_LEN)
                     .unwrap_or_default(),
             ));
         }
-        Ok(RxTarget::Body(
-            self.rx
-                .get_mut(self.rx_len..self.expected)
-                .unwrap_or_default(),
+        Ok(RxTarget::Bulk(
+            self.rx.get_mut(self.rx_len..).unwrap_or_default(),
         ))
     }
 
@@ -303,7 +313,7 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
         &mut self,
         n: usize,
         up: &mut impl FnMut(&mut Link<TX>, &FrameView<'_>),
-    ) -> RxOutcome {
+    ) -> RxCounts {
         self.rx_len += n;
         if self.rx_len == self.expected {
             let len = self.expected;
@@ -316,11 +326,73 @@ impl<const RX: usize, const TX: usize> SocketDevice<RX, TX> {
                 if !self.link.handle(&frame) {
                     up(&mut self.link, &frame);
                 }
-                return RxOutcome::Frame;
+                return RxCounts { frames: 1, bad: 0 };
             }
-            return RxOutcome::BadFrame;
+            return RxCounts { frames: 0, bad: 1 };
         }
-        RxOutcome::Pending
+        RxCounts::default()
+    }
+
+    /// Parses all complete `[u32 LE len][frame]` packets from `self.rx[..self.rx_len + n]`
+    /// in place with zero copy, dispatching non-session frames to `up`.
+    #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
+    pub(crate) fn finish_rx_bulk(
+        &mut self,
+        n: usize,
+        up: &mut impl FnMut(&mut Link<TX>, &FrameView<'_>),
+    ) -> Result<RxCounts, SocketError> {
+        self.rx_len += n;
+        let mut pos = 0;
+        let mut counts = RxCounts::default();
+        while self.rx_len - pos >= LENGTH_LEN {
+            let Some(prefix) = self.rx.get(pos..pos + LENGTH_LEN) else {
+                break;
+            };
+            let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+            if len > RX {
+                let error = SocketError::TooLarge { len, max: RX };
+                self.preamble = Preamble::Failed(error);
+                return Err(error);
+            }
+            if len == 0 {
+                pos += LENGTH_LEN;
+                continue;
+            }
+            let frame_end = pos + LENGTH_LEN + len;
+            if frame_end <= self.rx_len {
+                if let Some(raw) = self.rx.get(pos + LENGTH_LEN..frame_end)
+                    && let Ok(frame) = frame::decode(raw)
+                {
+                    if !self.link.handle(&frame) {
+                        up(&mut self.link, &frame);
+                    }
+                    counts.frames = counts.frames.wrapping_add(1);
+                } else {
+                    counts.bad = counts.bad.wrapping_add(1);
+                }
+                pos = frame_end;
+                continue;
+            }
+            if LENGTH_LEN + len > RX {
+                // Rare frame within 3 bytes of exact RX capacity: move already-read body bytes
+                // to index 0 and complete with a targeted `RxTarget::Body` read.
+                let body_start = pos + LENGTH_LEN;
+                let have = self.rx_len - body_start;
+                self.rx.copy_within(body_start..self.rx_len, 0);
+                self.prefix_len = LENGTH_LEN;
+                self.expected = len;
+                self.rx_len = have;
+                return Ok(counts);
+            }
+            break;
+        }
+        if pos == self.rx_len {
+            self.rx_len = 0;
+        } else if pos > 0 {
+            self.rx.copy_within(pos..self.rx_len, 0);
+            self.rx_len -= pos;
+        }
+        Ok(counts)
     }
 
     /// Returns the direct preamble slice still to send, or whether frames may now be sent.
@@ -348,13 +420,14 @@ pub(crate) enum RxTarget<'a> {
     Preamble,
     Prefix(&'a mut [u8]),
     Body(&'a mut [u8]),
+    Bulk(&'a mut [u8]),
 }
 
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]
-pub(crate) enum RxOutcome {
-    Pending,
-    Frame,
-    BadFrame,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RxCounts {
+    pub(crate) frames: u32,
+    pub(crate) bad: u32,
 }
 
 #[cfg(any(feature = "embedded-io", feature = "embedded-io-async"))]

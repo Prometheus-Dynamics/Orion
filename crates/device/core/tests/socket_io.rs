@@ -60,6 +60,8 @@ struct MockSocket {
     #[cfg(feature = "embedded-io")]
     closed: bool,
     flushes: usize,
+    read_calls: usize,
+    write_calls: usize,
     max_read: Option<usize>,
 }
 
@@ -93,6 +95,7 @@ mod blocking_tests {
 
     impl Read for MockSocket {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            self.read_calls += 1;
             if self.rx.is_empty() {
                 return Ok(0);
             }
@@ -111,6 +114,7 @@ mod blocking_tests {
 
     impl Write for MockSocket {
         fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            self.write_calls += 1;
             self.tx.extend_from_slice(buf);
             Ok(buf.len())
         }
@@ -538,6 +542,85 @@ mod blocking_tests {
             replies.iter().map(|(_, p)| p[0]).collect::<Vec<_>>(),
             vec![1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn socket_port_single_write_single_read_and_exact_capacity_boundary() {
+        let mut port = SocketPort::<MockSocket, 64, 64>::client(MockSocket::default(), "edge");
+        port.poll_and_write(0, |_, _| {}).expect("preamble");
+        port.socket_mut().take_tx();
+        port.socket_mut().push_rx(&[0x00]);
+        port.socket_mut().push_rx(&welcome_bytes(1));
+        port.pump_until_idle(|_, _| {}).expect("handshake");
+        port.poll_and_write(1, |_, _| {}).expect("ping");
+        port.socket_mut().take_tx();
+
+        // 1. Normal frame TX fits with 4-byte prefix inside TX=64: must issue 1 write().
+        port.socket_mut().write_calls = 0;
+        port.link()
+            .send_with(kind::TOPIC_SAMPLE, |out| {
+                out[..20].fill(0x5A);
+                Some(20)
+            })
+            .expect("stage normal");
+        port.pump_write().expect("write normal");
+        assert_eq!(
+            port.socket_mut().write_calls,
+            1,
+            "length prefix + frame must coalesce into 1 write()"
+        );
+        let sent = parse_all(&port.socket_mut().take_tx(), 64);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, vec![0x5A; 20]);
+
+        // 2. Two small back-to-back RX frames fit inside RX=64: must complete in 1 read().
+        let mut two = Vec::new();
+        for tag in [0xA1_u8, 0xB2] {
+            let mut raw = [0_u8; 32];
+            let n = orion_wire::frame::encode(
+                orion_wire::FrameHeader::new(kind::TOPIC_SAMPLE, u16::from(tag)),
+                &[tag; 6],
+                &mut raw,
+            )
+            .expect("encode");
+            two.extend_from_slice(&(n as u32).to_le_bytes());
+            two.extend_from_slice(&raw[..n]);
+        }
+        assert!(two.len() <= 64);
+        port.socket_mut().read_calls = 0;
+        port.socket_mut().push_rx(&two);
+        let mut seen = Vec::new();
+        port.pump_read(|_, frame| seen.push(frame.payload().to_vec()))
+            .expect("bulk rx");
+        assert_eq!(
+            port.socket_mut().read_calls,
+            1,
+            "two frames fitting in RX must decode in 1 read()"
+        );
+        assert_eq!(seen, vec![vec![0xA1; 6], vec![0xB2; 6]]);
+
+        // 3. Exact-capacity boundary: frame length == 64 (RX=64, TX=64, > cap - 4).
+        let max_payload = orion_wire::frame::payload_area(&mut [0_u8; 64]).len();
+        let full_payload: Vec<u8> = (0..max_payload)
+            .map(|i| (i as u8).wrapping_mul(7))
+            .collect();
+        port.link()
+            .send_with(kind::TOPIC_SAMPLE, |out| {
+                out[..max_payload].copy_from_slice(&full_payload);
+                Some(max_payload)
+            })
+            .expect("stage exact 64B");
+        port.pump_write().expect("write exact 64B");
+        let tx_wire = port.socket_mut().take_tx();
+        assert_eq!(tx_wire.len(), 4 + 64);
+        assert_eq!(parse_all(&tx_wire, 64)[0].1, full_payload);
+
+        // Feed the exact 64-byte frame back into RX=64 (exercises bulk -> exact-body fallback).
+        port.socket_mut().push_rx(&tx_wire);
+        let mut rx_full = Vec::new();
+        port.pump_read(|_, frame| rx_full.push(frame.payload().to_vec()))
+            .expect("rx exact 64B");
+        assert_eq!(rx_full, vec![full_payload]);
     }
 }
 

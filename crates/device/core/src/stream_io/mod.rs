@@ -21,7 +21,7 @@ pub use blocking::StreamPort;
 /// Default stack chunk size (bytes) for bulk RX reads on [`StreamPort`] / [`AsyncStreamPort`].
 pub(super) const DEFAULT_RX_BUF: usize = 256;
 /// Longest COBS run: 254 non-zero data bytes behind a `0xFF` code byte.
-const MAX_RUN: usize = 254;
+pub(super) const MAX_RUN: usize = 254;
 /// Stack staging buffer for coalescing COBS TX writes (4 × 64-byte USB-FS packets).
 pub(super) const COALESCE_BUF: usize = 256;
 /// Maximum RX iterations per `pump_until_idle` call so a peer flood cannot starve the main loop.
@@ -51,7 +51,7 @@ impl<E: fmt::Debug + fmt::Display> core::error::Error for StreamIoError<E> {}
 /// Word-at-a-time SWAR zero-byte search (4 bytes/iter on 32-bit MCUs, 8 bytes/iter on 64-bit
 /// hosts), zero `unsafe`, zero extra RAM.
 #[inline]
-fn find_zero(bytes: &[u8]) -> Option<usize> {
+pub(super) fn find_zero(bytes: &[u8]) -> Option<usize> {
     const W: usize = core::mem::size_of::<usize>();
     const LO: usize = usize::from_ne_bytes([0x01; W]);
     const HI: usize = usize::from_ne_bytes([0x80; W]);
@@ -86,44 +86,42 @@ fn find_zero(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Yields `(code_byte, non_zero_data_slice)` COBS blocks directly referencing `bytes`.
-pub(super) struct CobsBlocks<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    done: bool,
-}
+/// Single-pass SWAR copy-until-zero: reads each native word once, checks for any `0x00` byte,
+/// and copies non-zero words directly into `dst`. Returns `(copied, found_zero)`.
+#[inline]
+pub(super) fn copy_until_zero(src: &[u8], dst: &mut [u8]) -> (usize, bool) {
+    const W: usize = core::mem::size_of::<usize>();
+    const LO: usize = usize::from_ne_bytes([0x01; W]);
+    const HI: usize = usize::from_ne_bytes([0x80; W]);
 
-impl<'a> CobsBlocks<'a> {
-    pub(super) const fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            pos: 0,
-            done: false,
-        }
-    }
-}
-
-impl<'a> Iterator for CobsBlocks<'a> {
-    type Item = (u8, &'a [u8]);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let rem = self.bytes.get(self.pos..).unwrap_or_default();
-        let limit = rem.len().min(MAX_RUN);
-        let window = rem.get(..limit).unwrap_or_default();
-        if let Some(run) = find_zero(window) {
-            let data = window.get(..run).unwrap_or_default();
-            self.pos += run + 1;
-            Some(((run as u8).wrapping_add(1), data))
-        } else {
-            self.pos += limit;
-            if limit < MAX_RUN || self.pos >= self.bytes.len() {
-                self.done = true;
+    let limit = src.len().min(dst.len());
+    let (Some(s), Some(d)) = (src.get(..limit), dst.get_mut(..limit)) else {
+        return (0, false);
+    };
+    let (src_chunks, src_tail) = s.as_chunks::<W>();
+    let (dst_chunks, dst_tail) = d.as_chunks_mut::<W>();
+    let mut copied = 0;
+    for (&chunk, out) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let word = usize::from_ne_bytes(chunk);
+        if (word.wrapping_sub(LO) & !word & HI) != 0 {
+            for (&b, slot) in chunk.iter().zip(out.iter_mut()) {
+                if b == 0 {
+                    return (copied, true);
+                }
+                *slot = b;
+                copied += 1;
             }
-            Some(((limit as u8).wrapping_add(1), window))
+            return (copied, true);
         }
+        *out = chunk;
+        copied += W;
     }
+    for (&b, slot) in src_tail.iter().zip(dst_tail.iter_mut()) {
+        if b == 0 {
+            return (copied, true);
+        }
+        *slot = b;
+        copied += 1;
+    }
+    (copied, false)
 }

@@ -230,6 +230,51 @@ mod blocking {
             vec![1, 2, 3, 4]
         );
     }
+
+    #[test]
+    fn pump_burst_coalesces_small_frames_across_boundaries() {
+        let mut port =
+            StreamPort::<RecordingPort, 256, 256>::new(RecordingPort::default(), "burst-coal");
+        port.poll_and_write(0, |_, _| {}).expect("hello");
+        port.port_mut().rx.extend(welcome_bytes(1, 512));
+        port.pump_read(|_, _| {}).expect("welcome");
+        port.poll_and_write(1, |_, _| {}).expect("ping");
+        port.port_mut().clear_tx();
+
+        let mut sent = 0_u8;
+        let slice = port
+            .pump_burst_n(16, |link| -> Result<bool, ()> {
+                if sent == 8 {
+                    return Ok(false);
+                }
+                let tag = sent;
+                link.send_with(kind::TOPIC_SAMPLE, |out| {
+                    out[0] = tag;
+                    out[1..20].fill(tag.wrapping_add(0x11));
+                    Some(20)
+                })
+                .expect("stage");
+                sent += 1;
+                Ok(true)
+            })
+            .expect("burst");
+        assert_eq!(slice.bytes, port.port_mut().tx.len());
+        assert!(!slice.more);
+        assert_eq!(port.port_mut().flushes, 1);
+        let writes = port.port_mut().write_sizes.len();
+        assert!(
+            writes <= 3,
+            "8 small frames must coalesce across boundaries into <= 3 writes, got {writes} ({:?})",
+            port.port_mut().write_sizes
+        );
+        let decoded = decode_all_cobs(&port.port_mut().tx);
+        assert_eq!(decoded.len(), 8);
+        for (i, (k, payload)) in decoded.iter().enumerate() {
+            assert_eq!(*k, kind::TOPIC_SAMPLE);
+            assert_eq!(payload.len(), 20);
+            assert_eq!(payload[0], i as u8);
+        }
+    }
 }
 
 #[cfg(feature = "embedded-io-async")]
@@ -319,5 +364,51 @@ mod asynchronous {
         assert!(sizes.iter().all(|&s| s > 1), "got 1-byte write: {sizes:?}");
         assert!(sizes[..sizes.len() - 1].iter().all(|&s| s == 256));
         assert_eq!(decode_all_cobs(&port.port_mut().0.tx)[0].1, payload);
+    }
+
+    #[test]
+    fn async_send_burst_coalesces_small_frames_across_boundaries() {
+        let mut port = AsyncStreamPort::<AsyncRecording, 256, 256>::new(
+            AsyncRecording(RecordingPort::default()),
+            "async-burst-coal",
+        );
+        block_on(port.poll_and_flush(0, |_, _| {})).expect("hello");
+        port.port_mut().0.rx.extend(welcome_bytes(1, 512));
+        block_on(port.read_once(|_, _| {})).expect("welcome");
+        block_on(port.poll_and_flush(1, |_, _| {})).expect("ping");
+        port.port_mut().0.clear_tx();
+
+        let mut sent = 0_u8;
+        let slice = block_on(port.send_burst_n(16, |link| -> Result<bool, ()> {
+            if sent == 8 {
+                return Ok(false);
+            }
+            let tag = sent;
+            link.send_with(kind::TOPIC_SAMPLE, |out| {
+                out[0] = tag;
+                out[1..20].fill(tag.wrapping_add(0x21));
+                Some(20)
+            })
+            .expect("stage");
+            sent += 1;
+            Ok(true)
+        }))
+        .expect("async burst");
+        assert_eq!(slice.bytes, port.port_mut().0.tx.len());
+        assert!(!slice.more);
+        assert_eq!(port.port_mut().0.flushes, 1);
+        let writes = port.port_mut().0.write_sizes.len();
+        assert!(
+            writes <= 3,
+            "8 small frames must coalesce into <= 3 async writes, got {writes} ({:?})",
+            port.port_mut().0.write_sizes
+        );
+        let decoded = decode_all_cobs(&port.port_mut().0.tx);
+        assert_eq!(decoded.len(), 8);
+        for (i, (k, payload)) in decoded.iter().enumerate() {
+            assert_eq!(*k, kind::TOPIC_SAMPLE);
+            assert_eq!(payload.len(), 20);
+            assert_eq!(payload[0], i as u8);
+        }
     }
 }

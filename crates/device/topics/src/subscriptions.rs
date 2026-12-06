@@ -177,6 +177,7 @@ pub struct Subscriptions<const N: usize> {
     specs: &'static [SubscribeSpec],
     subscribed: Requests<N>,
     slots: [Option<Slot>; N],
+    last_topic: usize,
 }
 
 impl<const N: usize> Subscriptions<N> {
@@ -193,6 +194,7 @@ impl<const N: usize> Subscriptions<N> {
             specs,
             subscribed: Requests::new(),
             slots: [None; N],
+            last_topic: 0,
         }
     }
 
@@ -310,10 +312,22 @@ impl<const N: usize> Subscriptions<N> {
                 else {
                     return SubscriptionHeard::Other;
                 };
+                if let Some(Some(existing)) = self.slots.get(self.last_topic)
+                    && existing.handle == handle
+                {
+                    return SubscriptionHeard::Sample(Sample {
+                        topic: self.last_topic,
+                        field,
+                        time_ns,
+                        flags: SampleFlags(flags),
+                        payload,
+                    });
+                }
                 for (topic, slot) in self.slots.iter().enumerate() {
                     if let Some(existing) = slot
                         && existing.handle == handle
                     {
+                        self.last_topic = topic;
                         return SubscriptionHeard::Sample(Sample {
                             topic,
                             field,
