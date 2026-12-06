@@ -8,6 +8,10 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[lib]
+# No unit tests in the library: integration tests live in tests/all.rs.
+test = false
+
 [dependencies]
 orion-link-serial = { path = "../link-serial" }
 orion-msg-session = { path = "../../core/msg-session" }

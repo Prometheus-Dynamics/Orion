@@ -594,10 +594,11 @@ if git rev-parse --git-dir > /dev/null 2>&1; then
   tree_stamp="$stamps/tree-$checked_tree"
 fi
 
-# The code passed before: only what reads the notes runs, and the tree is stamped. Not a pass
-# 3 days old or more: what the machine has (its compilers, the programs tests run) is no part
-# of a code key. The gate then runs, and each lane's keys, which hold those, say what to redo.
-if [ -z "$part" ] && [ -n "$checked_tree" ] && [ -n "$(find "$code_stamp" -mmin -4320 2> /dev/null)" ]; then
+# The code passed the full gate before: only what reads the notes runs, and the tree is stamped.
+# Not a pass 3 days old or more, not a `narrow.sh` stamp, and not when `GATE_LANE_REUSE=0`.
+if [ -z "$part" ] && [ "${GATE_LANE_REUSE:-1}" != 0 ] && [ -n "$checked_tree" ] \
+  && [ -n "$(find "$code_stamp" -mmin -4320 2> /dev/null)" ] \
+  && ! grep -q '^Gate-Lanes: narrow=' "$code_stamp"; then
   if [ -e "$tree_stamp" ]; then
     echo "this tree passed before: nothing changed, nothing to run"
   else
