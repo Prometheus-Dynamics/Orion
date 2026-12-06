@@ -86,6 +86,8 @@ mod ota_ports;
 mod socket;
 #[path = "socket_actions.rs"]
 mod socket_actions;
+#[path = "stepped_clock.rs"]
+mod stepped_clock;
 #[path = "stream_burst.rs"]
 mod stream_burst;
 #[path = "stream_pubsub.rs"]

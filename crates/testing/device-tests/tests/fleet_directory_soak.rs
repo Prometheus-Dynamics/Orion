@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{JoinHandle, spawn};
@@ -24,16 +24,21 @@ use orion_device_actions::{
 };
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
 use orion_device_topics::{
-    CAP_CAMERA, CAP_CLOCKSYNC, CAP_DISPLAY, CAP_HEALTH, CAP_OTA, CAP_PARAMS, CAP_TOUCH, CAP_VISION,
-    ClockConfig, ClockSync, Field, FieldType, FleetDirectory, FleetDirectoryConfig, FleetEvent,
-    FleetNodeState, FrameStreamRx, FrameStreamTx, FrameStreamTxStats, HEALTH_FLAG_CLOCK_LOCKED,
-    HEALTH_FLAG_STREAMING, HealthBeacon, HealthReportConfig, HealthReporter,
-    IdentityAnnounceConfig, IdentityAnnouncer, MediaFrameHeader, MediaRxEvent, MediaRxStats,
-    NodeDescriptor, PARAM_ACK_LEN, ParamAck, ParamSetWriter, ParamSpec, ParamStatus, ParamTable,
-    SubscribeSpec, SubscriptionHeard, Subscriptions, TopicSpec, Topics, chip_arch, health_reset,
+    CAP_CAMERA, CAP_DISPLAY, CAP_PARAMS, CAP_VISION, ClockSync, Field, FieldType, FleetDirectory,
+    FleetDirectoryConfig, FleetEvent, FleetNodeState, FrameStreamRx, FrameStreamTx,
+    FrameStreamTxStats, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_STREAMING, HealthBeacon,
+    HealthReportConfig, HealthReporter, IdentityAnnounceConfig, IdentityAnnouncer,
+    MediaFrameHeader, MediaRxEvent, MediaRxStats, NodeDescriptor, PARAM_ACK_LEN, ParamAck,
+    ParamSetWriter, ParamSpec, ParamStatus, ParamTable, SubscribeSpec, SubscriptionHeard,
+    Subscriptions, TopicSpec, Topics, health_reset,
 };
 use orion_stubs::Board;
 
+use crate::common::clock::{
+    ClockHandle, SteppedClock, UsableTimer, btc4_delta_len as delta_len,
+    btc4_payload_byte as payload_byte, btc4_verify_payload, fleet_descriptor,
+    soak_clock_cfg as clock_cfg, swap_symlink,
+};
 use crate::common::{
     Logic, PollPty, PollTcp, call_action_bytes, dir, pty, settings, summarize_latencies, until,
 };
@@ -89,69 +94,11 @@ fn serial_for(bid: usize) -> [u8; 6] {
 }
 
 fn descriptor_for(bid: usize, fw_ver: u32, hash: u32) -> NodeDescriptor {
-    let base = CAP_OTA | CAP_PARAMS | CAP_CLOCKSYNC | CAP_HEALTH;
-    let (arch, caps) = match bid {
-        0 => (chip_arch::RV32IMAFC, base | CAP_CAMERA),
-        1 => (chip_arch::XTENSA_LX7, base | CAP_DISPLAY | CAP_TOUCH),
-        2 => (chip_arch::RV32IMAC, base | CAP_VISION),
-        3 => (chip_arch::RV32IMC, base | CAP_DISPLAY),
-        _ => (chip_arch::RV32IMAC, base | CAP_VISION | CAP_TOUCH),
-    };
-    let d = NodeDescriptor::from_serial(FAMILY_CODE, arch, &serial_for(bid))
-        .expect("serial")
-        .with_firmware(fw_ver, hash)
-        .with_caps(caps);
-    if bid == 0 {
-        d.with_stream(320, 240, *b"BTC4")
-    } else {
-        d
-    }
-}
-
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
-
-fn delta_len(fid: u32) -> usize {
-    4_096 + ((fid as usize % 3) * 512)
-}
-
-fn payload_byte(fid: u32, kf_id: u32, is_kf: bool, off: usize) -> u8 {
-    let seed = fid
-        .wrapping_mul(31)
-        .wrapping_add(kf_id.wrapping_mul(17))
-        .wrapping_add(if is_kf { 0xA5 } else { 0x3C });
-    (off as u8).wrapping_mul(13).wrapping_add(seed as u8)
+    fleet_descriptor(FAMILY_CODE, bid, &serial_for(bid), fw_ver, hash, CAP_PARAMS)
 }
 
 fn verify_payload(h: &MediaFrameHeader, payload: &[u8]) -> bool {
-    let want = if h.is_keyframe() {
-        KEYFRAME_BYTES
-    } else {
-        delta_len(h.frame_id)
-    };
-    h.width == 320
-        && h.height == 240
-        && h.fourcc == *b"BTC4"
-        && payload.len() == want
-        && payload
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| b == payload_byte(h.frame_id, h.keyframe_id, h.is_keyframe(), i))
-}
-
-fn swap_symlink(link: &Path, target: &Path) {
-    let tmp = link.with_extension("new");
-    let _ = std::fs::remove_file(&tmp);
-    symlink(target, &tmp).expect("tmp symlink");
-    std::fs::rename(&tmp, link).expect("atomic symlink swap");
+    btc4_verify_payload(h, payload, KEYFRAME_BYTES)
 }
 
 struct ProdReport {
@@ -163,11 +110,14 @@ struct ProdReport {
 
 fn spawn_producer(
     addr: SocketAddr,
+    clk_h: ClockHandle,
+    cnt: Arc<DirCounters>,
     ready: Arc<AtomicBool>,
     stream_on: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<ProdReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             BOARD_NAMES[0],
@@ -189,12 +139,13 @@ fn spawn_producer(
         let mut acks: VecDeque<(u64, ParamAck)> = VecDeque::new();
 
         let boot = Instant::now();
+        let boot_ms = clk.now_ms();
         let local_ns = || 120_000_000_000_u64 + boot.elapsed().as_nanos() as u64;
         let (mut next_fid, mut last_kf, mut since_kf) = (1_u32, 1_u32, 0_u32);
-        let (mut t0, mut max_err) = (None::<Instant>, 0_u64);
+        let (mut t0_us, mut max_err) = (None::<u64>, 0_u64);
 
         while !stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
@@ -218,8 +169,8 @@ fn spawn_producer(
 
             let live = stream_on.load(Ordering::Acquire);
             if live {
-                let start_t = *t0.get_or_insert_with(Instant::now);
-                if start_t.elapsed().as_micros() as u64 >= u64::from(next_fid - 1) * 16_666 {
+                let start_us = *t0_us.get_or_insert_with(|| clk.now_us());
+                if clk.now_us().saturating_sub(start_us) >= u64::from(next_fid - 1) * 16_666 {
                     let fid = next_fid;
                     let is_kf = fid == 1 || since_kf >= params.get_u32(0).unwrap_or(25).max(1);
                     if is_kf {
@@ -253,6 +204,7 @@ fn spawn_producer(
             let fns = clock.to_host_ns(local_ns());
             let drops = port.stats().busy_drops;
             let locked = clock.is_locked();
+            let uptime_ms = now_ms.wrapping_sub(boot_ms);
             let _ = port.pump_burst_n(10, |link| -> Result<bool, ()> {
                 pacer.schedule_one(link, |lane, link| match lane {
                     Lane::Urgent => {
@@ -273,7 +225,7 @@ fn spawn_producer(
                         }
                         Ok(health
                             .poll(&mut topics, link, (1, 1), now_ms, fns, || HealthBeacon {
-                                uptime_ms: now_ms,
+                                uptime_ms,
                                 reset_reason: health_reset::POWER_ON,
                                 boot_count: 1,
                                 free_ram_kb: 320,
@@ -289,6 +241,9 @@ fn spawn_producer(
                     Lane::Bulk => Ok(stream.poll(&mut topics, link, 0, 0).unwrap_or(false)),
                 })
             });
+            cnt.prod_sent
+                .store(stream.stats().frames_sent, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -315,10 +270,13 @@ fn spawn_subscriber(
     bid: usize,
     master: File,
     symlink_path: PathBuf,
+    clk_h: ClockHandle,
+    cnt: Arc<DirCounters>,
     upgrade_v2: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<SubReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[bid],
@@ -338,18 +296,19 @@ fn spawn_subscriber(
         let mut pacer = TxPacer::new(4);
 
         let mut boot = Instant::now();
+        let mut boot_ms = clk.now_ms();
         let skew_ns = ((bid as u64) + 1) * 150_000_000_000;
         let (mut fw_ver, mut boot_count, mut reset_reason) = (1_u32, 1_u16, health_reset::POWER_ON);
         let (mut corrupt, mut max_err) = (0_u32, 0_u64);
         let mut lat_us = Vec::with_capacity(256);
 
         while !stop.load(Ordering::Relaxed) {
-            // Simulated in-place OTA upgrade + reboot + PTY symlink re-enumeration!
             if fw_ver == 1 && upgrade_v2.load(Ordering::Acquire) {
                 fw_ver = 2;
                 boot_count = 2;
                 reset_reason = health_reset::OTA;
                 boot = Instant::now();
+                boot_ms = clk.now_ms();
                 let (new_master, new_slave) = pty();
                 swap_symlink(&symlink_path, &new_slave);
                 port.replace_port(PollPty::new(new_master));
@@ -357,7 +316,7 @@ fn spawn_subscriber(
                 health.trigger_now();
             }
 
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = skew_ns + boot.elapsed().as_nanos() as u64;
             stream.sync_session(port.link().session());
 
@@ -389,6 +348,7 @@ fn spawn_subscriber(
             let fns = clock.to_host_ns(skew_ns + boot.elapsed().as_nanos() as u64);
             let drops = port.stats().busy_drops;
             let locked = clock.is_locked();
+            let uptime_ms = now_ms.wrapping_sub(boot_ms);
             let _ = port.pump_burst_n(6, |link| -> Result<bool, ()> {
                 pacer.schedule_one(link, |lane, link| match lane {
                     Lane::Urgent => {
@@ -400,7 +360,7 @@ fn spawn_subscriber(
                         }
                         Ok(health
                             .poll(&mut topics, link, (0, 1), now_ms, fns, || HealthBeacon {
-                                uptime_ms: now_ms,
+                                uptime_ms,
                                 reset_reason,
                                 boot_count,
                                 free_ram_kb: 240,
@@ -415,6 +375,9 @@ fn spawn_subscriber(
                     _ => Ok(false),
                 })
             });
+            cnt.sub_rx[bid - 1].store(stream.stats().frames_delivered, Ordering::Release);
+            cnt.sub_kf[bid - 1].store(stream.stats().keyframes_delivered, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -444,16 +407,21 @@ struct DirCounters {
     display_caps: AtomicU32,
     vision_caps: AtomicU32,
     malformed: AtomicU32,
+    prod_sent: AtomicU32,
+    sub_rx: [AtomicU32; SUBS],
+    sub_kf: [AtomicU32; SUBS],
 }
 
 type DirSnapshot = (Vec<(usize, u32, FleetNodeState)>, u32);
 
 fn spawn_directory_host(
     sock: PathBuf,
+    clk_h: ClockHandle,
     cnt: Arc<DirCounters>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<DirSnapshot> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let host = Orion::connect(&Address::Local(sock), "fleet-dir").expect("dir connect");
         let mut readers: Vec<_> = (0..BOARDS)
             .map(|b| host.subscribe(&format!("node.{b}.ctrl")).expect("sub ctrl"))
@@ -464,38 +432,28 @@ fn spawn_directory_host(
             evict_dead_ms: 1_200,
         });
         let mut topic_to_slot: [Option<usize>; BOARDS] = [None; BOARDS];
-        let started = Instant::now();
 
-        let record_event = |ev: FleetEvent, cnt: &DirCounters| match ev {
-            FleetEvent::Joined { .. } => {
-                cnt.joined.fetch_add(1, Ordering::Relaxed);
-            }
-            FleetEvent::VersionChanged { .. } => {
-                cnt.version_changes.fetch_add(1, Ordering::Relaxed);
-            }
-            FleetEvent::Rebooted { .. } => {
-                cnt.reboots.fetch_add(1, Ordering::Relaxed);
-            }
-            FleetEvent::StateChanged {
-                to: FleetNodeState::Stale,
-                ..
-            } => {
-                cnt.stale.fetch_add(1, Ordering::Relaxed);
-            }
-            FleetEvent::StateChanged {
-                to: FleetNodeState::Dead,
-                ..
-            } => {
-                cnt.dead.fetch_add(1, Ordering::Relaxed);
-            }
-            FleetEvent::Removed { .. } => {
-                cnt.evicted.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
+        let record_event = |ev: FleetEvent, cnt: &DirCounters| {
+            let slot = match ev {
+                FleetEvent::Joined { .. } => &cnt.joined,
+                FleetEvent::VersionChanged { .. } => &cnt.version_changes,
+                FleetEvent::Rebooted { .. } => &cnt.reboots,
+                FleetEvent::StateChanged {
+                    to: FleetNodeState::Stale,
+                    ..
+                } => &cnt.stale,
+                FleetEvent::StateChanged {
+                    to: FleetNodeState::Dead,
+                    ..
+                } => &cnt.dead,
+                FleetEvent::Removed { .. } => &cnt.evicted,
+                _ => return,
+            };
+            slot.fetch_add(1, Ordering::Relaxed);
         };
 
         while !stop.load(Ordering::Acquire) {
-            let now_ms = started.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             for (bid, r) in readers.iter_mut().enumerate() {
                 let _ = r.wait(Duration::ZERO);
                 loop {
@@ -554,6 +512,7 @@ fn spawn_directory_host(
                 .store(dir.count_with_cap(CAP_DISPLAY) as u32, Ordering::Release);
             cnt.vision_caps
                 .store(dir.count_with_cap(CAP_VISION) as u32, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -585,20 +544,28 @@ fn run_directory_soak(print_report: bool) {
     let (tcp_addr, sock) = (board.network(), board.socket().to_owned());
     let logic = Logic::start(settings(scratch.path()));
 
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
     let cnt = Arc::new(DirCounters::default());
     let dir_stop = Arc::new(AtomicBool::new(false));
-    let dir_h = spawn_directory_host(sock.clone(), Arc::clone(&cnt), Arc::clone(&dir_stop));
-
-    let prod_ready = Arc::new(AtomicBool::new(false));
-    let stream_on = Arc::new(AtomicBool::new(false));
-    let prod_stop = Arc::new(AtomicBool::new(false));
+    let dir_h = spawn_directory_host(
+        sock.clone(),
+        sim_clk.handle(),
+        Arc::clone(&cnt),
+        Arc::clone(&dir_stop),
+    );
+    let (prod_ready, stream_on, prod_stop) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
     let prod_h = spawn_producer(
         tcp_addr,
+        sim_clk.handle(),
+        Arc::clone(&cnt),
         Arc::clone(&prod_ready),
         Arc::clone(&stream_on),
         Arc::clone(&prod_stop),
     );
-
     let sub_stops: Vec<_> = (0..SUBS)
         .map(|_| Arc::new(AtomicBool::new(false)))
         .collect();
@@ -613,6 +580,8 @@ fn run_directory_soak(print_report: bool) {
         1,
         m1,
         links[0].clone(),
+        sim_clk.handle(),
+        Arc::clone(&cnt),
         Arc::clone(&sub_upgrades[0]),
         Arc::clone(&sub_stops[0]),
     );
@@ -620,6 +589,8 @@ fn run_directory_soak(print_report: bool) {
         2,
         m2,
         links[1].clone(),
+        sim_clk.handle(),
+        Arc::clone(&cnt),
         Arc::clone(&sub_upgrades[1]),
         Arc::clone(&sub_stops[1]),
     );
@@ -633,15 +604,22 @@ fn run_directory_soak(print_report: bool) {
             .then_some(())
     });
 
-    // Start 60 Hz BTC4 streaming!
+    // Start 60 Hz BTC4 streaming and wait for Wave 1 frames to flow before Wave 2 joins.
     stream_on.store(true, Ordering::Release);
-    std::thread::sleep(Duration::from_millis(250));
+    until("Wave 1 frames flowing", || {
+        (cnt.prod_sent.load(Ordering::Acquire) >= 15
+            && cnt.sub_rx[0].load(Ordering::Acquire) >= 5
+            && cnt.sub_rx[1].load(Ordering::Acquire) >= 5)
+            .then_some(())
+    });
 
     // Wave 2: Boards 3 & 4 join dynamically mid-stream!
     let s3_h = spawn_subscriber(
         3,
         m3,
         links[2].clone(),
+        sim_clk.handle(),
+        Arc::clone(&cnt),
         Arc::clone(&sub_upgrades[2]),
         Arc::clone(&sub_stops[2]),
     );
@@ -649,6 +627,8 @@ fn run_directory_soak(print_report: bool) {
         4,
         m4,
         links[3].clone(),
+        sim_clk.handle(),
+        Arc::clone(&cnt),
         Arc::clone(&sub_upgrades[3]),
         Arc::clone(&sub_stops[3]),
     );
@@ -658,7 +638,14 @@ fn run_directory_soak(print_report: bool) {
             && cnt.joined.load(Ordering::Acquire) == 5)
             .then_some(())
     });
-    std::thread::sleep(Duration::from_millis(450));
+    until("Wave 2 frames delivered to all 4 subs", || {
+        (cnt.prod_sent.load(Ordering::Acquire) >= 60
+            && (0..SUBS).all(|i| {
+                cnt.sub_rx[i].load(Ordering::Acquire) >= 10
+                    && cnt.sub_kf[i].load(Ordering::Acquire) >= 1
+            }))
+        .then_some(())
+    });
 
     // Wave 3: Live ParamTable re-tune on Board 0 + OTA v1->v2 upgrade & PTY swap on Boards 1 & 2!
     let ctl = Orion::connect(&Address::Local(sock), "dir-ctl").expect("ctl");
@@ -715,23 +702,25 @@ fn run_directory_soak(print_report: bool) {
     let r2 = s2_h.join().expect("s2 join");
     let (remaining, final_len) = dir_h.join().expect("dir join");
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
 
     if print_report {
+        let g = |a: &AtomicU32| a.load(Ordering::Relaxed);
         println!("\n=== 5-Board FleetDirectory Dynamic Join / OTA-v2 / Leave Soak ===");
         println!(
             "  Directory: joined={} ver_changes={} reboots={} stale={} dead={} evicted={} final_len={} malformed={}",
-            cnt.joined.load(Ordering::Relaxed),
-            cnt.version_changes.load(Ordering::Relaxed),
-            cnt.reboots.load(Ordering::Relaxed),
-            cnt.stale.load(Ordering::Relaxed),
-            cnt.dead.load(Ordering::Relaxed),
-            cnt.evicted.load(Ordering::Relaxed),
+            g(&cnt.joined),
+            g(&cnt.version_changes),
+            g(&cnt.reboots),
+            g(&cnt.stale),
+            g(&cnt.dead),
+            g(&cnt.evicted),
             final_len,
-            cnt.malformed.load(Ordering::Relaxed),
+            g(&cnt.malformed),
         );
         println!(
             "  Timings: OTA-v2+PTY-swap discovery={ota_discover_ms:.1} ms | leave->evict={evict_ms:.1} ms | teardown={teardown_ms:.1} ms"
@@ -742,7 +731,7 @@ fn run_directory_soak(print_report: bool) {
             prod.tx.keyframes_sent,
             prod.param_rev,
             prod.port.busy_drops,
-            prod.clock_err_us
+            prod.clock_err_us,
         );
         for s in [&r1, &r2, &r3, &r4] {
             let l = summarize_latencies(s.lat_us.clone());
@@ -755,7 +744,7 @@ fn run_directory_soak(print_report: bool) {
                 s.corrupt,
                 s.port.busy_drops,
                 l,
-                s.clock_err_us
+                s.clock_err_us,
             );
         }
     }
@@ -784,7 +773,7 @@ fn run_directory_soak(print_report: bool) {
         assert!(s.clock_err_us < 50_000);
     }
     assert_eq!((r1.fw_ver, r2.fw_ver, r3.fw_ver, r4.fw_ver), (2, 2, 1, 1));
-    assert!(teardown_ms < 2_000.0);
+    td.assert_within("fleet_directory_soak teardown");
 }
 
 #[test]

@@ -8,7 +8,7 @@
 use std::fs::File;
 use std::net::SocketAddr;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, spawn};
@@ -18,17 +18,20 @@ use orion::topics::{Next, SampleTime};
 use orion::{Address, Orion};
 use orion_device_core::{Lane, Link, PortStats, SocketPort, StreamPort, TxPacer};
 use orion_device_topics::{
-    CAP_CAMERA, CAP_CLOCKSYNC, CAP_DISPLAY, CAP_HEALTH, CAP_OTA, CAP_TOUCH, CAP_VISION,
-    ClockConfig, ClockSync, EventBatchReader, EventEmitConfig, EventEmitter, EventEmitterStats,
-    EventRecord, Field, FieldType, FleetDirectory, FleetDirectoryConfig, FleetEvent,
-    FleetNodeState, FrameStreamRx, FrameStreamTx, FrameStreamTxStats, HEALTH_FLAG_CLOCK_LOCKED,
+    ClockSync, EventBatchReader, EventEmitConfig, EventEmitter, EventEmitterStats, EventRecord,
+    Field, FieldType, FleetDirectory, FleetDirectoryConfig, FleetEvent, FleetNodeState,
+    FrameStreamRx, FrameStreamTx, FrameStreamTxStats, HEALTH_FLAG_CLOCK_LOCKED,
     HEALTH_FLAG_STREAMING, HealthBeacon, HealthReportConfig, HealthReporter,
     IdentityAnnounceConfig, IdentityAnnouncer, MediaFrameHeader, MediaRxEvent, MediaRxStats,
-    NodeDescriptor, SubscribeSpec, SubscriptionHeard, Subscriptions, TopicSpec, Topics, chip_arch,
+    NodeDescriptor, SubscribeSpec, SubscriptionHeard, Subscriptions, TopicSpec, Topics,
     event_severity, event_subsystem, health_reset,
 };
 use orion_stubs::Board;
 
+use crate::common::clock::{
+    ClockHandle, SteppedClock, UsableTimer, btc4_payload_byte as payload_byte, btc4_verify_payload,
+    fleet_descriptor, soak_clock_cfg as clock_cfg, swap_symlink,
+};
 use crate::common::{Logic, PollPty, PollTcp, dir, pty, settings, summarize_latencies, until};
 
 const BOARDS: usize = 5;
@@ -73,65 +76,18 @@ fn serial_for(bid: usize) -> [u8; 6] {
 }
 
 fn descriptor_for(bid: usize) -> NodeDescriptor {
-    let base = CAP_OTA | CAP_CLOCKSYNC | CAP_HEALTH;
-    let (arch, caps) = match bid {
-        0 => (chip_arch::RV32IMAFC, base | CAP_CAMERA),
-        1 => (chip_arch::XTENSA_LX7, base | CAP_DISPLAY | CAP_TOUCH),
-        2 => (chip_arch::RV32IMAC, base | CAP_VISION),
-        3 => (chip_arch::RV32IMC, base | CAP_DISPLAY),
-        _ => (chip_arch::RV32IMAC, base | CAP_VISION | CAP_TOUCH),
-    };
-    let d = NodeDescriptor::from_serial(FAMILY_CODE, arch, &serial_for(bid))
-        .expect("serial")
-        .with_firmware(1, 0x3000_0000 + bid as u32)
-        .with_caps(caps);
-    if bid == 0 {
-        d.with_stream(320, 240, *b"BTC4")
-    } else {
-        d
-    }
-}
-
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
-
-fn payload_byte(fid: u32, kf_id: u32, is_kf: bool, off: usize) -> u8 {
-    let seed = fid
-        .wrapping_mul(31)
-        .wrapping_add(kf_id.wrapping_mul(17))
-        .wrapping_add(if is_kf { 0xA5 } else { 0x3C });
-    (off as u8).wrapping_mul(13).wrapping_add(seed as u8)
+    fleet_descriptor(
+        FAMILY_CODE,
+        bid,
+        &serial_for(bid),
+        1,
+        0x3000_0000 + bid as u32,
+        0,
+    )
 }
 
 fn verify_payload(h: &MediaFrameHeader, payload: &[u8]) -> bool {
-    let want = if h.is_keyframe() {
-        KEYFRAME_BYTES
-    } else {
-        4_096 + ((h.frame_id as usize % 3) * 512)
-    };
-    h.width == 320
-        && h.height == 240
-        && h.fourcc == *b"BTC4"
-        && payload.len() == want
-        && payload
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| b == payload_byte(h.frame_id, h.keyframe_id, h.is_keyframe(), i))
-}
-
-fn swap_symlink(link: &Path, target: &Path) {
-    let tmp = link.with_extension("new");
-    let _ = std::fs::remove_file(&tmp);
-    symlink(target, &tmp).expect("tmp symlink");
-    std::fs::rename(&tmp, link).expect("atomic symlink swap");
+    btc4_verify_payload(h, payload, KEYFRAME_BYTES)
 }
 
 struct CtrlStack<const CAP: usize> {
@@ -222,6 +178,9 @@ struct Shared {
     offline_ready: AtomicU32,
     replug: AtomicBool,
     stop: AtomicBool,
+    prod_sent: AtomicU32,
+    sub_rx: [AtomicU32; SUBS],
+    sub_kf: [AtomicU32; SUBS],
 }
 
 struct ProdReport {
@@ -233,10 +192,12 @@ struct ProdReport {
 
 fn spawn_producer(
     addr: SocketAddr,
+    clk_h: ClockHandle,
     ready: Arc<AtomicBool>,
     sh: Arc<Shared>,
 ) -> JoinHandle<ProdReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             BOARD_NAMES[0],
@@ -250,11 +211,11 @@ fn spawn_producer(
         let boot = Instant::now();
         let local_ns = || 100_000_000_000_u64 + boot.elapsed().as_nanos() as u64;
         let (mut next_fid, mut last_kf, mut since_kf) = (1_u32, 1_u32, 0_u32);
-        let (mut t0, mut max_err) = (None::<Instant>, 0_u64);
+        let (mut t0_us, mut max_err) = (None::<u64>, 0_u64);
         let (mut p1_done, mut p3_done) = (false, false);
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
@@ -283,8 +244,8 @@ fn spawn_producer(
 
             let live = sh.stream_on.load(Ordering::Acquire);
             if live {
-                let start_t = *t0.get_or_insert_with(Instant::now);
-                if start_t.elapsed().as_micros() as u64 >= u64::from(next_fid - 1) * 16_666 {
+                let start_us = *t0_us.get_or_insert_with(|| clk.now_us());
+                if clk.now_us().saturating_sub(start_us) >= u64::from(next_fid - 1) * 16_666 {
                     let fid = next_fid;
                     let is_kf = fid == 1 || since_kf >= 20;
                     if is_kf {
@@ -333,6 +294,9 @@ fn spawn_producer(
                     Lane::Bulk => Ok(stream.poll(&mut topics, link, 0, 0).unwrap_or(false)),
                 })
             });
+            sh.prod_sent
+                .store(stream.stats().frames_sent, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -356,13 +320,13 @@ struct SubReport {
 }
 
 fn spawn_subscriber<const CAP: usize>(
-    bid: usize,
-    offline_events: u32,
-    master: File,
-    symlink_path: PathBuf,
+    (bid, offline_events): (usize, u32),
+    (master, symlink_path): (File, PathBuf),
+    clk_h: ClockHandle,
     sh: Arc<Shared>,
 ) -> JoinHandle<SubReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = Some(StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[bid],
@@ -382,7 +346,7 @@ fn spawn_subscriber<const CAP: usize>(
         let (mut p1_done, mut unplugged, mut replugged, mut p3_done) = (false, false, false, false);
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = skew_ns + boot.elapsed().as_nanos() as u64;
             let fns = clock.to_host_ns(lns);
             let hus = orion_wire::ns_to_us_u64(fns);
@@ -486,6 +450,9 @@ fn spawn_subscriber<const CAP: usize>(
                 });
                 last_port_stats = p.stats();
             }
+            sh.sub_rx[bid - 1].store(stream.stats().frames_delivered, Ordering::Release);
+            sh.sub_kf[bid - 1].store(stream.stats().keyframes_delivered, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -531,10 +498,12 @@ struct HostReport {
 
 fn spawn_directory_host(
     sock: PathBuf,
+    clk_h: ClockHandle,
     st: Arc<HostState>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<HostReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let host = Orion::connect(&Address::Local(sock), "event-replay-host").expect("connect");
         let mut readers: Vec<_> = (0..BOARDS)
             .map(|b| host.subscribe(&format!("node.{b}.ctrl")).expect("sub ctrl"))
@@ -547,10 +516,9 @@ fn spawn_directory_host(
         let mut topic_to_slot: [Option<usize>; BOARDS] = [None; BOARDS];
         let mut events_by_board: [Vec<EventRecord>; BOARDS] = std::array::from_fn(|_| Vec::new());
         let mut dropped_by_board = [0_u32; BOARDS];
-        let started = Instant::now();
 
         while !stop.load(Ordering::Acquire) {
-            let now_ms = started.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             for (bid, r) in readers.iter_mut().enumerate() {
                 let _ = r.wait(Duration::ZERO);
                 loop {
@@ -613,6 +581,7 @@ fn spawn_directory_host(
                 *st.snap_json.lock().expect("snap lock") = dir.to_json(now_ms);
                 st.snap_ack.store(req, Ordering::Release);
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -651,21 +620,34 @@ fn run_event_replay_soak(print_report: bool) {
     let (tcp_addr, sock) = (board.network(), board.socket().to_owned());
     let logic = Logic::start(settings(scratch.path()));
 
-    let st = Arc::new(HostState::default());
-    let dir_stop = Arc::new(AtomicBool::new(false));
-    let dir_h = spawn_directory_host(sock, Arc::clone(&st), Arc::clone(&dir_stop));
-
-    let sh = Arc::new(Shared::default());
-    let prod_ready = Arc::new(AtomicBool::new(false));
-    let prod_h = spawn_producer(tcp_addr, Arc::clone(&prod_ready), Arc::clone(&sh));
-
-    let mut m_iter = masters.into_iter();
-    let [m1, m2, m3, m4] = std::array::from_fn(|_| m_iter.next().unwrap());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
+    let (st, dir_stop) = (
+        Arc::new(HostState::default()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let dir_h = spawn_directory_host(
+        sock,
+        sim_clk.handle(),
+        Arc::clone(&st),
+        Arc::clone(&dir_stop),
+    );
+    let (sh, prod_ready) = (
+        Arc::new(Shared::default()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let prod_h = spawn_producer(
+        tcp_addr,
+        sim_clk.handle(),
+        Arc::clone(&prod_ready),
+        Arc::clone(&sh),
+    );
+    let [m1, m2, m3, m4]: [File; SUBS] = masters.try_into().expect("4 masters");
+    let ch = || sim_clk.handle();
     let sub_hs = [
-        spawn_subscriber::<32>(1, 12, m1, links[0].clone(), Arc::clone(&sh)),
-        spawn_subscriber::<32>(2, 12, m2, links[1].clone(), Arc::clone(&sh)),
-        spawn_subscriber::<32>(3, 12, m3, links[2].clone(), Arc::clone(&sh)),
-        spawn_subscriber::<8>(4, 14, m4, links[3].clone(), Arc::clone(&sh)),
+        spawn_subscriber::<32>((1, 12), (m1, links[0].clone()), ch(), Arc::clone(&sh)),
+        spawn_subscriber::<32>((2, 12), (m2, links[1].clone()), ch(), Arc::clone(&sh)),
+        spawn_subscriber::<32>((3, 12), (m3, links[2].clone()), ch(), Arc::clone(&sh)),
+        spawn_subscriber::<8>((4, 14), (m4, links[3].clone()), ch(), Arc::clone(&sh)),
     ];
 
     // Phase 1: All 5 boards online + JSON snapshot #1 + initial live events (seq 1..=2).
@@ -686,7 +668,11 @@ fn run_event_replay_soak(print_report: bool) {
             .then_some(())
     });
     sh.stream_on.store(true, Ordering::Release);
-    std::thread::sleep(Duration::from_millis(250));
+    until("Phase 1: initial frames delivered", || {
+        (sh.prod_sent.load(Ordering::Acquire) >= 15
+            && (0..SUBS).all(|i| sh.sub_rx[i].load(Ordering::Acquire) >= 5))
+        .then_some(())
+    });
 
     // Phase 2: USB unplug all 4 PTY boards + buffer offline faults + JSON snapshot #2.
     sh.unplug.store(true, Ordering::Release);
@@ -714,7 +700,14 @@ fn run_event_replay_soak(print_report: bool) {
     let replay_ms = replug_t0.elapsed().as_secs_f64() * 1_000.0;
     let snap3 = st.take_json_snapshot();
     assert_json_snapshot(&snap3, 5, 5, 0);
-    std::thread::sleep(Duration::from_millis(250));
+    until("Phase 3: post-replay frames delivered", || {
+        (sh.prod_sent.load(Ordering::Acquire) >= 60
+            && (0..SUBS).all(|i| {
+                sh.sub_rx[i].load(Ordering::Acquire) >= 10
+                    && sh.sub_kf[i].load(Ordering::Acquire) >= 1
+            }))
+        .then_some(())
+    });
 
     // Phase 4: Clean teardown & 0 Rc leaks.
     sh.stop.store(true, Ordering::Release);
@@ -723,10 +716,11 @@ fn run_event_replay_soak(print_report: bool) {
     let subs: Vec<SubReport> = sub_hs.into_iter().map(|h| h.join().expect("sub")).collect();
     let host = dir_h.join().expect("dir join");
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
 
     if print_report {
         let (s1, s2, s3) = (snap1.len(), snap2.len(), snap3.len());
@@ -782,7 +776,7 @@ fn run_event_replay_soak(print_report: bool) {
         assert!(s.rx.frames_delivered >= 10 && s.rx.keyframes_delivered >= 1);
         assert!(s.ev.reconnect_flushes >= 2 && s.clock_err_us < 50_000);
     }
-    assert!(teardown_ms < 2_000.0);
+    td.assert_within("fleet_event_replay_soak teardown");
 }
 
 #[test]

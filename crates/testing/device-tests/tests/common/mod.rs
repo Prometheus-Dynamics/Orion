@@ -6,6 +6,7 @@
 pub mod autonomy;
 pub mod calib_soak;
 pub mod calibration_soak;
+pub mod clock;
 pub mod delta;
 pub mod diag_alert_soak;
 pub mod diag_snapshot_soak;

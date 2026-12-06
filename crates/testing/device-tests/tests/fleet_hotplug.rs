@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::actions::{ActionCall, Outcome as ClientOutcome, Target as ClientTarget, Update};
 use orion::files::FileState;
@@ -36,6 +36,7 @@ use orion_device_topics::{Field, FieldType, LatestQueue, TopicSpec, Topics};
 use orion_stubs::Board;
 use orion_wire::FrameView;
 
+use crate::common::clock::{ClockHandle, SteppedClock, UsableTimer};
 use crate::common::{
     Logic, MemFlash, PollPty, PollTcp, dir, invoke_u32_action, make_test_image, pty, settings,
     u32_le, until, verify_boot_and_confirm,
@@ -335,8 +336,8 @@ impl McuHandle {
 }
 
 macro_rules! run_port_loop {
-    ($port:expr, $mcu:expr, $stop:expr, $ready:expr, $soft:expr, $committed:expr) => {{
-        let started = Instant::now();
+    ($port:expr, $mcu:expr, $clk_h:expr, $stop:expr, $ready:expr, $soft:expr, $committed:expr) => {{
+        let mut clk = $clk_h.register();
         let mut last_poll = u32::MAX;
         while !$stop.load(Ordering::Relaxed) {
             if $soft.swap(false, Ordering::AcqRel) {
@@ -345,7 +346,7 @@ macro_rules! run_port_loop {
                 $mcu = HotplugMcu::new($mcu.bid, next_epoch, $mcu.bid == OTA_BOARD);
                 $ready.store(false, Ordering::Release);
             }
-            let now = started.elapsed().as_millis() as u32;
+            let now = clk.now_ms();
             if $port.pump_until_idle(|_, f| $mcu.on_frame(f)).is_err() {
                 break;
             }
@@ -360,11 +361,12 @@ macro_rules! run_port_loop {
                 *$committed.lock().expect("lock") = Some(done);
             }
             if !$mcu.ready() {
+                clk.checkpoint();
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
             $ready.store(true, Ordering::Release);
-            let tx_ns = started.elapsed().as_nanos() as u64;
+            let tx_ns = clk.now_us().saturating_mul(1_000);
             $mcu.stage_telem(tx_ns);
             let fid = $mcu.frame_id;
             let mut cidx = 0_usize;
@@ -372,7 +374,7 @@ macro_rules! run_port_loop {
                 && !$stop.load(Ordering::Relaxed)
                 && !$soft.load(Ordering::Acquire)
             {
-                let now_s = started.elapsed().as_millis() as u32;
+                let now_s = clk.now_ms();
                 if $port.pump_until_idle(|_, f| $mcu.on_frame(f)).is_err() {
                     break;
                 }
@@ -387,13 +389,14 @@ macro_rules! run_port_loop {
                 }
             }
             $mcu.frame_id = $mcu.frame_id.wrapping_add(1);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_millis(2));
         }
         $port.stats()
     }};
 }
 
-fn spawn_tcp_mcu(bid: usize, epoch: u32, addr: SocketAddr) -> McuHandle {
+fn spawn_tcp_mcu(bid: usize, epoch: u32, addr: SocketAddr, clk_h: ClockHandle) -> McuHandle {
     let (stop, ready, soft) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
@@ -405,7 +408,7 @@ fn spawn_tcp_mcu(bid: usize, epoch: u32, addr: SocketAddr) -> McuHandle {
         let mut port =
             SocketPort::<PollTcp, DEV_RX, DEV_TX>::client(PollTcp::connect(addr), NAMES[bid]);
         let mut mcu = HotplugMcu::new(bid, epoch, false);
-        run_port_loop!(port, mcu, s, r, sr, c)
+        run_port_loop!(port, mcu, clk_h, s, r, sr, c)
     });
     McuHandle {
         stop,
@@ -416,7 +419,7 @@ fn spawn_tcp_mcu(bid: usize, epoch: u32, addr: SocketAddr) -> McuHandle {
     }
 }
 
-fn spawn_pty_mcu(bid: usize, epoch: u32, master: File) -> McuHandle {
+fn spawn_pty_mcu(bid: usize, epoch: u32, master: File, clk_h: ClockHandle) -> McuHandle {
     let (stop, ready, soft) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
@@ -428,7 +431,7 @@ fn spawn_pty_mcu(bid: usize, epoch: u32, master: File) -> McuHandle {
         let mut port =
             StreamPort::<PollPty, DEV_RX, DEV_TX, 2048>::new(PollPty::new(master), NAMES[bid]);
         let mut mcu = HotplugMcu::new(bid, epoch, bid == OTA_BOARD);
-        run_port_loop!(port, mcu, s, r, sr, c)
+        run_port_loop!(port, mcu, clk_h, s, r, sr, c)
     });
     McuHandle {
         stop,
@@ -568,15 +571,26 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
     let logic = Logic::start(settings(scratch.path()));
     let sock = board.socket().to_owned();
 
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
     let subs: Vec<_> = (0..BOARDS)
         .map(|bid| SubTrack::spawn(bid, sock.clone()))
         .collect();
-    let mut m0 = Some(spawn_tcp_mcu(0, 1, board.network()));
+    let mut m0 = Some(spawn_tcp_mcu(0, 1, board.network(), sim_clk.handle()));
     let mut it = masters.into_iter();
-    let mut m1 = Some(spawn_pty_mcu(1, 1, it.next().expect("m1")));
-    let mut m2 = Some(spawn_pty_mcu(2, 1, it.next().expect("m2")));
-    let m3 = spawn_pty_mcu(3, 1, it.next().expect("m3"));
-    let m4 = spawn_pty_mcu(4, 1, it.next().expect("m4"));
+    let mut m1 = Some(spawn_pty_mcu(
+        1,
+        1,
+        it.next().expect("m1"),
+        sim_clk.handle(),
+    ));
+    let mut m2 = Some(spawn_pty_mcu(
+        2,
+        1,
+        it.next().expect("m2"),
+        sim_clk.handle(),
+    ));
+    let m3 = spawn_pty_mcu(3, 1, it.next().expect("m3"), sim_clk.handle());
+    let m4 = spawn_pty_mcu(4, 1, it.next().expect("m4"), sim_clk.handle());
 
     // Wait for all 5 boards to stream epoch 1 bursts + telemetry and register all actions/OTA.
     until("all 5 boards online in epoch 1", || {
@@ -606,7 +620,7 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
     let link1 = links[0].clone();
     let unplugged = Arc::new(AtomicBool::new(false));
     let unplugged_cb = unplugged.clone();
-    let t_ota_fail = Instant::now();
+    let mut t_ota_fail = UsableTimer::new(Duration::from_secs(5));
     let mid_ota = host
         .files()
         .push(OTA_PATH, &mut Cursor::new(&ota_image), move |got, _| {
@@ -621,10 +635,7 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
         unplugged.load(Ordering::Acquire),
         "hot-unplug must fire mid-OTA"
     );
-    assert!(
-        t_ota_fail.elapsed() < Duration::from_secs(5),
-        "mid-OTA unplug must fail promptly"
-    );
+    t_ota_fail.assert_within("mid-OTA unplug must fail promptly");
     if let Ok(st) = mid_ota {
         assert_eq!(st.state, FileState::Rejected, "aborted OTA must not commit");
     }
@@ -634,8 +645,8 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
     let _ = m2.take().expect("m2").stop_and_join();
     let (master2b, slave2b) = pty();
     swap_symlink(&links[1], &slave2b);
-    let m2_new = spawn_pty_mcu(2, 2, master2b);
-    let t_rpc2 = Instant::now();
+    let m2_new = spawn_pty_mcu(2, 2, master2b, sim_clk.handle());
+    let mut t_rpc2 = UsableTimer::new(Duration::from_secs(5));
     let ended2 = until(
         "in-flight RPC on board 2 terminates on power loss",
         || match hold2.wait(Duration::from_millis(50)) {
@@ -645,12 +656,12 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
         },
     );
     assert_ne!(ended2, ClientOutcome::Succeeded);
-    assert!(t_rpc2.elapsed() < Duration::from_secs(5));
+    t_rpc2.assert_within("board 2 power-loss RPC abort");
 
     // --- FAULT 3: In-place UART soft-reboot (`starts_over`) MID-BURST + MID-RPC on Board 3 ---
     let mut hold3 = start_inflight_hold_rpc(&host, 3);
     m3.soft_reboot.store(true, Ordering::Release);
-    let t_rpc3 = Instant::now();
+    let mut t_rpc3 = UsableTimer::new(Duration::from_secs(5));
     let ended3 = until(
         "in-flight RPC on board 3 terminates on soft reboot",
         || match hold3.wait(Duration::from_millis(50)) {
@@ -660,11 +671,11 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
         },
     );
     assert_ne!(ended3, ClientOutcome::Succeeded);
-    assert!(t_rpc3.elapsed() < Duration::from_secs(5));
+    t_rpc3.assert_within("board 3 soft-reboot RPC abort");
 
     // --- FAULT 4: Abrupt TCP drop & reconnect MID-BURST on Board 0 ---
     let _ = m0.take().expect("m0").stop_and_join();
-    let m0_new = spawn_tcp_mcu(0, 2, board.network());
+    let m0_new = spawn_tcp_mcu(0, 2, board.network(), sim_clk.handle());
 
     // Meanwhile healthy control Board 4 MUST still answer Action RPCs cleanly!
     let (c4, _) = invoke_u32_action(&host, NAMES[4], "step_cal", &[], "stepping");
@@ -674,7 +685,7 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
     std::thread::sleep(Duration::from_millis(320));
     let (master1b, slave1b) = pty();
     symlink(&slave1b, &links[0]).expect("replug symlink 1");
-    let m1_new = spawn_pty_mcu(1, 2, master1b);
+    let m1_new = spawn_pty_mcu(1, 2, master1b, sim_clk.handle());
 
     // Wait for all 4 faulted boards to recover into epoch 2 (bursts + telemetry + actions/OTA).
     until("all 4 faulted boards recovered in epoch 2", || {
@@ -732,7 +743,7 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
     for s in subs {
         s.stop();
     }
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     let _ = m0_new.stop_and_join();
     let _ = m1_new.stop_and_join();
     let _ = m2_new.stop_and_join();
@@ -743,11 +754,8 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
         (0, 0, 0),
         "control board 4 errors"
     );
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown = td0.elapsed();
-    assert!(
-        teardown < Duration::from_secs(2),
-        "teardown took {teardown:?}"
-    );
+    td.assert_within("fleet_hotplug teardown");
 }
