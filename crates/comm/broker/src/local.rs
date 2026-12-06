@@ -15,7 +15,6 @@ use shm_ring_doorbell::Bell;
 use crate::topics::{Topic, TopicId, Topics};
 
 /// The writer of a topic's ring and its subscribers' doorbells, as of one epoch of the topic.
-#[derive(Debug)]
 pub struct Writing {
     /// The topic.
     pub topic: TopicId,
@@ -23,6 +22,18 @@ pub struct Writing {
     pub epoch: u64,
     writer: Writer,
     bells: Vec<Bell>,
+    offboard_wake: Option<Rc<dyn Fn()>>,
+}
+
+impl std::fmt::Debug for Writing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writing")
+            .field("topic", &self.topic)
+            .field("epoch", &self.epoch)
+            .field("bells", &self.bells.len())
+            .field("offboard_wake", &self.offboard_wake.is_some())
+            .finish()
+    }
 }
 
 impl Writing {
@@ -35,14 +46,22 @@ impl Writing {
     pub fn new(topic: &Topic) -> Result<Self, Error> {
         let ring = topic.ring.as_ref().ok_or(Error::NotFound)?;
         let writer = ring.writer().map_err(|_| Error::Internal)?;
-        // Off-board subscribers all share one `Outbound` doorbell; attach it at most once so
-        // `wake()` does not issue duplicate eventfd writes per sample.
+        // Off-board subscribers all share one `Outbound` task on this thread. When an
+        // in-process wake callback is wired, wake it directly with zero eventfd syscalls and
+        // zero dup'd FDs/mmaps; otherwise attach the shared offboard doorbell at most once.
+        let mut offboard_wake: Option<Rc<dyn Fn()>> = None;
         let mut offboard_attached = false;
         let bells = topic
             .subscribers
             .iter()
             .filter_map(|subscription| {
                 if !subscription.shared {
+                    if let Some(wake) = &topic.offboard_wake {
+                        if offboard_wake.is_none() {
+                            offboard_wake = Some(Rc::clone(wake));
+                        }
+                        return None;
+                    }
                     if offboard_attached {
                         return None;
                     }
@@ -57,6 +76,7 @@ impl Writing {
             epoch: topic.epoch,
             writer,
             bells,
+            offboard_wake,
         })
     }
 
@@ -80,6 +100,9 @@ impl Writing {
 
     /// Rings every subscriber that is asleep.
     pub fn wake(&mut self) {
+        if let Some(wake) = &self.offboard_wake {
+            wake();
+        }
         for bell in &mut self.bells {
             bell.ring();
         }

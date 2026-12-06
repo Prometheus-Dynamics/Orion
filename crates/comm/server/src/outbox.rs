@@ -3,7 +3,15 @@
 
 use std::collections::VecDeque;
 
+use orion_wire::{FrameHeader, frame};
+
 use crate::fd::OwnedFd;
+
+/// Post-burst capacity ceiling: once an outbox drains completely, trim any multi-frame
+/// backpressure spike above `SHRINK_ABOVE` back to `SHRINK_TO` (1× default `max_frame`) so
+/// single large frames up to 64 KiB never thrash while bursts cannot pin MiBs of RSS.
+const SHRINK_ABOVE: usize = 128 * 1024;
+const SHRINK_TO: usize = 64 * 1024;
 
 /// Frames queued for one session, oldest first.
 #[derive(Debug, Default)]
@@ -26,6 +34,17 @@ impl Outbox {
         self.frames.is_empty()
     }
 
+    fn prepare_tail(&mut self, limit: usize) {
+        if self.head > 0 && self.head == self.bytes.len() {
+            self.bytes.clear();
+            self.head = 0;
+        } else if self.head >= limit {
+            // Sent bytes are taking more room than the outbox is allowed: move the rest down.
+            self.bytes.drain(..self.head);
+            self.head = 0;
+        }
+    }
+
     /// Queues `frame`, unless that would put more than `limit` bytes in the outbox.
     pub(crate) fn push(
         &mut self,
@@ -36,20 +55,44 @@ impl Outbox {
         if self.pending() + frame.len() > limit {
             return false;
         }
-        if self.head > 0 && self.head == self.bytes.len() {
-            self.bytes.clear();
-            self.head = 0;
-        } else if self.head >= limit {
-            // Sent bytes are taking more room than the outbox is allowed: move the rest down.
-            self.bytes.drain(..self.head);
-            self.head = 0;
-        }
+        self.prepare_tail(limit);
         self.bytes.extend_from_slice(frame);
         let before = self.fds.len();
         self.fds.extend(fds);
         self.frames
             .push_back((frame.len() as u32, (self.fds.len() - before) as u8));
         true
+    }
+
+    /// Encodes `header` + `payload` directly at the tail of `self.bytes` without an intermediate
+    /// scratch copy. Returns `Ok(true)` if queued, `Ok(false)` if `limit` would be exceeded, or
+    /// `Err(())` if encoding failed.
+    pub(crate) fn push_frame(
+        &mut self,
+        header: FrameHeader,
+        payload: &[u8],
+        fds: impl IntoIterator<Item = OwnedFd>,
+        limit: usize,
+    ) -> Result<bool, ()> {
+        let Some(len) = payload.len().checked_add(frame::FRAME_OVERHEAD) else {
+            return Err(());
+        };
+        if self.pending() + len > limit {
+            return Ok(false);
+        }
+        self.prepare_tail(limit);
+        let start = self.bytes.len();
+        self.bytes.resize(start + len, 0);
+        let Ok(encoded) = frame::encode(header, payload, &mut self.bytes[start..]) else {
+            self.bytes.truncate(start);
+            return Err(());
+        };
+        self.bytes.truncate(start + encoded);
+        let before = self.fds.len();
+        self.fds.extend(fds);
+        self.frames
+            .push_back((encoded as u32, (self.fds.len() - before) as u8));
+        Ok(true)
     }
 
     /// Moves the oldest frame into `frame` and its descriptors into `fds`. `false` if there is
@@ -63,6 +106,9 @@ impl Outbox {
             // Steady-state single-frame fast path: swap buffers in O(1) without copying.
             std::mem::swap(&mut self.bytes, frame);
             self.bytes.clear();
+            if self.bytes.capacity() > SHRINK_ABOVE {
+                self.bytes.shrink_to(SHRINK_TO);
+            }
         } else {
             frame.clear();
             frame.extend_from_slice(&self.bytes[self.head..end]);
@@ -70,6 +116,9 @@ impl Outbox {
             if self.frames.is_empty() {
                 self.bytes.clear();
                 self.head = 0;
+                if self.bytes.capacity() > SHRINK_ABOVE {
+                    self.bytes.shrink_to(SHRINK_TO);
+                }
             }
         }
         fds.clear();
@@ -132,5 +181,33 @@ mod tests {
             assert!(outbox.pop(&mut frame, &mut fds));
             assert_eq!((frame.as_slice(), fds.len()), (bytes, count));
         }
+    }
+
+    #[test]
+    fn push_frame_encodes_directly_and_trims_post_burst_capacity() {
+        let mut outbox = Outbox::default();
+        let payload = vec![0xAB_u8; 40_000];
+        let limit = 256 * 1024;
+        for seq in 0..5_u16 {
+            assert_eq!(
+                outbox.push_frame(FrameHeader::new(42, seq), &payload, [], limit),
+                Ok(true)
+            );
+        }
+        assert!(outbox.bytes.capacity() > SHRINK_ABOVE);
+        let (mut frame, mut fds) = (Vec::new(), Vec::new());
+        for seq in 0..5_u16 {
+            assert!(outbox.pop(&mut frame, &mut fds));
+            let view = frame::decode(&frame).expect("valid encoded frame");
+            assert_eq!(view.kind(), 42);
+            assert_eq!(view.seq(), seq);
+            assert_eq!(view.payload(), payload.as_slice());
+        }
+        assert!(outbox.is_empty());
+        assert!(
+            outbox.bytes.capacity() <= SHRINK_TO,
+            "drained outbox must trim post-burst capacity <= {SHRINK_TO}, got {}",
+            outbox.bytes.capacity()
+        );
     }
 }

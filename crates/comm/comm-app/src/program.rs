@@ -83,6 +83,7 @@ pub fn run(settings: CommSettings, unknown: &[orion_config::Warning]) -> Result<
     let settings = settings.told_unread(unknown);
     say_security(&settings.config.security_view);
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
         .enable_all()
         .build()
         .map_err(|error| failed("runtime", error))?;

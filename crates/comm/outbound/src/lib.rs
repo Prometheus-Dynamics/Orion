@@ -430,6 +430,10 @@ impl Outbound {
             counters: Counters::default(),
         }));
         let wake = comm.outbox_drained();
+        let offboard_wake = Rc::clone(&wake);
+        topics
+            .borrow_mut()
+            .set_offboard_wake(Rc::new(move || offboard_wake.notify_one()));
         topics.borrow_mut().watch(Watching {
             state: state.clone(),
             wake: Rc::clone(&wake),

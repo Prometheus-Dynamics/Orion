@@ -342,28 +342,21 @@ impl ServerHandle {
     /// value must fit the topic's type. Subscribed clients get it immediately.
     pub fn set_value(&self, name: &str, value: Value) -> Result<()> {
         let mut state = self.lock();
-        let existing = state
-            .topics
-            .get(name)
-            .map(|t| (t.type_id, t.type_name.clone()));
-        match existing {
-            Some((type_id, type_name)) => {
-                if type_id != value.type_id() {
-                    return Err(Error::TypeMismatch {
-                        topic: name.to_owned(),
-                        expected: type_name,
-                        got: value.default_type_name(),
-                    });
-                }
+        if let Some(topic) = state.topics.get(name) {
+            if topic.type_id != value.type_id() {
+                return Err(Error::TypeMismatch {
+                    topic: name.to_owned(),
+                    expected: topic.type_name.clone(),
+                    got: value.default_type_name(),
+                });
             }
-            None => {
-                state.publish(
-                    name,
-                    value.default_type_name(),
-                    Properties::new(),
-                    Owner::Local,
-                )?;
-            }
+        } else {
+            state.publish(
+                name,
+                value.default_type_name(),
+                Properties::new(),
+                Owner::Local,
+            )?;
         }
         state.store_value(name, value, None)
     }

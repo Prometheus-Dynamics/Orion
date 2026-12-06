@@ -3,6 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -86,7 +87,14 @@ impl Writer {
         if !self.masks {
             // Coalesce WebSocket header + payload (and back-to-back `more` bursts up to
             // `SERVER_TX_BUF`) into one TCP write so `TCP_NODELAY` never emits 2–4 byte header
-            // segments.
+            // segments. Flush before appending if adding this frame would overshoot the cap,
+            // and trim back to `SERVER_TX_BUF` rather than freeing to zero on every large frame.
+            let need = len + payload.len();
+            if !self.out.is_empty() && self.out.len() + need > SERVER_TX_BUF {
+                let flushed = self.stream.write_all(&self.out).await;
+                self.out.clear();
+                flushed?;
+            }
             self.out.extend_from_slice(&head[..len]);
             self.out.extend_from_slice(payload);
             if more && self.out.len() < SERVER_TX_BUF {
@@ -94,8 +102,8 @@ impl Writer {
             }
             let sent = self.stream.write_all(&self.out).await;
             self.out.clear();
-            if self.out.capacity() > 64 * 1024 {
-                self.out = Vec::new();
+            if self.out.capacity() > 128 * 1024 {
+                self.out.shrink_to(64 * 1024);
             }
             return sent;
         }
@@ -124,6 +132,9 @@ impl Writer {
 pub struct WsRead {
     stream: BufReader<OwnedReadHalf>,
     writer: Arc<Mutex<Writer>>,
+    /// Bounds concurrent control-reply tasks to at most one in flight per connection so a
+    /// peer PING flood cannot spawn unbounded tasks waiting on `writer`.
+    pong_in_flight: Arc<AtomicBool>,
     /// Whether the other end must mask what it sends: a server's clients must.
     expects_mask: bool,
     /// What [`WsRead::next`] has read so far, kept across calls so that a call may be
@@ -429,16 +440,32 @@ impl WsRead {
             match frame.opcode {
                 PING | CLOSE => {
                     // Answered from a task of its own: a write cut short by this call
-                    // being dropped would break the stream for good.
+                    // being dropped would break the stream for good. Bound PING replies to at
+                    // most one in-flight task so a PING flood cannot spawn unbounded tasks.
                     let (writer, payload) = (self.writer.clone(), self.step.control);
                     let answer = if frame.opcode == PING { PONG } else { CLOSE };
-                    tokio::spawn(async move {
-                        let _ = writer
-                            .lock()
-                            .await
-                            .frame(answer, &payload[..frame.len])
-                            .await;
-                    });
+                    if frame.opcode == CLOSE
+                        || self
+                            .pong_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        let guard = if frame.opcode == PING {
+                            Some(self.pong_in_flight.clone())
+                        } else {
+                            None
+                        };
+                        tokio::spawn(async move {
+                            let _ = writer
+                                .lock()
+                                .await
+                                .frame(answer, &payload[..frame.len])
+                                .await;
+                            if let Some(flag) = guard {
+                                flag.store(false, Ordering::Release);
+                            }
+                        });
+                    }
                     if frame.opcode == CLOSE {
                         return Ok(None);
                     }
@@ -567,6 +594,7 @@ impl WsSocket {
             read: WsRead {
                 stream: read,
                 writer: writer.clone(),
+                pong_in_flight: Arc::new(AtomicBool::new(false)),
                 expects_mask: server,
                 step: Step::default(),
             },

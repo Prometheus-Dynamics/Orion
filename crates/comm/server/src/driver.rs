@@ -171,6 +171,9 @@ impl Comm {
 
     async fn run(self, connection: impl Connection) {
         let limits = self.core.borrow().sessions.limits;
+        let max_read = connection
+            .max_frame()
+            .map_or(limits.max_frame, |n| n.min(limits.max_frame)) as usize;
         let opened = self.core.borrow_mut().open(&connection);
         let (mut read, mut write) = connection.split();
         let Some(session) = opened else {
@@ -203,7 +206,7 @@ impl Comm {
             tokio::task::spawn_local(self.clone().write(session, wake, watch_drain, write));
 
         let prevalidated = read.validates_frames();
-        let mut buf = vec![0_u8; limits.max_frame as usize];
+        let mut buf = vec![0_u8; max_read];
         let mut fds = FdSet::default();
         let idle_dur = Duration::from_millis(limits.idle_ms());
         let mut heard = self.now();
@@ -212,6 +215,9 @@ impl Comm {
             Some(self.started + heard + Duration::from_millis(u64::from(limits.hello_ms)));
         let idle_sleep = sleep(Duration::from_millis(u64::from(limits.hello_ms)));
         tokio::pin!(idle_sleep);
+        // Lazy deadline re-arming: arm `idle_sleep` once and only advance it when the armed
+        // timer actually fires while `deadline` has moved forward. Eliminates per-frame Tokio
+        // timer-wheel remove+reinsert on 120 Hz+ streams.
         let mut armed_at: Option<Instant> = None;
         let mut was_quiet = false;
         let mut turn = 0;
@@ -228,12 +234,20 @@ impl Comm {
                         return Poll::Ready(Received::Io(res));
                     }
                     if let Some(at) = deadline {
-                        if armed_at != Some(at) {
+                        if armed_at.is_none_or(|armed| armed > at) {
                             idle_sleep.as_mut().reset(at);
                             armed_at = Some(at);
                         }
                         if idle_sleep.as_mut().poll(cx).is_ready() {
-                            return Poll::Ready(Received::TimedOut);
+                            if armed_at.is_some_and(|armed| armed < at) {
+                                idle_sleep.as_mut().reset(at);
+                                armed_at = Some(at);
+                                if idle_sleep.as_mut().poll(cx).is_ready() {
+                                    return Poll::Ready(Received::TimedOut);
+                                }
+                            } else {
+                                return Poll::Ready(Received::TimedOut);
+                            }
                         }
                     }
                     Poll::Pending
@@ -526,7 +540,13 @@ impl Comm {
                     self.write_failed(session, why);
                     return;
                 }
-                Popped::Empty => wake.notified().await,
+                Popped::Empty => {
+                    if frame.capacity() > 128 * 1024 {
+                        frame.clear();
+                        frame.shrink_to(64 * 1024);
+                    }
+                    wake.notified().await;
+                }
                 Popped::Closed => return,
             }
         }

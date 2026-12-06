@@ -1,6 +1,7 @@
 //! The table of topics.
 
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 
 use orion_config::{ConfigError, Source};
 use orion_server::{Admits, Policy, SessionId, Sessions};
@@ -97,7 +98,6 @@ pub struct Subscription {
 pub use orion_backfill::Ask as History;
 
 /// One topic.
-#[derive(Debug)]
 pub struct Topic {
     /// Its number.
     pub id: TopicId,
@@ -125,6 +125,21 @@ pub struct Topic {
     /// Goes up whenever the ring, the publisher or the subscribers change. What builds on the
     /// broker keeps its own state per topic and rebuilds it when this moves.
     pub epoch: u64,
+    /// In-process wake callback for off-board fanout (`Outbound`) so same-process writers
+    /// (`BrokerProxy`, `TopicPeers`, `LocalPublisher`) wake `Outbound` with zero syscalls.
+    pub(crate) offboard_wake: Option<Rc<dyn Fn()>>,
+}
+
+impl std::fmt::Debug for Topic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Topic")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("node", &self.node)
+            .field("subscribers", &self.subscribers.len())
+            .field("epoch", &self.epoch)
+            .finish()
+    }
 }
 
 impl Topic {
@@ -167,6 +182,8 @@ pub struct Topics {
     /// The doorbell of whatever carries samples to subscribers that were not given the
     /// ring: its eventfd and its page, read-only.
     offboard_bell: Option<(OwnedFd, OwnedFd)>,
+    /// In-process wake callback for `Outbound`, avoiding eventfd syscalls for same-process writers.
+    offboard_wake: Option<Rc<dyn Fn()>>,
     /// Whether something here carries other nodes' topics across. Without it, a subscription
     /// to one is refused.
     carries_remote: bool,
@@ -192,6 +209,7 @@ impl Topics {
             bytes: 0,
             watchers: Vec::new(),
             offboard_bell: None,
+            offboard_wake: None,
             carries_remote: false,
             prefixes: Vec::new(),
         }
@@ -202,6 +220,15 @@ impl Topics {
     /// publishers ring this one as they would the subscriber's own.
     pub fn set_offboard_bell(&mut self, eventfd: OwnedFd, page: OwnedFd) {
         self.offboard_bell = Some((eventfd, page));
+    }
+
+    /// Sets an in-process wake callback for off-board fanout (`Outbound`). Same-process writers
+    /// call this instead of ringing the kernel eventfd, eliminating two syscalls per sample.
+    pub fn set_offboard_wake(&mut self, wake: Rc<dyn Fn()>) {
+        self.offboard_wake = Some(Rc::clone(&wake));
+        for topic in self.slots.iter_mut().flatten() {
+            topic.offboard_wake = Some(Rc::clone(&wake));
+        }
     }
 
     /// A copy of the doorbell for a subscriber that was not given the ring, if one is set.
@@ -351,6 +378,7 @@ impl Topics {
             internal: false,
             mirror_live: false,
             epoch: 0,
+            offboard_wake: self.offboard_wake.clone(),
         });
         Ok(id)
     }

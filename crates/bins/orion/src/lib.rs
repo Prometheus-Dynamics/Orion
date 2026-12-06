@@ -180,6 +180,8 @@ fn login_helper(args: &[OsString]) -> ExitCode {
         }
     };
     orion_log::install();
+    // `orion login-helper` never exposes a log window; disable the 256 KiB in-memory ring.
+    let _no_log_window = orion_log::Window::new(0);
     let settings = read(&path).and_then(|text| CommSettings::from_source(&mut source(&text)?));
     let code = orion_comm_app::login_helper::run(settings, &RecoverWith::from_env());
     ExitCode::from(u8::try_from(code).unwrap_or(1))
@@ -198,6 +200,8 @@ fn node(args: &[OsString]) -> ExitCode {
         }
     };
     orion_log::install();
+    // `orion node` never exposes a log window; disable the 256 KiB in-memory ring.
+    let _no_log_window = orion_log::Window::new(0);
     let read = read(&path).and_then(|text| {
         let mut source = source(&text)?;
         let settings = NodeSettings::from_source(&mut source)?;

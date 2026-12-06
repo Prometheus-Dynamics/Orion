@@ -392,8 +392,8 @@ impl State {
                 .ok_or_else(|| Error::UnknownTopic(name.into()))?;
             (topic.id, topic.owner, flag(&topic.properties, "persistent"))
         };
-        let frame = encode_frame_shared(id, timestamp_us, &value)?;
-        // The recipients, in a buffer kept between values.
+        // The recipients, in a buffer kept between values. Check before MessagePack encoding
+        // so unsubscribed topics pay zero encode CPU and zero `Arc<[u8]>` allocation.
         let mut targets = std::mem::take(&mut self.fanout);
         targets.clear();
         targets.extend(
@@ -405,8 +405,11 @@ impl State {
                 })
                 .map(|(cid, _)| *cid),
         );
-        for &cid in &targets {
-            self.queue(cid, Outgoing::Binary(frame.clone()), Some(id));
+        if !targets.is_empty() {
+            let frame = encode_frame_shared(id, timestamp_us, &value)?;
+            for &cid in &targets {
+                self.queue(cid, Outgoing::Binary(frame.clone()), Some(id));
+            }
         }
         self.fanout = targets;
         if self.emit_local_values || from_client.is_some() {

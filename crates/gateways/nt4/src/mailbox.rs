@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 /// Unkeyed (control) items that may be queued before a push fails. A consumer that far behind is
 /// not keeping up with the topic table at all.
-pub(crate) const CONTROL_CAPACITY: usize = 65_536;
+pub(crate) const CONTROL_CAPACITY: usize = 4_096;
 
 /// Why a push failed. The item is returned to the caller.
 #[derive(Debug, PartialEq, Eq)]
@@ -122,9 +122,12 @@ where
         if let Some(k) = &key {
             inner.pending.insert(k.clone(), seq);
         }
+        let was_empty = inner.queue.is_empty();
         inner.queue.push_back(Entry { seq, key, item });
         drop(inner);
-        self.shared.ready.notify_one();
+        if was_empty {
+            self.shared.ready.notify_one();
+        }
         Ok(())
     }
 

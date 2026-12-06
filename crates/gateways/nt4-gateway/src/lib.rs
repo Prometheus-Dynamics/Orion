@@ -147,8 +147,9 @@ impl Gateway {
             let mut interval = tokio::time::interval(task_period.get());
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                let poll_out = running.borrow().has_outgoing();
                 tokio::select! {
-                    _ = interval.tick() => running.borrow_mut().turn(&mut table),
+                    _ = interval.tick(), if poll_out => running.borrow_mut().turn(&mut table),
                     _ = task_wake.notified() => {
                         interval = tokio::time::interval(task_period.get());
                         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

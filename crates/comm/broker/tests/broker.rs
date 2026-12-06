@@ -764,3 +764,36 @@ fn a_ring_of_another_layout_is_refused_with_both_layouts_and_what_to_do() {
         publisher.declare("cpu.temp", 8).await;
     });
 }
+
+#[test]
+fn in_process_offboard_wake_fires_without_eventfd_syscall() {
+    run(async {
+        let board = board(Security::Off, BrokerConfig::default());
+        let wakes = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+        let counter = std::rc::Rc::clone(&wakes);
+        board
+            .topics
+            .borrow_mut()
+            .set_offboard_wake(std::rc::Rc::new(move || {
+                counter.set(counter.get() + 1);
+            }));
+        let mut publisher = board.client("sensor").await;
+        let _ = publisher.declare("imu.data", 8).await;
+        let wire = Wire::Mem(board.connector.connect_without_descriptors(USER));
+        let mut sub = Client::open(wire, "offboard").await;
+        let _ = sub.subscribe("imu.data", None, b"").await;
+        let _ = sub.next().await;
+        let _ = sub.next().await;
+        let id = board
+            .topics
+            .borrow()
+            .find(&"imu.data".parse().expect("name"))
+            .expect("topic");
+        let mut writing = {
+            let topics = board.topics.borrow();
+            orion_broker::Writing::new(topics.get(id).expect("topic")).expect("writing")
+        };
+        writing.wake();
+        assert_eq!(wakes.get(), 1);
+    });
+}

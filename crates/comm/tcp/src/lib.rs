@@ -128,6 +128,31 @@ impl FrameRead for TcpRead {
     }
 }
 
+/// Writes two slices with `write_vectored`, looping on partial writes so single-frame sends
+/// avoid copying the payload into `TcpWrite::buf`.
+async fn write_all_pair(stream: &mut OwnedWriteHalf, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
+    while !a.is_empty() {
+        let bufs = [io::IoSlice::new(a), io::IoSlice::new(b)];
+        let n = stream.write_vectored(&bufs).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        if n < a.len() {
+            a = &a[n..];
+        } else {
+            b = &b[n - a.len()..];
+            a = &[];
+        }
+    }
+    if !b.is_empty() {
+        stream.write_all(b).await?;
+    }
+    Ok(())
+}
+
 impl FrameWrite for TcpWrite {
     async fn send(&mut self, frame: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
         self.send_more(frame, fds, false).await
@@ -141,6 +166,10 @@ impl FrameWrite for TcpWrite {
             ));
         }
         let prefix = (frame.len() as u32).to_le_bytes();
+        // Zero-copy fast path for large single plain frames when no burst is already buffered.
+        if !more && self.buf.is_empty() && self.seal.is_none() && frame.len() >= 4096 {
+            return write_all_pair(&mut self.stream, &prefix, frame).await;
+        }
         let total = 4 + frame.len() + if self.seal.is_some() { TAG_LEN } else { 0 };
         if !self.buf.is_empty() && self.buf.len() + total > TX_BUF {
             self.stream.write_all(&self.buf).await?;
@@ -155,6 +184,9 @@ impl FrameWrite for TcpWrite {
         if !more || self.buf.len() >= TX_BUF {
             self.stream.write_all(&self.buf).await?;
             self.buf.clear();
+            if self.buf.capacity() > 128 * 1024 {
+                self.buf.shrink_to(64 * 1024);
+            }
         }
         Ok(())
     }
@@ -280,7 +312,8 @@ fn connection(
         write: TcpWrite {
             stream: write,
             seal: writing,
-            buf: Vec::with_capacity(TX_BUF),
+            // Grow lazily only when coalescing multi-frame bursts or sealing frames.
+            buf: Vec::new(),
         },
         principal,
         peer_key,

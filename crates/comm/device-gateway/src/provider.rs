@@ -14,6 +14,9 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::{DeviceGateway, Offers};
 
+/// Initial scratch buffer size; grows up to [`MAX_FRAME`] only if a device advertises a large
+/// list of topics/actions.
+const INITIAL_BUF: usize = 4 * 1024;
 /// The largest frame either way.
 const MAX_FRAME: usize = 64 * 1024;
 
@@ -55,10 +58,35 @@ struct Scratch {
 impl Session {
     async fn send<B: Body>(&mut self, body: &B) -> std::io::Result<u16> {
         self.seq = self.seq.wrapping_add(1);
-        let len = encode_body(body, self.seq, &mut self.out)
-            .map_err(|_| std::io::Error::other("a record too large for a frame"))?;
+        let len = loop {
+            match encode_body(body, self.seq, &mut self.out) {
+                Ok(len) => break len,
+                Err(_) if self.out.len() < MAX_FRAME => {
+                    let next = (self.out.len() * 2).min(MAX_FRAME);
+                    self.out.resize(next, 0);
+                }
+                Err(_) => return Err(std::io::Error::other("a record too large for a frame")),
+            }
+        };
         self.connection.send(&self.out[..len], &[]).await?;
         Ok(self.seq)
+    }
+}
+
+fn encode_growing<E>(
+    buf: &mut Vec<u8>,
+    max: usize,
+    encode: impl Fn(&mut [u8]) -> Result<usize, E>,
+) -> Result<usize, WriteError> {
+    loop {
+        match encode(buf) {
+            Ok(len) => return Ok(len),
+            Err(_) if buf.len() < max => {
+                let next = (buf.len() * 2).min(max);
+                buf.resize(next, 0);
+            }
+            Err(_) => return Err(WriteError::Encode("too much for a record")),
+        }
     }
 }
 
@@ -77,19 +105,19 @@ async fn run(
     let mut session = Session {
         connection,
         seq: 0,
-        out: vec![0; MAX_FRAME],
+        out: vec![0; INITIAL_BUF],
     };
     let mut scratch = Scratch {
-        attributes: vec![0; MAX_FRAME / 2],
-        value: vec![0; MAX_FRAME / 2],
+        attributes: vec![0; INITIAL_BUF],
+        value: vec![0; INITIAL_BUF],
     };
-    let mut buf = vec![0_u8; MAX_FRAME];
+    let mut buf = vec![0_u8; INITIAL_BUF];
     let mut fds = FdSet::default();
     session
         .send(&Hello {
             name: "device-gateway",
             roles: Roles::PROVIDER,
-            max_frame: MAX_FRAME as u32,
+            max_frame: INITIAL_BUF as u32,
             revision: frame::INTERFACE_REVISION,
             level: frame::INTERFACE_LEVEL,
         })
@@ -209,8 +237,9 @@ async fn write(
         actions: List::new(&actions),
         labels: List::default(),
     };
-    let len = encode_fields(&description, &mut scratch.attributes)
-        .map_err(|_| WriteError::Encode("too much for a record"))?;
+    let len = encode_growing(&mut scratch.attributes, MAX_FRAME / 2, |out| {
+        encode_fields(&description, out)
+    })?;
     let record = ResourceRecord {
         name: resource,
         kind: "device",
@@ -218,8 +247,9 @@ async fn write(
         state,
         attributes: Bytes(&scratch.attributes[..len]),
     };
-    let len = encode_fields(&record, &mut scratch.value)
-        .map_err(|_| WriteError::Encode("too much for a record"))?;
+    let len = encode_growing(&mut scratch.value, MAX_FRAME / 2, |out| {
+        encode_fields(&record, out)
+    })?;
     let entries = [RecordEntry {
         class: RecordClass::Resource,
         key: name,

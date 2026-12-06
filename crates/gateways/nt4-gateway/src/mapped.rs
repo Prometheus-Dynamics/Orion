@@ -421,6 +421,12 @@ impl Mapped {
         let _ = self.reconfigure(Vec::new(), &[], 1024, far, sessions);
     }
 
+    /// Whether any fields are mapped outbound to NT4.
+    #[must_use]
+    pub fn has_outgoing(&self) -> bool {
+        !self.out.is_empty()
+    }
+
     /// One period: every field that goes to NT4 is looked at, set on `far` if it has a
     /// newer sample, and withdrawn if its value has expired.
     pub fn turn(&mut self, far: &mut impl Far) {

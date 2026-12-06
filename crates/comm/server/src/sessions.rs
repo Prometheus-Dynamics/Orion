@@ -398,6 +398,17 @@ impl Sessions {
         fds: impl IntoIterator<Item = OwnedFd>,
         delivery: Delivery,
     ) -> Result<(), Error> {
+        let Some(entry) = self
+            .slots
+            .get(session.slot())
+            .and_then(Option::as_ref)
+            .filter(|entry| entry.info.id == session && !entry.closing)
+        else {
+            return Err(Error::NotFound);
+        };
+        if entry.gone {
+            return Ok(());
+        }
         let payload_len = encode(frame::payload_area(&mut self.scratch))?;
         self.finish_send(session, kind, None, payload_len, fds, delivery)
     }
@@ -471,13 +482,20 @@ impl Sessions {
             return Err(Error::Busy);
         }
         let header = FrameHeader::new(kind, entry.out_seq);
-        let encoded = match payload {
-            Some(bytes) => frame::encode(header, bytes, &mut self.scratch),
-            None => frame::encode_in_place(header, payload_len, &mut self.scratch),
-        }
-        .map_err(|_| Error::BufferTooSmall)?;
         let was_empty = entry.outbox.is_empty();
-        let _ = entry.outbox.push(&self.scratch[..encoded], fds, limit);
+        match payload {
+            Some(bytes) => {
+                entry
+                    .outbox
+                    .push_frame(header, bytes, fds, limit)
+                    .map_err(|()| Error::BufferTooSmall)?;
+            }
+            None => {
+                let encoded = frame::encode_in_place(header, payload_len, &mut self.scratch)
+                    .map_err(|_| Error::BufferTooSmall)?;
+                let _ = entry.outbox.push(&self.scratch[..encoded], fds, limit);
+            }
+        }
         entry.out_seq = entry.out_seq.wrapping_add(1);
         if was_empty {
             entry.wake.notify_one();

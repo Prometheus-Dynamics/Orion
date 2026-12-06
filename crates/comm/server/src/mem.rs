@@ -38,7 +38,9 @@ impl Pipe {
     fn new(capacity: usize) -> Rc<Self> {
         Rc::new(Self {
             state: RefCell::new(PipeState {
-                bytes: VecDeque::with_capacity(capacity),
+                // Grow lazily up to `capacity` so low-traffic in-memory links (such as the
+                // device-gateway provider) do not pin 256 KiB per direction upfront.
+                bytes: VecDeque::new(),
                 frames: VecDeque::new(),
                 fds: VecDeque::new(),
                 capacity,

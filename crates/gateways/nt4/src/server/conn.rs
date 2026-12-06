@@ -105,7 +105,8 @@ pub(super) async fn serve(
 
     let (tx, mut rx) = mailbox::channel(CONTROL_CAPACITY);
     let client = lock(&state).add_client(name, tx);
-    let idle = tokio::time::sleep_until(Instant::now() + liveness.timeout);
+    let mut deadline = Instant::now() + liveness.timeout;
+    let idle = tokio::time::sleep_until(deadline);
     tokio::pin!(idle);
     let mut ping = tokio::time::interval(liveness.ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -113,8 +114,8 @@ pub(super) async fn serve(
         tokio::select! {
             incoming = read.next(MAX_MESSAGE) => match incoming {
                 Ok(Some(heard_what)) => {
-                    // A pong counts: the client's WebSocket answers the pings below.
-                    idle.as_mut().reset(Instant::now() + liveness.timeout);
+                    // Lazy deadline advance: avoid timer-wheel churn on every incoming message.
+                    deadline = Instant::now() + liveness.timeout;
                     match heard_what {
                         Heard::Text => match std::str::from_utf8(read.message()) {
                             Ok(text) => handle_text(&state, client, text),
@@ -127,18 +128,31 @@ pub(super) async fn serve(
                 Ok(None) | Err(_) => break,
             },
             _ = ping.tick() => {
-                if write.ping().await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(liveness.timeout, write.ping()).await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
             }
-            () = &mut idle => break,
+            () = &mut idle => {
+                if Instant::now() < deadline {
+                    idle.as_mut().reset(deadline);
+                } else {
+                    break;
+                }
+            }
             outgoing = rx.recv() => {
                 let sent = match outgoing {
-                    Some(Outgoing::Text(text)) => write.send_text(&text).await,
-                    Some(Outgoing::Binary(bytes)) => write.send_binary(&bytes).await,
+                    Some(Outgoing::Text(text)) => {
+                        tokio::time::timeout(liveness.timeout, write.send_text(&text)).await
+                    }
+                    Some(Outgoing::Binary(bytes)) => {
+                        tokio::time::timeout(liveness.timeout, write.send_binary(&bytes)).await
+                    }
                     None => break,
                 };
-                if sent.is_err() {
+                if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
             }
