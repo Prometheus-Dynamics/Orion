@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::SampleTime;
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
@@ -18,6 +18,7 @@ use orion_device_topics::{
     TopicSpec, Topics, tag_family,
 };
 
+use super::clock::ClockHandle;
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -171,8 +172,10 @@ pub fn spawn_camera_host(
     addr: SocketAddr,
     drop_chunk_frame_seq: u32,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<CameraHostReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, CAM_RX, CAM_TX>::client(PollTcp::connect(addr), "preview-cam-0");
         let mut topics = Topics::<2>::new(&CAM_TOPICS);
@@ -185,10 +188,9 @@ pub fn spawn_camera_host(
         let mut next_tag_us = 0_u64;
         let mut pending_tags: Option<(u64, [DenseTagEntry; 16])> = None;
         let mut dropped_chunk_injected = false;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
             });
@@ -200,8 +202,9 @@ pub fn spawn_camera_host(
             }
 
             if sh.start.load(Ordering::Acquire) {
+                let clk_us = clk.now_us();
                 let host_us = now_host_us();
-                if next_prev_us == 0 || host_us >= next_prev_us {
+                if next_prev_us == 0 || clk_us >= next_prev_us {
                     let seq = ppub.next_seq();
                     if (seq & 1) == 1 {
                         fill_pattern(&mut jpeg_buf, seq, 0x22);
@@ -210,20 +213,11 @@ pub fn spawn_camera_host(
                         fill_pattern(&mut btc4_buf, seq, 0x77);
                         let _ = ppub.submit(PreviewCodec::Btc4, 320, 240, host_us, &btc4_buf);
                     }
-                    next_prev_us =
-                        if next_prev_us == 0 || host_us > next_prev_us + PREVIEW_PERIOD_US * 2 {
-                            host_us + PREVIEW_PERIOD_US
-                        } else {
-                            next_prev_us + PREVIEW_PERIOD_US
-                        };
+                    next_prev_us = clk_us + PREVIEW_PERIOD_US;
                 }
-                if pending_tags.is_none() && (next_tag_us == 0 || host_us >= next_tag_us) {
+                if pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
                     pending_tags = Some((host_us, make_tags_16(tpub.next_seq())));
-                    next_tag_us = if next_tag_us == 0 || host_us > next_tag_us + TAG_PERIOD_US * 2 {
-                        host_us + TAG_PERIOD_US
-                    } else {
-                        next_tag_us + TAG_PERIOD_US
-                    };
+                    next_tag_us = clk_us + TAG_PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(16, |link| -> Result<bool, ()> {
@@ -263,6 +257,7 @@ pub fn spawn_camera_host(
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -355,8 +350,10 @@ pub fn spawn_tcp_peer(
     pidx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerReceiverReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = match pidx {
             0 => "preview-usbncm-1",
             1 => "preview-wifi-2",
@@ -365,9 +362,8 @@ pub fn spawn_tcp_peer(
         let mut port =
             SocketPort::<PollTcp, PEER_RX, PEER_TX>::client(PollTcp::connect(addr), name);
         let mut st = PeerState::new(pidx);
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.subs.poll(link, t);
@@ -375,6 +371,7 @@ pub fn spawn_tcp_peer(
             if subs_ready(&st.subs) {
                 sh.ready[pidx + 1].store(true, Ordering::Release);
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(port.stats())
@@ -385,16 +382,17 @@ pub fn spawn_pty_peer(
     pidx: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerReceiverReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, PEER_RX, PEER_TX, 512>::new(
             PollPty::new(master),
             "preview-uart-4",
         );
         let mut st = PeerState::new(pidx);
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.subs.poll(link, t);
@@ -402,6 +400,7 @@ pub fn spawn_pty_peer(
             if subs_ready(&st.subs) {
                 sh.ready[pidx + 1].store(true, Ordering::Release);
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(port.stats())

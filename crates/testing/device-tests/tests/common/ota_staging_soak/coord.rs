@@ -21,6 +21,7 @@ use super::{
     Shared, TAG_PERIOD_US, make_firmware_image,
 };
 use crate::common::PollTcp;
+use crate::common::clock::ClockHandle;
 
 pub struct CoordReport {
     pub port: PortStats,
@@ -61,8 +62,13 @@ fn all_subs_open<const N: usize>(subs: &Subscriptions<N>) -> bool {
 }
 
 /// MCU 101 (Ethernet/TCP): `FleetOtaStagingCoordinator<8>` + concurrent 60 Hz 16-tag publisher.
-pub fn spawn_coord_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordReport> {
+pub fn spawn_coord_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<CoordReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             "ota-coord",
@@ -92,9 +98,9 @@ pub fn spawn_coord_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordRep
         let mut next_tag_us = 0_u64;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
-            let now_us = sh.now_us();
-            let now_ns = now_us * 1_000;
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
+            let clk_ns = clk_us * 1_000;
 
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
@@ -102,7 +108,7 @@ pub fn spawn_coord_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordRep
                     if s.time_ns > 0 {
                         oa_delivery_us.push(sh.now_us().saturating_sub(s.time_ns / 1_000));
                     }
-                    match coord.ingest_ack(s.payload, sh.now_us() * 1_000) {
+                    match coord.ingest_ack(s.payload, clk_ns) {
                         OtaAckIngestOutcome::AllVerifiedReadyToCommit(cm) => {
                             pending_manifest = Some(cm);
                         }
@@ -154,30 +160,30 @@ pub fn spawn_coord_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordRep
                             &active_image,
                             CHUNK_SIZE,
                             OM_FLAG_REQUIRE_ALL_NODES | OM_FLAG_URGENT,
-                            now_ns,
+                            clk_ns,
                         )
                         .expect("begin_rollout");
                     pending_manifest = Some(m);
                     manifest_sent_us = 0;
-                    next_chunk_us = now_us + 8_000;
+                    next_chunk_us = clk_us + 8_000;
                 }
 
                 if pending_manifest.is_none() {
-                    if let Some(abort_m) = coord.poll_deadlines(now_ns) {
+                    if let Some(abort_m) = coord.poll_deadlines(clk_ns) {
                         pending_manifest = Some(abort_m);
-                    } else if let Some(nudge_m) = coord.poll_manifest_nudge(now_ns) {
+                    } else if let Some(nudge_m) = coord.poll_manifest_nudge(clk_ns) {
                         pending_manifest = Some(nudge_m);
                     }
                 }
 
-                if pending_tags.is_none() && (next_tag_us == 0 || now_us >= next_tag_us) {
-                    pending_tags = Some((now_us, make_tags_16(tag_pub.next_seq())));
-                    next_tag_us = now_us + TAG_PERIOD_US;
+                if pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
+                    pending_tags = Some((sh.now_us(), make_tags_16(tag_pub.next_seq())));
+                    next_tag_us = clk_us + TAG_PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(8, |link| -> Result<bool, ()> {
                     pacer.schedule_one(link, |lane, link| {
-                        let cur_us = sh.now_us();
+                        let cur_us = clk.now_us();
                         let cur_ns = cur_us * 1_000;
                         match lane {
                             Lane::Urgent => {
@@ -290,6 +296,7 @@ pub fn spawn_coord_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordRep
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 

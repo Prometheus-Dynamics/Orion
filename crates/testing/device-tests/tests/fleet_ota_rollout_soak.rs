@@ -6,10 +6,11 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::ota_rollout_soak::{
     PEER_IDS, RELEASE_2, Shared, spawn_mcu0_primary, spawn_mcu1_runner_up, spawn_pty_follower,
     spawn_tcp_follower,
@@ -48,12 +49,13 @@ fn run_ota_rollout_soak(
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
     sh.mcu1_next_rid.store(3, Ordering::Release);
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let m0_h = spawn_mcu0_primary(tcp_addr, Arc::clone(&sh));
-    let m1_h = spawn_mcu1_runner_up(tcp_addr, Arc::clone(&sh));
-    let f0_h = spawn_tcp_follower(0, tcp_addr, Arc::clone(&sh));
-    let f1_h = spawn_tcp_follower(1, tcp_addr, Arc::clone(&sh));
-    let f2_h = spawn_pty_follower(2, pty_master, Arc::clone(&sh));
+    let m0_h = spawn_mcu0_primary(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let m1_h = spawn_mcu1_runner_up(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let f0_h = spawn_tcp_follower(0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let f1_h = spawn_tcp_follower(1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let f2_h = spawn_pty_follower(2, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected & subscribed", || {
         sh.all_ready().then_some(())
@@ -177,7 +179,7 @@ fn run_ota_rollout_soak(
     let run_elapsed = run_t0.elapsed();
     let split_brain = sh.split_brain_ticks.load(Ordering::Acquire);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let m0 = m0_h.join().expect("m0 join");
     let m1 = m1_h.join().expect("m1 join");
@@ -186,9 +188,11 @@ fn run_ota_rollout_soak(
         f1_h.join().expect("f1 join"),
         f2_h.join().expect("f2 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet ota rollout teardown");
 
     assert_eq!(split_brain, 0, "ZERO split-brain invariant violated!");
     assert_eq!(m0.port.busy_drops, 0);

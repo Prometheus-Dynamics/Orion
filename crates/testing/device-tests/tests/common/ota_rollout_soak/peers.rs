@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion_device_core::{PortStats, SocketPort, StreamPort};
 use orion_device_topics::{
@@ -20,10 +20,16 @@ use super::{
     MCU1_SUBS, MCU1_TOPICS, Mcu1RolloutReport, PEER_IDS, PRIORITIES, RELEASE_2, RELEASE_BAD,
     Shared, elector_cfg, now_host_us, plan_for, subs_ready, topics_ready_exact,
 };
+use crate::common::clock::ClockHandle;
 use crate::common::{PollPty, PollTcp};
 
-pub fn spawn_mcu1_runner_up(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu1RolloutReport> {
+pub fn spawn_mcu1_runner_up(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<Mcu1RolloutReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, MCU_RX, MCU_TX>::client(PollTcp::connect(addr), "otar-ncm-1");
         let mut topics = Topics::<3>::new(&MCU1_TOPICS);
@@ -41,10 +47,9 @@ pub fn spawn_mcu1_runner_up(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu
         let mut tag_lat_us = Vec::with_capacity(512);
         let mut last_cmd = 0_u32;
         let mut rollout_start_us = 0_u64;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -159,6 +164,7 @@ pub fn spawn_mcu1_runner_up(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu
                         .unwrap_or(false))
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(1, false);
@@ -302,8 +308,10 @@ pub fn spawn_tcp_follower(
     fidx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<FollowerRolloutReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = if fidx == 0 {
             "otar-wifi-2"
         } else {
@@ -312,9 +320,8 @@ pub fn spawn_tcp_follower(
         let mut port = SocketPort::<PollTcp, MCU_RX, MCU_TX>::client(PollTcp::connect(addr), name);
         let mut st = FollowerState::new(fidx);
         let board_idx = fidx + 2;
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -330,7 +337,7 @@ pub fn spawn_tcp_follower(
                 sh.elected[board_idx]
                     .store(st.elector.elected_peer_id().unwrap_or(0), Ordering::Release);
                 st.rsub.sync_elector(&st.elector);
-                st.maybe_health_tick(host_us, &sh);
+                st.maybe_health_tick(clk.now_us(), &sh);
                 let _ = port.pump_burst_n(12, |link| -> Result<bool, ()> {
                     let hns = now_host_us() * 1_000;
                     if st
@@ -353,6 +360,7 @@ pub fn spawn_tcp_follower(
                         .unwrap_or(false))
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(board_idx, false);
@@ -364,15 +372,16 @@ pub fn spawn_pty_follower(
     fidx: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<FollowerRolloutReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             StreamPort::<PollPty, MCU_RX, MCU_TX>::new(PollPty::new(master), "otar-uart-4");
         let mut st = FollowerState::new(fidx);
         let board_idx = fidx + 2;
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -388,7 +397,7 @@ pub fn spawn_pty_follower(
                 sh.elected[board_idx]
                     .store(st.elector.elected_peer_id().unwrap_or(0), Ordering::Release);
                 st.rsub.sync_elector(&st.elector);
-                st.maybe_health_tick(host_us, &sh);
+                st.maybe_health_tick(clk.now_us(), &sh);
                 let _ = port.pump_burst_n(12, |link| -> Result<bool, ()> {
                     let hns = now_host_us() * 1_000;
                     if st
@@ -411,6 +420,7 @@ pub fn spawn_pty_follower(
                         .unwrap_or(false))
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(board_idx, false);

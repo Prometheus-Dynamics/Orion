@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
 use orion_device_topics::{
@@ -19,8 +19,9 @@ use orion_device_topics::{
 use super::{
     DEVICE_RX, DEVICE_TX, IMAGE_BYTES, INITIAL_FW_VERSION, NODE_102_SUBS, NODE_102_TOPICS,
     NODE_103_TOPICS, NODE_104_TOPICS, NODE_105_TOPICS, NODE_IDS, NODE_OTA_SUBS, Shared,
-    TOTAL_CHUNKS, swap_symlink,
+    TOTAL_CHUNKS,
 };
+use crate::common::clock::{ClockHandle, swap_symlink};
 use crate::common::{PollPty, PollTcp, pty};
 
 pub struct NodeReport {
@@ -62,8 +63,13 @@ fn queue_ack(slot: &mut Option<OtaAckFrame>, next: OtaAckFrame) {
 }
 
 /// MCU 102 (USB-NCM/TCP): nominal clean OTA stager + concurrent 60 Hz 16-tag subscriber.
-pub fn spawn_nominal_tag_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_nominal_tag_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "ota-n102");
         let mut topics = Topics::<1>::new(&NODE_102_TOPICS);
@@ -79,12 +85,13 @@ pub fn spawn_nominal_tag_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
         let mut tag_lat_us = Vec::with_capacity(256);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
                     let lat = if s.time_ns > 0 {
-                        Some(sh.now_us().saturating_sub(s.time_ns / 1_000))
+                        Some(clk_us.saturating_sub(s.time_ns / 1_000))
                     } else {
                         None
                     };
@@ -158,6 +165,7 @@ pub fn spawn_nominal_tag_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
                     _ => Ok(false),
                 })
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -177,8 +185,13 @@ pub fn spawn_nominal_tag_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
 
 /// MCU 103 (Wi-Fi/TCP): drops selected initial broadcast chunks (triggering selective
 /// `missing_window_mask` unicast retransmits) and rejects 4/4 corrupt-CRC `OC` chunks fail-closed.
-pub fn spawn_drop_corrupt_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_drop_corrupt_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "ota-n103");
         let mut topics = Topics::<1>::new(&NODE_103_TOPICS);
@@ -193,12 +206,13 @@ pub fn spawn_drop_corrupt_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<N
         let mut oc_delivery_us = Vec::with_capacity(128);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
                     let lat = if s.time_ns > 0 {
-                        Some(sh.now_us().saturating_sub(s.time_ns / 1_000))
+                        Some(clk_us.saturating_sub(s.time_ns / 1_000))
                     } else {
                         None
                     };
@@ -281,6 +295,7 @@ pub fn spawn_drop_corrupt_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<N
                     _ => Ok(false),
                 })
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -300,8 +315,13 @@ pub fn spawn_drop_corrupt_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<N
 
 /// MCU 104 (Wi-Fi/TCP): injects a flash bit-flip during the configured rollback rollout to trigger
 /// fail-closed `CrcMismatch` -> fleet `AbortRollback`, and drops 2 chunks during the commit rollout.
-pub fn spawn_rollback_drop_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_rollback_drop_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "ota-n104");
         let mut topics = Topics::<1>::new(&NODE_104_TOPICS);
@@ -317,12 +337,13 @@ pub fn spawn_rollback_drop_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
         let mut oc_delivery_us = Vec::with_capacity(128);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
                     let lat = if s.time_ns > 0 {
-                        Some(sh.now_us().saturating_sub(s.time_ns / 1_000))
+                        Some(clk_us.saturating_sub(s.time_ns / 1_000))
                     } else {
                         None
                     };
@@ -413,6 +434,7 @@ pub fn spawn_rollback_drop_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
                     _ => Ok(false),
                 })
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -437,8 +459,10 @@ pub fn spawn_pty_resume_mcu(
     master: File,
     pty_link: PathBuf,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = Some(StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             "ota-pty4",
@@ -453,18 +477,19 @@ pub fn spawn_pty_resume_mcu(
         let mut last_port_stats = PortStats::default();
         let mut om_delivery_us = Vec::with_capacity(64);
         let mut oc_delivery_us = Vec::with_capacity(128);
-        let mut unplugged_at: Option<Instant> = None;
+        let mut unplugged_at_ms: Option<u32> = None;
         let mut reconnected = false;
         let mut reconnect_t0_us = 0_u64;
         let mut recorded_rec = false;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
 
             // Trigger mid-transfer PTY hot-unplug once 5 chunks of the target rollout are staged.
             let unplug_rollout = sh.n105_unplug_on_rollout.load(Ordering::Acquire);
             if unplug_rollout != 0
-                && unplugged_at.is_none()
+                && unplugged_at_ms.is_none()
                 && stager
                     .active_manifest()
                     .map(|m| m.rollout_id == unplug_rollout)
@@ -476,14 +501,14 @@ pub fn spawn_pty_resume_mcu(
                 }
                 let _ = std::fs::remove_file(&pty_link);
                 pending_ack = None;
-                unplugged_at = Some(Instant::now());
+                unplugged_at_ms = Some(now_ms);
                 sh.n105_unplugged_mid.store(true, Ordering::Release);
             }
 
-            // Replug fresh PTY after 60 ms so initial broadcast finishes while 105 is offline.
-            if let Some(t_unplug) = unplugged_at
+            // Replug fresh PTY after 60 ms logical time so initial broadcast finishes while offline.
+            if let Some(t_unplug) = unplugged_at_ms
                 && !reconnected
-                && t_unplug.elapsed() >= Duration::from_millis(60)
+                && now_ms.wrapping_sub(t_unplug) >= 60
             {
                 reconnected = true;
                 reconnect_t0_us = sh.now_us();
@@ -502,7 +527,7 @@ pub fn spawn_pty_resume_mcu(
                     let _ = topics.handle(frame);
                     if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
                         let lat = if s.time_ns > 0 {
-                            Some(sh.now_us().saturating_sub(s.time_ns / 1_000))
+                            Some(clk_us.saturating_sub(s.time_ns / 1_000))
                         } else {
                             None
                         };
@@ -576,6 +601,7 @@ pub fn spawn_pty_resume_mcu(
                 });
                 last_port_stats = p.stats();
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 

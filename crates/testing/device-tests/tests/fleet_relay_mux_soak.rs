@@ -10,11 +10,12 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_device_topics::RelaySinkState;
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::relay_mux_soak::{
     Shared, spawn_corrupt_sink, spawn_fast_sink, spawn_reconnect_pty_sink, spawn_slow_sink,
     spawn_source_mcu,
@@ -32,12 +33,13 @@ fn run_relay_mux_soak(min_post_reconnect: u32, min_tags: u32, print_report: bool
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let src_h = spawn_source_mcu(tcp_addr, Arc::clone(&sh));
-    let s1_h = spawn_fast_sink(tcp_addr, Arc::clone(&sh));
-    let s2_h = spawn_slow_sink(tcp_addr, Arc::clone(&sh));
-    let s3_h = spawn_corrupt_sink(tcp_addr, Arc::clone(&sh));
-    let s4_h = spawn_reconnect_pty_sink(pty_master, pty_link, Arc::clone(&sh));
+    let src_h = spawn_source_mcu(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let s1_h = spawn_fast_sink(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let s2_h = spawn_slow_sink(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let s3_h = spawn_corrupt_sink(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let s4_h = spawn_reconnect_pty_sink(pty_master, pty_link, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected & subscribed", || {
         sh.all_ready().then_some(())
@@ -107,11 +109,13 @@ fn run_relay_mux_soak(min_post_reconnect: u32, min_tags: u32, print_report: bool
     let s_slow = s2_h.join().expect("slow sink join");
     let s_corrupt = s3_h.join().expect("corrupt sink join");
     let s_rec = s4_h.join().expect("reconnect sink join");
+    drop(sim_clk);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet relay mux teardown");
 
     let [sn_fast, sn_slow, sn_corrupt, sn_rec] = src.sinks;
     let tag_sub = s_fast.tag_sub.expect("fast sink tag stats");

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
 use orion_device_topics::{
@@ -22,8 +22,9 @@ use super::{
     CORRUPT_SINK_ID, CORRUPT_SINK_TOPICS, DEVICE_RX, DEVICE_TX, FAST_SINK_ID, FAST_SINK_SUBS,
     FAST_SINK_TOPICS, FRAME_PAYLOAD_LEN, FRAME_PERIOD_US, RECONNECT_SINK_ID, RECONNECT_SINK_TOPICS,
     SINK_FRAME_SUB, SINK_IDS, SLOW_SINK_DELAY_MS, SLOW_SINK_ID, SLOW_SINK_TOPICS, SOURCE_ID,
-    SOURCE_SUBS, SOURCE_TOPICS, Shared, fill_payload, swap_symlink, verify_payload,
+    SOURCE_SUBS, SOURCE_TOPICS, Shared, fill_payload, verify_payload,
 };
+use crate::common::clock::{ClockHandle, swap_symlink};
 use crate::common::{PollPty, PollTcp, pty};
 
 pub struct SourceReport {
@@ -83,8 +84,13 @@ fn all_subs_open<const N: usize>(subs: &Subscriptions<N>) -> bool {
 
 /// Source MCU 101 (Ethernet/TCP): 60 Hz BTC4 relay fan-out via `FleetRelayMux<4>` + concurrent
 /// 60 Hz 16-tag `DenseTagPublisher`.
-pub fn spawn_source_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SourceReport> {
+pub fn spawn_source_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<SourceReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "rmux-src");
         let mut topics = Topics::<2>::new(&SOURCE_TOPICS);
@@ -110,8 +116,8 @@ pub fn spawn_source_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SourceR
         let mut fast_ack_rtt_us = Vec::with_capacity(256);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
-            let now_us = sh.now_us();
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
 
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
@@ -149,12 +155,12 @@ pub fn spawn_source_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SourceR
                         assert!(mux.register_sink(sid, now_ms));
                     }
                     registered = true;
-                    next_frame_us = now_us;
+                    next_frame_us = clk_us;
                 }
 
                 mux.poll_stale(now_ms);
 
-                if now_us >= next_frame_us {
+                if clk_us >= next_frame_us {
                     let seq = mux.latest_seq().wrapping_add(1).max(1);
                     fill_payload(seq, &mut payload);
                     let is_kf = seq == 1 || (seq & 15) == 0;
@@ -167,14 +173,14 @@ pub fn spawn_source_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SourceR
                     if pending_tags.is_none() {
                         pending_tags = Some((submit_t, make_tags_16(tpub.next_seq())));
                     }
-                    next_frame_us = submit_t + FRAME_PERIOD_US;
+                    next_frame_us = clk_us + FRAME_PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(12, |link| -> Result<bool, ()> {
                     pacer.schedule_one(link, |lane, link| match lane {
                         Lane::Urgent => {
                             let tus = sh.now_us();
-                            let tms = sh.now_ms();
+                            let tms = clk.now_ms();
                             Ok(mux
                                 .poll_publish(&mut topics, link, (0, 0), tms, tus, tus * 1_000)
                                 .unwrap_or(None)
@@ -219,6 +225,7 @@ pub fn spawn_source_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SourceR
                 }
             }
 
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -238,8 +245,13 @@ pub fn spawn_source_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SourceR
 }
 
 /// Fast Sink MCU 102 (USB-NCM/TCP): full-rate 60 Hz BTC4 relay consumer + 60 Hz 16-tag subscriber.
-pub fn spawn_fast_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkReport> {
+pub fn spawn_fast_sink(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<SinkReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "rmux-s1");
         let mut topics = Topics::<1>::new(&FAST_SINK_TOPICS);
@@ -253,7 +265,7 @@ pub fn spawn_fast_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkRepo
         let mut tag_lat_us = Vec::with_capacity(256);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -294,6 +306,7 @@ pub fn spawn_fast_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkRepo
                     _ => Ok(false),
                 })
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -312,8 +325,13 @@ pub fn spawn_fast_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkRepo
 
 /// Slow Sink MCU 103 (Wi-Fi/TCP): intentionally delays ACK by `SLOW_SINK_DELAY_MS` (~70 ms) to
 /// prove per-sink latest-frame coalescing without stalling source or fast sink.
-pub fn spawn_slow_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkReport> {
+pub fn spawn_slow_sink(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<SinkReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "rmux-s2");
         let mut topics = Topics::<1>::new(&SLOW_SINK_TOPICS);
@@ -323,10 +341,10 @@ pub fn spawn_slow_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkRepo
 
         let mut corrupt_accepted = 0_u32;
         let mut delivery_us = Vec::with_capacity(64);
-        let mut ack_release_at: Option<Instant> = None;
+        let mut ack_release_ms: Option<u32> = None;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame)
@@ -337,8 +355,7 @@ pub fn spawn_slow_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkRepo
                         corrupt_accepted += 1;
                     }
                     delivery_us.push(sh.now_us().saturating_sub(view.header.capture_ts_us));
-                    ack_release_at =
-                        Some(Instant::now() + Duration::from_millis(SLOW_SINK_DELAY_MS));
+                    ack_release_ms = Some(now_ms.wrapping_add(SLOW_SINK_DELAY_MS as u32));
                 }
             });
 
@@ -354,7 +371,7 @@ pub fn spawn_slow_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkRepo
                 sh.ready[2].store(true, Ordering::Release);
             }
 
-            let allow_ack = ack_release_at.is_none_or(|t| Instant::now() >= t);
+            let allow_ack = ack_release_ms.is_none_or(|t| now_ms.wrapping_sub(t) < 0x8000_0000);
             if allow_ack {
                 let _ = port.pump_burst_n(4, |link| -> Result<bool, ()> {
                     pacer.schedule_one(link, |lane, link| match lane {
@@ -365,6 +382,7 @@ pub fn spawn_slow_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkRepo
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -384,8 +402,13 @@ pub fn spawn_slow_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkRepo
 /// Corrupted-CRC Sink MCU 104 (Wi-Fi/TCP): flips a payload byte on `corrupt_104_budget` incoming
 /// `"RM"` packets addressed to 104 to prove fail-closed CRC-32C rejection, `"RA"` `CrcError`
 /// feedback, and clean recovery once corruption stops.
-pub fn spawn_corrupt_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkReport> {
+pub fn spawn_corrupt_sink(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<SinkReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "rmux-s3");
         let mut topics = Topics::<1>::new(&CORRUPT_SINK_TOPICS);
@@ -398,7 +421,7 @@ pub fn spawn_corrupt_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkR
         let mut scratch = [0_u8; RELAY_FRAME_MAX_WIRE_LEN];
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -452,6 +475,7 @@ pub fn spawn_corrupt_sink(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<SinkR
                     _ => Ok(false),
                 })
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -475,8 +499,10 @@ pub fn spawn_reconnect_pty_sink(
     master: File,
     pty_link: PathBuf,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<SinkReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = Some(StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             "rmux-pty4",
@@ -494,7 +520,7 @@ pub fn spawn_reconnect_pty_sink(
         let mut post_reconnect_keyframes = 0_u32;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
 
             if !disconnected && sh.disconnect_105.load(Ordering::Acquire) {
                 disconnected = true;
@@ -567,6 +593,7 @@ pub fn spawn_reconnect_pty_sink(
                 });
                 last_port_stats = p.stats();
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 

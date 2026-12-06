@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::SampleTime;
 use orion_device_core::{Lane, PortStats, SocketPort, TxPacer};
@@ -25,6 +25,7 @@ use orion_device_topics::{
 pub use peers::{spawn_mcu1_runner_up, spawn_pty_follower, spawn_tcp_follower};
 
 use super::PollTcp;
+use super::clock::ClockHandle;
 
 pub const BOARDS: usize = 5;
 pub const PEER_IDS: [u32; BOARDS] = [101, 102, 103, 104, 105];
@@ -343,8 +344,13 @@ pub struct FollowerRolloutReport {
     pub final_committed_hash: u64,
 }
 
-pub fn spawn_mcu0_primary(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0RolloutReport> {
+pub fn spawn_mcu0_primary(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<Mcu0RolloutReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, MCU_RX, MCU_TX>::client(PollTcp::connect(addr), "otar-eth-0");
         let mut topics = Topics::<5>::new(&MCU0_TOPICS);
@@ -367,10 +373,9 @@ pub fn spawn_mcu0_primary(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0R
         let mut fault_seq = 0_u16;
         let mut rollout_start_us = 0_u64;
         let mut clean_rollout_us = Vec::with_capacity(16);
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -499,9 +504,10 @@ pub fn spawn_mcu0_primary(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0R
                 sh.elected[0].store(elector.elected_peer_id().unwrap_or(0), Ordering::Release);
                 coord.sync_elector(&elector);
 
-                if pending_tags.is_none() && (next_tag_us == 0 || host_us >= next_tag_us) {
+                let clk_us = clk.now_us();
+                if pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
                     pending_tags = Some((host_us, make_tags_16(tpub.next_seq())));
-                    next_tag_us = host_us + TAG_PERIOD_US;
+                    next_tag_us = clk_us + TAG_PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(16, |link| -> Result<bool, ()> {
@@ -563,6 +569,7 @@ pub fn spawn_mcu0_primary(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0R
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         sh.update_coord_bit(0, false);

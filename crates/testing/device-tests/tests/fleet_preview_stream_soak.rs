@@ -13,10 +13,11 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::preview_soak::{
     BTC4_BYTES, JPEG_BYTES, Shared, spawn_camera_host, spawn_pty_peer, spawn_tcp_peer,
 };
@@ -32,12 +33,18 @@ fn run_preview_soak(target_preview_frames: u32, drop_chunk_frame_seq: u32, print
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let cam_h = spawn_camera_host(tcp_addr, drop_chunk_frame_seq, Arc::clone(&sh));
-    let p0_h = spawn_tcp_peer(0, tcp_addr, Arc::clone(&sh));
-    let p1_h = spawn_tcp_peer(1, tcp_addr, Arc::clone(&sh));
-    let p2_h = spawn_tcp_peer(2, tcp_addr, Arc::clone(&sh));
-    let p3_h = spawn_pty_peer(3, pty_master, Arc::clone(&sh));
+    let cam_h = spawn_camera_host(
+        tcp_addr,
+        drop_chunk_frame_seq,
+        Arc::clone(&sh),
+        sim_clk.handle(),
+    );
+    let p0_h = spawn_tcp_peer(0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p1_h = spawn_tcp_peer(1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p2_h = spawn_tcp_peer(2, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p3_h = spawn_pty_peer(3, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected & subscribed", || {
         sh.all_ready().then_some(())
@@ -56,7 +63,7 @@ fn run_preview_soak(target_preview_frames: u32, drop_chunk_frame_seq: u32, print
     );
 
     let run_elapsed = run_t0.elapsed();
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let cam = cam_h.join().expect("cam join");
     let peers = [
@@ -65,9 +72,11 @@ fn run_preview_soak(target_preview_frames: u32, drop_chunk_frame_seq: u32, print
         p2_h.join().expect("p2 join"),
         p3_h.join().expect("p3 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet preview stream teardown");
 
     assert!(cam.dropped_chunk_injected, "expected simulated chunk loss");
     assert_eq!(cam.port.busy_drops, 0, "cam busy_drops");
