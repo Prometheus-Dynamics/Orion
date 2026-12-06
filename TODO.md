@@ -384,13 +384,10 @@ Agreed with the libraries around Orion on 2026-11-11.
 
 - What wakes a graph. Every topic gives a subscriber something it can sleep on, so any answer works.
 - Pinning a graph to a core. A workload's placement has room for a CPU set (A9).
-- **The fleet soaks on a clock the test steps.** The five-board soaks in
-  `crates/testing/device-tests` (`fleet_*`, about 38 files) pace their simulated boards with
-  `Instant::now()` and assert rates and latencies against it, so a starved machine fails them
-  (`docs/flakes.md`). Their waits are bounded by usable time and nextest runs them a few at a
-  time; what is left is a clock the test owns: boards read it in place of the wall clock, and it
-  moves on only when every board has had its turn. Many of the files are at the 800-line limit,
-  so the clock goes in `tests/common`.
+- [x] **The fleet soaks on a clock the test steps.** All 35 five-board `fleet_*.rs` soaks in
+  `crates/testing/device-tests` now run on the shared `SteppedClock` + `UsableTimer` in
+  `tests/common/clock.rs` (`46581e39..3b25edff`, verified by `stepped_clock.rs` and 56/56
+  `orion-device-tests` passing).
 - **For a release: macOS.** CI's client tests stopped at `orion-tcp`'s
   `listen::the_way_in_listens_on_one_interface_when_told_and_none_that_is_not_there`, which
   bound `lo`, Linux's alone. The test now runs on Linux only (2026-12-04, not run on macOS: no
