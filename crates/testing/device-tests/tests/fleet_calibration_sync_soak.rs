@@ -6,13 +6,14 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_stubs::Board;
 
 use crate::common::calibration_soak::{
     PEERS, Shared, spawn_calib_host, spawn_pty_peer, spawn_tcp_peer,
 };
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::{Logic, dir, pty, settings, summarize_latencies, until};
 
 fn run_calibration_soak(valid_pairs: u32, min_tags: u32, print_report: bool) {
@@ -25,12 +26,13 @@ fn run_calibration_soak(valid_pairs: u32, min_tags: u32, print_report: bool) {
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let host_h = spawn_calib_host(tcp_addr, valid_pairs, Arc::clone(&sh));
-    let p0_h = spawn_tcp_peer(0, tcp_addr, Arc::clone(&sh));
-    let p1_h = spawn_tcp_peer(1, tcp_addr, Arc::clone(&sh));
-    let p2_h = spawn_tcp_peer(2, tcp_addr, Arc::clone(&sh));
-    let p3_h = spawn_pty_peer(3, pty_master, Arc::clone(&sh));
+    let host_h = spawn_calib_host(tcp_addr, valid_pairs, Arc::clone(&sh), sim_clk.handle());
+    let p0_h = spawn_tcp_peer(0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p1_h = spawn_tcp_peer(1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p2_h = spawn_tcp_peer(2, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p3_h = spawn_pty_peer(3, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected & subscribed", || {
         sh.all_ready().then_some(())
@@ -44,7 +46,7 @@ fn run_calibration_soak(valid_pairs: u32, min_tags: u32, print_report: bool) {
     );
 
     let run_elapsed = run_t0.elapsed();
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let host = host_h.join().expect("host join");
     let peers = [
@@ -53,9 +55,11 @@ fn run_calibration_soak(valid_pairs: u32, min_tags: u32, print_report: bool) {
         p2_h.join().expect("p2 join"),
         p3_h.join().expect("p3 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet calibration sync teardown");
 
     let expected_steps = (valid_pairs as usize) * 2 + 4;
     let expected_applied_per_peer = valid_pairs * 2 + 1;

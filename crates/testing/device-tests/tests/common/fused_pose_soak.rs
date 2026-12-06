@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::SampleTime;
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
@@ -20,6 +20,7 @@ use orion_device_topics::{
     SubscriptionHeard, SubscriptionState, Subscriptions, TopicSpec, Topics, tag_family,
 };
 
+use super::clock::ClockHandle;
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -216,8 +217,13 @@ pub struct PeerPoseReport {
     pub tag_lat_us: Vec<u64>,
 }
 
-pub fn spawn_fusion_host(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<FusionHostReport> {
+pub fn spawn_fusion_host(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<FusionHostReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, HOST_RX, HOST_TX>::client(PollTcp::connect(addr), "pose-host-0");
         let mut topics = Topics::<1>::new(&HOST_TOPICS);
@@ -239,10 +245,10 @@ pub fn spawn_fusion_host(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Fusion
 
         let mut next_tag_us = 0_u64;
         let mut pending_tags: Option<(u64, [DenseTagEntry; 16])> = None;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -253,12 +259,12 @@ pub fn spawn_fusion_host(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Fusion
                             sh.fault_cleared.store(true, Ordering::Release);
                         }
                     } else if let Ok(obs) = agg.ingest(s.payload) {
-                        let now_us = now_host_us();
                         // Measure transport latency on fresh (non-stale-probe) observations.
-                        if obs.capture_ts_us <= now_us
-                            && now_us.saturating_sub(obs.capture_ts_us) < 250_000
+                        if obs.capture_ts_us <= clk_us
+                            && clk_us.saturating_sub(obs.capture_ts_us) < 250_000
+                            && s.time_ns > 0
                         {
-                            let lat = now_us.saturating_sub(obs.capture_ts_us);
+                            let lat = now_host_us().saturating_sub(s.time_ns / 1_000);
                             all_obs_lat_us.push(lat);
                             if s.topic < 3 {
                                 tcp_obs_lat_us.push(lat);
@@ -304,14 +310,9 @@ pub fn spawn_fusion_host(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Fusion
             }
 
             if sh.start.load(Ordering::Acquire) {
-                let host_us = now_host_us();
-                if pending_tags.is_none() && (next_tag_us == 0 || host_us >= next_tag_us) {
-                    pending_tags = Some((host_us, make_tags_16(tpub.next_seq())));
-                    next_tag_us = if next_tag_us == 0 || host_us > next_tag_us + PERIOD_US * 2 {
-                        host_us + PERIOD_US
-                    } else {
-                        next_tag_us + PERIOD_US
-                    };
+                if pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
+                    pending_tags = Some((now_host_us(), make_tags_16(tpub.next_seq())));
+                    next_tag_us = clk_us + PERIOD_US;
                 }
                 let _ = port.pump_burst_n(8, |link| -> Result<bool, ()> {
                     if let Some((cap_us, ref entries)) = pending_tags
@@ -332,6 +333,7 @@ pub fn spawn_fusion_host(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Fusion
                     Ok(false)
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -353,8 +355,10 @@ pub fn spawn_tcp_pose_peer(
     pidx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerPoseReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = match pidx {
             0 => "pose-usbncm-1",
             1 => "pose-wifi-2",
@@ -369,10 +373,9 @@ pub fn spawn_tcp_pose_peer(
         let mut tag_lat_us = Vec::with_capacity(128);
         let mut next_obs_us = 0_u64;
         let mut pending_obs: Option<FusedPoseObservationFrame> = None;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame)
@@ -391,15 +394,11 @@ pub fn spawn_tcp_pose_peer(
             }
 
             if sh.start.load(Ordering::Acquire) {
-                let now_us = now_host_us();
-                if pending_obs.is_none() && (next_obs_us == 0 || now_us >= next_obs_us) {
+                let clk_us = clk.now_us();
+                if pending_obs.is_none() && (next_obs_us == 0 || clk_us >= next_obs_us) {
                     let seq = ppub.alloc_seq();
-                    pending_obs = Some(build_peer_obs(pidx, seq, now_us));
-                    next_obs_us = if next_obs_us == 0 || now_us > next_obs_us + PERIOD_US * 2 {
-                        now_us + PERIOD_US
-                    } else {
-                        next_obs_us + PERIOD_US
-                    };
+                    pending_obs = Some(build_peer_obs(pidx, seq, clk_us));
+                    next_obs_us = clk_us + PERIOD_US;
                 }
                 let _ = port.pump_burst_n(4, |link| -> Result<bool, ()> {
                     if let Some(obs) = pending_obs
@@ -413,6 +412,7 @@ pub fn spawn_tcp_pose_peer(
                     Ok(false)
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -431,8 +431,10 @@ pub fn spawn_pty_pose_peer(
     pidx: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerPoseReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             StreamPort::<PollPty, PEER_RX, PEER_TX, 512>::new(PollPty::new(master), "pose-uart-4");
         let mut topics = Topics::<2>::new(&PEER3_TOPICS);
@@ -446,10 +448,9 @@ pub fn spawn_pty_pose_peer(
         let mut pending_obs: Option<FusedPoseObservationFrame> = None;
         let mut fault_raised = false;
         let mut fault_cleared = false;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame)
@@ -468,8 +469,8 @@ pub fn spawn_pty_pose_peer(
             }
 
             if sh.start.load(Ordering::Acquire) {
-                let now_us = now_host_us();
-                if pending_obs.is_none() && (next_obs_us == 0 || now_us >= next_obs_us) {
+                let clk_us = clk.now_us();
+                if pending_obs.is_none() && (next_obs_us == 0 || clk_us >= next_obs_us) {
                     let seq = ppub.alloc_seq();
                     if seq == 34 && !fault_raised {
                         let _ = fpub.report(
@@ -477,20 +478,20 @@ pub fn spawn_pty_pose_peer(
                             FaultSeverity::Critical,
                             0xDEAD_0105,
                             1,
-                            now_us,
+                            now_host_us(),
                             "csi timeout",
                         );
                         fault_raised = true;
                     } else if seq == 40 && !fault_cleared {
-                        let _ = fpub.report_cleared(McuFaultCode::CsiTimeout, now_us, "recovered");
+                        let _ = fpub.report_cleared(
+                            McuFaultCode::CsiTimeout,
+                            now_host_us(),
+                            "recovered",
+                        );
                         fault_cleared = true;
                     }
-                    pending_obs = Some(build_peer_obs(pidx, seq, now_us));
-                    next_obs_us = if next_obs_us == 0 || now_us > next_obs_us + PERIOD_US * 2 {
-                        now_us + PERIOD_US
-                    } else {
-                        next_obs_us + PERIOD_US
-                    };
+                    pending_obs = Some(build_peer_obs(pidx, seq, clk_us));
+                    next_obs_us = clk_us + PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(8, |link| -> Result<bool, ()> {
@@ -519,6 +520,7 @@ pub fn spawn_pty_pose_peer(
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 

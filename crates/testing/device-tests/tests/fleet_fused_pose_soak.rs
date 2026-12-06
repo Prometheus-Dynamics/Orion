@@ -4,10 +4,11 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::fused_pose_soak::{
     Shared, spawn_fusion_host, spawn_pty_pose_peer, spawn_tcp_pose_peer,
 };
@@ -23,12 +24,13 @@ fn run_fused_pose_soak(min_fusions: u32, min_tags: u32, print_report: bool) {
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let host_h = spawn_fusion_host(tcp_addr, Arc::clone(&sh));
-    let p0_h = spawn_tcp_pose_peer(0, tcp_addr, Arc::clone(&sh));
-    let p1_h = spawn_tcp_pose_peer(1, tcp_addr, Arc::clone(&sh));
-    let p2_h = spawn_tcp_pose_peer(2, tcp_addr, Arc::clone(&sh));
-    let p3_h = spawn_pty_pose_peer(3, pty_master, Arc::clone(&sh));
+    let host_h = spawn_fusion_host(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p0_h = spawn_tcp_pose_peer(0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p1_h = spawn_tcp_pose_peer(1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p2_h = spawn_tcp_pose_peer(2, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p3_h = spawn_pty_pose_peer(3, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected & subscribed", || {
         sh.all_ready().then_some(())
@@ -51,7 +53,7 @@ fn run_fused_pose_soak(min_fusions: u32, min_tags: u32, print_report: bool) {
     );
 
     let run_elapsed = run_t0.elapsed();
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let host = host_h.join().expect("host join");
     let peers = [
@@ -60,9 +62,11 @@ fn run_fused_pose_soak(min_fusions: u32, min_tags: u32, print_report: bool) {
         p2_h.join().expect("p2 join"),
         p3_h.join().expect("p3 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet fused pose teardown");
 
     assert_eq!(host.port.busy_drops, 0, "host busy_drops");
     assert_eq!(host.port.rx_errors, 0, "host rx_errors");

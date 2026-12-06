@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::SampleTime;
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
@@ -21,6 +21,7 @@ use orion_device_topics::{
     SubscriptionHeard, SubscriptionState, Subscriptions, TopicSpec, Topics, tag_family,
 };
 
+use super::clock::ClockHandle;
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -269,8 +270,10 @@ pub fn spawn_calib_host(
     addr: SocketAddr,
     valid_pairs: u32,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<CalibHostReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, HOST_RX, HOST_TX>::client(PollTcp::connect(addr), "calib-host-0");
         let mut topics = Topics::<2>::new(&HOST_TOPICS);
@@ -293,10 +296,9 @@ pub fn spawn_calib_host(
 
         let mut next_tag_us = 0_u64;
         let mut pending_tags: Option<(u64, [DenseTagEntry; 16])> = None;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -351,13 +353,10 @@ pub fn spawn_calib_host(
                     }
                 }
 
-                if pending_tags.is_none() && (next_tag_us == 0 || host_us >= next_tag_us) {
+                let clk_us = clk.now_us();
+                if pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
                     pending_tags = Some((host_us, make_tags_16(tpub.next_seq())));
-                    next_tag_us = if next_tag_us == 0 || host_us > next_tag_us + TAG_PERIOD_US * 2 {
-                        host_us + TAG_PERIOD_US
-                    } else {
-                        next_tag_us + TAG_PERIOD_US
-                    };
+                    next_tag_us = clk_us + TAG_PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(16, |link| -> Result<bool, ()> {
@@ -400,6 +399,7 @@ pub fn spawn_calib_host(
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -492,8 +492,10 @@ pub fn spawn_tcp_peer(
     pidx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerCalibReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = match pidx {
             0 => "calib-usbncm-1",
             1 => "calib-wifi-2",
@@ -502,9 +504,8 @@ pub fn spawn_tcp_peer(
         let mut port =
             SocketPort::<PollTcp, PEER_RX, PEER_TX>::client(PollTcp::connect(addr), name);
         let mut st = PeerState::new(pidx);
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -520,20 +521,26 @@ pub fn spawn_tcp_peer(
                     .poll_ack_wanted(&mut st.topics, link, (0, 0), hns)
                     .unwrap_or(false))
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(port.stats())
     })
 }
 
-pub fn spawn_pty_peer(pidx: usize, master: File, sh: Arc<Shared>) -> JoinHandle<PeerCalibReport> {
+pub fn spawn_pty_peer(
+    pidx: usize,
+    master: File,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<PeerCalibReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             StreamPort::<PollPty, PEER_RX, PEER_TX, 512>::new(PollPty::new(master), "calib-uart-4");
         let mut st = PeerState::new(pidx);
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -549,6 +556,7 @@ pub fn spawn_pty_peer(pidx: usize, master: File, sh: Arc<Shared>) -> JoinHandle<
                     .poll_ack_wanted(&mut st.topics, link, (0, 0), hns)
                     .unwrap_or(false))
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(port.stats())

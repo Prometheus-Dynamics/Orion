@@ -22,8 +22,9 @@ use orion_device_topics::{
 use super::{
     DEVICE_RX, DEVICE_TX, NODE_102_SUBS, NODE_102_TOPICS, NODE_103_TOPICS, NODE_104_TOPICS,
     NODE_105_TOPICS, NODE_DQ_SUB, NODE_IDS, ROUTER_ID, ROUTER_SUBS, ROUTER_TOPICS, Shared,
-    TAG_PERIOD_US, make_receipt_bytes, swap_symlink,
+    TAG_PERIOD_US, make_receipt_bytes,
 };
+use crate::common::clock::{ClockHandle, swap_symlink};
 use crate::common::{PollPty, PollTcp, pty};
 
 pub struct RouterReport {
@@ -133,8 +134,13 @@ fn record_completed_sweep(
 }
 
 /// Router MCU 101 (Ethernet/TCP): broadcast + unicast `FleetDiagRouter<8>` + 60 Hz 16-tag stream.
-pub fn spawn_router_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<RouterReport> {
+pub fn spawn_router_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<RouterReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "dq-rtr");
         let mut topics = Topics::<2>::new(&ROUTER_TOPICS);
@@ -160,7 +166,7 @@ pub fn spawn_router_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<RouterR
         let mut verify_errors = 0_u32;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame)
@@ -231,17 +237,17 @@ pub fn spawn_router_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<RouterR
                     }
                 }
 
-                let now_us = sh.now_us();
-                if pending_tags.is_none() && (next_tag_us == 0 || now_us >= next_tag_us) {
-                    pending_tags = Some((now_us, make_tags_16(tpub.next_seq())));
-                    next_tag_us = now_us + TAG_PERIOD_US;
+                let clk_us = clk.now_us();
+                if pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
+                    pending_tags = Some((sh.now_us(), make_tags_16(tpub.next_seq())));
+                    next_tag_us = clk_us + TAG_PERIOD_US;
                 }
 
                 let _ = port.pump_burst_n(12, |link| -> Result<bool, ()> {
                     pacer.schedule_one(link, |lane, link| match lane {
                         Lane::Urgent => {
                             let tus = sh.now_us();
-                            let tms = sh.now_ms();
+                            let tms = clk.now_ms();
                             Ok(router
                                 .poll_query(&mut topics, link, (0, 0), tms, tus, tus * 1_000)
                                 .unwrap_or(None)
@@ -278,6 +284,7 @@ pub fn spawn_router_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<RouterR
                     .store(st.duplicate_replies, Ordering::Release);
                 sh.router_bad_dr.store(st.replies_bad, Ordering::Release);
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -294,8 +301,13 @@ pub fn spawn_router_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<RouterR
 
 /// MCU 102 (USB-NCM/TCP): nominal responder for all kinds + optional duplicate `"DR"` emission +
 /// concurrent 60 Hz 16-tag subscriber.
-pub fn spawn_nominal_dup_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_nominal_dup_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "dq-ncm");
         let mut topics = Topics::<1>::new(&NODE_102_TOPICS);
@@ -310,7 +322,7 @@ pub fn spawn_nominal_dup_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
         let mut dup_queue: Option<([u8; DIAG_REPLY_MAX_WIRE_LEN], usize)> = None;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -389,6 +401,7 @@ pub fn spawn_nominal_dup_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
                     _ => Ok(false),
                 })
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -404,8 +417,13 @@ pub fn spawn_nominal_dup_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<No
 }
 
 /// MCU 103 (Wi-Fi/TCP): answers `Igmp` with `Unsupported` and `FullNode` with `Busy` when toggled.
-pub fn spawn_busy_unsupported_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_busy_unsupported_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "dq-wf1");
         let mut topics = Topics::<1>::new(&NODE_103_TOPICS);
@@ -417,7 +435,7 @@ pub fn spawn_busy_unsupported_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHand
         let mut dq_delivery_us = Vec::with_capacity(64);
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let busy = sh.n103_busy_fullnode.load(Ordering::Acquire);
             resp.set_status(
                 DiagSnapshotKind::FullNode,
@@ -459,6 +477,7 @@ pub fn spawn_busy_unsupported_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHand
                     _ => Ok(false),
                 })
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -474,8 +493,13 @@ pub fn spawn_busy_unsupported_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHand
 }
 
 /// MCU 104 (Wi-Fi/TCP): nominal responder + injects 4 corrupted-CRC `"DR"` packets on demand.
-pub fn spawn_corrupt_dr_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<NodeReport> {
+pub fn spawn_corrupt_dr_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), "dq-wf2");
         let mut topics = Topics::<1>::new(&NODE_104_TOPICS);
@@ -487,7 +511,7 @@ pub fn spawn_corrupt_dr_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Nod
         let mut pending_bad: Option<([u8; DIAG_REPLY_MAX_WIRE_LEN], usize)> = None;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame)
@@ -550,6 +574,7 @@ pub fn spawn_corrupt_dr_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Nod
                     _ => Ok(false),
                 })
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -570,8 +595,10 @@ pub fn spawn_pty_reconnect_mcu(
     master: File,
     pty_link: PathBuf,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<NodeReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = Some(StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             "dq-pty4",
@@ -589,7 +616,7 @@ pub fn spawn_pty_reconnect_mcu(
         let mut recorded_rec = false;
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = sh.now_ms();
+            let now_ms = clk.now_ms();
 
             if !disconnected && sh.disconnect_105.load(Ordering::Acquire) {
                 disconnected = true;
@@ -654,6 +681,7 @@ pub fn spawn_pty_reconnect_mcu(
                 });
                 last_port_stats = p.stats();
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
