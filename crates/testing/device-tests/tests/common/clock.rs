@@ -237,6 +237,11 @@ impl UsableTimer {
         self.started.elapsed()
     }
 
+    /// Usable CPU time elapsed since construction (wall time minus scheduling wait).
+    pub fn usable(&mut self) -> Duration {
+        self.bound.usable()
+    }
+
     /// Panics if usable CPU time exceeded the limit (or wall time reached 10x starvation).
     pub fn assert_within(&mut self, what: &str) {
         if let Some(over) = self.bound.over() {

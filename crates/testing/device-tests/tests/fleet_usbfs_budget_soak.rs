@@ -20,14 +20,18 @@ use orion::topics::{Next, SampleTime};
 use orion::{Address, Orion};
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
 use orion_device_topics::{
-    BatchReader, ClockConfig, ClockSync, Field, FieldType, FrameStreamRx, FrameStreamTx,
-    FrameStreamTxStats, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_STREAMING,
-    HealthBeacon, HealthReportConfig, HealthReporter, MediaFrameHeader, MediaRxEvent, MediaRxStats,
+    BatchReader, ClockSync, Field, FieldType, FrameStreamRx, FrameStreamTx, FrameStreamTxStats,
+    HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_DEGRADED, HEALTH_FLAG_STREAMING, HealthBeacon,
+    HealthReportConfig, HealthReporter, MediaFrameHeader, MediaRxEvent, MediaRxStats,
     PeerHealthConfig, PeerHealthMonitor, PeerHealthState, SampleBatch, SubscribeSpec,
     SubscriptionHeard, Subscriptions, TopicSpec, Topics, health_reset,
 };
 use orion_stubs::Board;
 
+use crate::common::clock::{
+    ClockHandle, SteppedClock, UsableTimer, btc4_delta_len, btc4_payload_byte, btc4_verify_payload,
+    soak_clock_cfg,
+};
 use crate::common::{
     IoErr, Logic, PollPty, PollTcp, dir, pty, settings, summarize_latencies, u32_le, until,
 };
@@ -173,17 +177,6 @@ impl EWrite for ThrottledPty {
     }
 }
 
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
-
 fn make_beacon(
     now_ms: u32,
     free_ram_kb: u16,
@@ -207,34 +200,6 @@ fn make_beacon(
     }
 }
 
-fn delta_len(fid: u32) -> usize {
-    4_096 + ((fid as usize % 3) * 512) // 4_096..=5_120 B (4-5 KiB)
-}
-
-fn payload_byte(fid: u32, kf_id: u32, is_kf: bool, off: usize) -> u8 {
-    let seed = fid
-        .wrapping_mul(31)
-        .wrapping_add(kf_id.wrapping_mul(17))
-        .wrapping_add(if is_kf { 0xA5 } else { 0x3C });
-    (off as u8).wrapping_mul(13).wrapping_add(seed as u8)
-}
-
-fn verify_payload(h: &MediaFrameHeader, payload: &[u8]) -> bool {
-    let want = if h.is_keyframe() {
-        KEYFRAME_BYTES
-    } else {
-        delta_len(h.frame_id)
-    };
-    h.width == 320
-        && h.height == 240
-        && h.fourcc == *b"BTC4"
-        && payload.len() == want
-        && payload
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| b == payload_byte(h.frame_id, h.keyframe_id, h.is_keyframe(), i))
-}
-
 fn encode_rec(bid: u32, seq: u32, drops: u32, off_lo: u32) -> [u8; REC_LEN] {
     let mut out = [0_u8; REC_LEN];
     for (i, v) in [bid, seq, drops, off_lo, 0x5553_4246_u32]
@@ -247,11 +212,16 @@ fn encode_rec(bid: u32, seq: u32, drops: u32, off_lo: u32) -> [u8; REC_LEN] {
     out
 }
 
+#[derive(Default)]
 struct Shared {
     subs_open: AtomicU32,
     start: AtomicBool,
     done: AtomicBool,
     stop: AtomicBool,
+    sub_rx: [AtomicU32; SUBS],
+    sub_kf: [AtomicU32; SUBS],
+    mon_min_hb: AtomicU32,
+    mon_min_telem: AtomicU32,
 }
 
 struct ProdReport {
@@ -280,14 +250,16 @@ fn spawn_producer(
     kf_interval: u32,
     ready: Arc<AtomicBool>,
     sh: Arc<Shared>,
+    clock_h: ClockHandle,
 ) -> JoinHandle<ProdReport> {
     spawn(move || {
+        let mut clk = clock_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             BOARD_NAMES[0],
         );
         let mut topics = Topics::<2>::new(&PROD_TOPICS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut stream = FrameStreamTx::<FRAME_CAP>::new(CHUNK_CAP);
         let mut batch = SampleBatch::<BATCH_CAP>::new();
         let mut health = HealthReporter::with_config(HealthReportConfig {
@@ -299,11 +271,12 @@ fn spawn_producer(
         let boot = Instant::now();
         let local_ns = || 120_000_000_000_u64 + boot.elapsed().as_nanos() as u64;
         let (mut next_fid, mut last_kf, mut rec_seq) = (1_u32, 1_u32, 0_u32);
-        let (mut t0, mut wall_ms, mut max_err) = (None::<Instant>, 0.0_f64, 0_u64);
-        let mut last_telem = Instant::now();
+        let (mut wall_t0, mut t0_us, mut wall_ms, mut max_err) =
+            (None::<Instant>, None::<u64>, 0.0_f64, 0_u64);
+        let mut last_telem_ms = 0_u32;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
@@ -319,8 +292,8 @@ fn spawn_producer(
             sh.subs_open.store(topics.subscribers(0), Ordering::Release);
 
             let live = sh.start.load(Ordering::Acquire);
-            if live && last_telem.elapsed() >= Duration::from_millis(20) {
-                last_telem = Instant::now();
+            if live && now_ms.wrapping_sub(last_telem_ms) >= 20 {
+                last_telem_ms = now_ms;
                 rec_seq = rec_seq.wrapping_add(1);
                 let rec = encode_rec(
                     0,
@@ -332,8 +305,9 @@ fn spawn_producer(
             }
 
             if live && next_fid <= total_frames {
-                let start_t = *t0.get_or_insert_with(Instant::now);
-                if start_t.elapsed().as_micros() as u64 >= u64::from(next_fid - 1) * 16_666 {
+                wall_t0.get_or_insert_with(Instant::now);
+                let start_us = *t0_us.get_or_insert_with(|| clk.now_us());
+                if clk.now_us().saturating_sub(start_us) >= u64::from(next_fid - 1) * 16_666 {
                     let fid = next_fid;
                     let is_kf = (fid - 1).is_multiple_of(kf_interval);
                     if is_kf {
@@ -342,7 +316,7 @@ fn spawn_producer(
                     let plen = if is_kf {
                         KEYFRAME_BYTES
                     } else {
-                        delta_len(fid)
+                        btc4_delta_len(fid)
                     };
                     let hns = clock.to_host_ns(local_ns());
                     let hus = orion_wire::ns_to_us_u64(hns);
@@ -355,7 +329,7 @@ fn spawn_producer(
                     stream
                         .submit_with(hdr, hns, |dst| {
                             for (i, b) in dst.iter_mut().enumerate() {
-                                *b = payload_byte(fid, last_kf, is_kf, i);
+                                *b = btc4_payload_byte(fid, last_kf, is_kf, i);
                             }
                             Some(())
                         })
@@ -381,9 +355,10 @@ fn spawn_producer(
             });
 
             if next_fid > total_frames && stream.is_idle() && !sh.done.load(Ordering::Relaxed) {
-                wall_ms = t0.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1_000.0);
+                wall_ms = wall_t0.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1_000.0);
                 sh.done.store(true, Ordering::Release);
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -403,8 +378,10 @@ fn spawn_subscriber(
     rate_bps: u64,
     ready: Arc<AtomicBool>,
     sh: Arc<Shared>,
+    clock_h: ClockHandle,
 ) -> JoinHandle<SubReport> {
     spawn(move || {
+        let mut clk = clock_h.register();
         let burst = if rate_bps >= USBFS_RATE_BPS {
             8_192
         } else {
@@ -417,7 +394,7 @@ fn spawn_subscriber(
         );
         let mut topics = Topics::<1>::new(&SUB_TOPICS[bid - 1]);
         let mut subs = Subscriptions::<1>::new(&SUB_SPECS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut stream = FrameStreamRx::<FRAME_CAP>::new();
         let mut batch = SampleBatch::<BATCH_CAP>::new();
         let mut health = HealthReporter::with_config(HealthReportConfig {
@@ -431,10 +408,10 @@ fn spawn_subscriber(
         let local_ns = || skew_ns + boot.elapsed().as_nanos() as u64;
         let (mut corrupt, mut max_err, mut rec_seq) = (0_u32, 0_u64, 0_u32);
         let mut lat_us = Vec::with_capacity(256);
-        let mut last_telem = Instant::now();
+        let mut last_telem_ms = 0_u32;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             stream.sync_session(port.link().session());
 
@@ -445,7 +422,7 @@ fn spawn_subscriber(
                     && let Some(MediaRxEvent::Frame { header, payload }) =
                         stream.handle_sample(s, 0)
                 {
-                    if !verify_payload(&header, payload) {
+                    if !btc4_verify_payload(&header, payload, KEYFRAME_BYTES) {
                         corrupt += 1;
                     }
                     let hus = orion_wire::ns_to_us_u64(clock.to_host_ns(local_ns()));
@@ -463,8 +440,8 @@ fn spawn_subscriber(
             }
 
             let live = sh.start.load(Ordering::Acquire);
-            if live && last_telem.elapsed() >= Duration::from_millis(20) {
-                last_telem = Instant::now();
+            if live && now_ms.wrapping_sub(last_telem_ms) >= 20 {
+                last_telem_ms = now_ms;
                 rec_seq = rec_seq.wrapping_add(1);
                 let drops = port.stats().busy_drops + stream.stats().stale_frames_dropped;
                 let rec = encode_rec(bid as u32, rec_seq, drops, clock.offset_us() as u32);
@@ -496,6 +473,9 @@ fn spawn_subscriber(
                     Lane::Bulk => Ok(false),
                 })
             });
+            sh.sub_rx[bid - 1].store(rx_s.frames_delivered, Ordering::Release);
+            sh.sub_kf[bid - 1].store(rx_s.keyframes_delivered, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -520,8 +500,14 @@ struct MonitorReport {
     malformed: u32,
 }
 
-fn spawn_monitor(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<MonitorReport> {
+fn spawn_monitor(
+    sock: PathBuf,
+    sh: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    clock_h: ClockHandle,
+) -> JoinHandle<MonitorReport> {
     spawn(move || {
+        let mut clk = clock_h.register();
         let host = Orion::connect(&Address::Local(sock), "usbfs-mon").expect("mon connect");
         let mut readers: Vec<_> = (0..BOARDS)
             .map(|b| host.subscribe(&format!("mcu.{b}.telem")).expect("sub"))
@@ -530,11 +516,10 @@ fn spawn_monitor(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<MonitorRepo
             stale_ms: 1_500,
             dead_ms: 4_500,
         });
-        let started = Instant::now();
         let (mut recs, mut malformed) = ([0_u32; BOARDS], 0_u32);
 
         while !stop.load(Ordering::Acquire) {
-            let now_ms = started.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let mut any = false;
             for (bid, r) in readers.iter_mut().enumerate() {
                 let _ = r.wait(Duration::ZERO);
@@ -568,17 +553,25 @@ fn spawn_monitor(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<MonitorRepo
                     }
                 }
             }
+            if any {
+                sh.mon_min_telem
+                    .store(*recs.iter().min().unwrap_or(&0), Ordering::Release);
+                let min_hb = (0..BOARDS)
+                    .map(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats))
+                    .min()
+                    .unwrap_or(0);
+                sh.mon_min_hb.store(min_hb, Ordering::Release);
+            }
+            clk.checkpoint();
             if !any {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
 
-        let now_ms = started.elapsed().as_millis() as u32;
+        let now_ms = clk.now_ms();
         hmon.poll_all(now_ms, |_| {});
-        let mut heartbeats = [0_u32; BOARDS];
-        for (bid, slot) in heartbeats.iter_mut().enumerate() {
-            *slot = hmon.snapshot(bid, now_ms).map_or(0, |s| s.heartbeats);
-        }
+        let heartbeats =
+            std::array::from_fn(|bid| hmon.snapshot(bid, now_ms).map_or(0, |s| s.heartbeats));
         let all_online = hmon.count_in_state(PeerHealthState::Online) == BOARDS;
         MonitorReport {
             telem_recs: recs,
@@ -601,13 +594,9 @@ fn run_usbfs_soak(total_frames: u32, kf_interval: u32, print_report: bool) {
     let mut board = Board::start_for_node_with_links(scratch.path(), &paths);
     let (tcp_addr, sock) = (board.network(), board.socket().to_owned());
     let logic = Logic::start(settings(scratch.path()));
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let sh = Arc::new(Shared {
-        subs_open: AtomicU32::new(0),
-        start: AtomicBool::new(false),
-        done: AtomicBool::new(false),
-        stop: AtomicBool::new(false),
-    });
+    let sh = Arc::new(Shared::default());
     let prod_ready = Arc::new(AtomicBool::new(false));
     let prod_h = spawn_producer(
         tcp_addr,
@@ -615,6 +604,7 @@ fn run_usbfs_soak(total_frames: u32, kf_interval: u32, print_report: bool) {
         kf_interval,
         Arc::clone(&prod_ready),
         Arc::clone(&sh),
+        sim_clk.handle(),
     );
 
     let mut sub_readies = Vec::with_capacity(SUBS);
@@ -627,10 +617,22 @@ fn run_usbfs_soak(total_frames: u32, kf_interval: u32, print_report: bool) {
         };
         let r = Arc::new(AtomicBool::new(false));
         sub_readies.push(Arc::clone(&r));
-        sub_handles.push(spawn_subscriber(i + 1, master, rate, r, Arc::clone(&sh)));
+        sub_handles.push(spawn_subscriber(
+            i + 1,
+            master,
+            rate,
+            r,
+            Arc::clone(&sh),
+            sim_clk.handle(),
+        ));
     }
     let mon_stop = Arc::new(AtomicBool::new(false));
-    let mon_h = spawn_monitor(sock, Arc::clone(&mon_stop));
+    let mon_h = spawn_monitor(
+        sock,
+        Arc::clone(&sh),
+        Arc::clone(&mon_stop),
+        sim_clk.handle(),
+    );
 
     until(
         "5 boards ClockSync settled, topics open, 4 USB-FS PTY subs live",
@@ -646,7 +648,22 @@ fn run_usbfs_soak(total_frames: u32, kf_interval: u32, print_report: bool) {
     until("producer finishes all 60 Hz frames", || {
         sh.done.load(Ordering::Acquire).then_some(())
     });
-    std::thread::sleep(Duration::from_millis(160));
+    let min_healthy = (total_frames * 95) / 100;
+    until("USB-FS subscribers and monitor drained", || {
+        let subs_ok = (0..SUBS).all(|i| {
+            let rx = sh.sub_rx[i].load(Ordering::Acquire);
+            let kf = sh.sub_kf[i].load(Ordering::Acquire);
+            if i == OVERLOAD_SUB_IDX {
+                kf >= 2 && rx >= 15
+            } else {
+                rx >= min_healthy
+            }
+        });
+        (subs_ok
+            && sh.mon_min_hb.load(Ordering::Acquire) >= 4
+            && sh.mon_min_telem.load(Ordering::Acquire) >= 20)
+            .then_some(())
+    });
 
     sh.stop.store(true, Ordering::Release);
     mon_stop.store(true, Ordering::Release);
@@ -656,11 +673,12 @@ fn run_usbfs_soak(total_frames: u32, kf_interval: u32, print_report: bool) {
         .map(|h| h.join().expect("sub join"))
         .collect();
     let mon = mon_h.join().expect("mon join");
+    drop(sim_clk);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
 
     let wall_s = (prod.wall_ms / 1_000.0).max(0.001);
     if print_report {
@@ -709,79 +727,57 @@ fn run_usbfs_soak(total_frames: u32, kf_interval: u32, print_report: bool) {
         );
     }
 
+    let pp = prod.port;
     assert_eq!(
         (prod.tx.frames_sent, prod.tx.stale_preempted),
         (total_frames, 0)
     );
-    assert_eq!(
-        (
-            prod.port.busy_drops,
-            prod.port.rx_errors,
-            prod.port.tx_errors
-        ),
-        (0, 0, 0)
-    );
+    assert_eq!((pp.busy_drops, pp.rx_errors, pp.tx_errors), (0, 0, 0));
     assert!(prod.clock_err_us < 50_000);
 
-    let min_healthy = (total_frames * 95) / 100;
     for s in &subs {
-        assert_eq!((s.corrupt, s.rx.malformed_chunks), (0, 0));
-        assert_eq!(
-            (s.port.busy_drops, s.port.rx_errors, s.port.tx_errors),
-            (0, 0, 0)
-        );
+        let (bid, rx, sp) = (s.bid, s.rx, s.port);
+        assert_eq!((s.corrupt, rx.malformed_chunks), (0, 0));
+        assert_eq!((sp.busy_drops, sp.rx_errors, sp.tx_errors), (0, 0, 0));
         let l = summarize_latencies(s.lat_us.clone());
-        if s.bid == OVERLOAD_SUB_IDX + 1 {
+        if bid == OVERLOAD_SUB_IDX + 1 {
             // Overloaded link MUST shed frames via OTHERS_DEPEND without runaway queue or corruption.
             assert!(
-                s.rx.frames_delivered < total_frames,
-                "overloaded sub {} did not shed ({}/{})",
-                s.bid,
-                s.rx.frames_delivered,
-                total_frames
+                rx.frames_delivered < total_frames,
+                "overloaded sub {bid} did not shed ({}/{total_frames})",
+                rx.frames_delivered
             );
             assert!(
-                s.rx.keyframes_delivered >= 2 && s.rx.frames_delivered >= 15,
-                "overloaded sub {} failed to deliver keyframes/frames (kf={}, total={})",
-                s.bid,
-                s.rx.keyframes_delivered,
-                s.rx.frames_delivered
+                rx.keyframes_delivered >= 2 && rx.frames_delivered >= 15,
+                "overloaded sub {bid} failed (kf={}, total={})",
+                rx.keyframes_delivered,
+                rx.frames_delivered
             );
             // Bounded by Outbound's 128 KiB cap (~1.0 s at 140 KiB/s), proving 0 runaway buffering.
             assert!(
                 l.max < 1_800_000,
-                "overloaded sub {} runaway latency MAX={} us",
-                s.bid,
+                "overloaded sub {bid} runaway MAX={} us",
                 l.max
             );
         } else {
             // 900 KiB/s USB-FS links MUST sustain full 60 Hz with tight bounded latency.
             assert!(
-                s.rx.frames_delivered >= min_healthy,
-                "900 KiB/s sub {} dropped too many ({}/{})",
-                s.bid,
-                s.rx.frames_delivered,
-                total_frames
+                rx.frames_delivered >= min_healthy,
+                "900 KiB/s sub {bid} dropped too many ({}/{total_frames})",
+                rx.frames_delivered
             );
-            assert!(l.p99 < 150_000, "900 KiB/s sub {} P99 {} us", s.bid, l.p99);
+            assert!(l.p99 < 150_000, "900 KiB/s sub {bid} P99 {} us", l.p99);
             assert!(s.clock_err_us < 50_000);
         }
     }
 
     assert!(mon.all_online && mon.malformed == 0);
     for bid in 0..BOARDS {
-        assert!(
-            mon.heartbeats[bid] >= 4,
-            "board {bid} hb={}",
-            mon.heartbeats[bid]
-        );
-        assert!(
-            mon.telem_recs[bid] >= 20,
-            "board {bid} telem={}",
-            mon.telem_recs[bid]
-        );
+        let (hb, telem) = (mon.heartbeats[bid], mon.telem_recs[bid]);
+        assert!(hb >= 4, "board {bid} hb={hb}");
+        assert!(telem >= 20, "board {bid} telem={telem}");
     }
-    assert!(teardown_ms < 2_000.0);
+    td.assert_within("usbfs teardown");
 }
 
 #[test]

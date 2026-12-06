@@ -26,6 +26,7 @@ use orion_device_topics::{Field, FieldType, LatestQueue, TopicSpec, Topics};
 use orion_stubs::Board;
 use orion_wire::FrameView;
 
+use crate::common::clock::{ClockHandle, SteppedClock, UsableTimer};
 use crate::common::{
     Logic, MemFlash, PollPty, PollTcp, dir, invoke_u32_action, make_test_image, percentile, pty,
     settings, u32_le, until, verify_boot_and_confirm,
@@ -348,11 +349,11 @@ enum Transport {
 }
 
 macro_rules! drive_mcu_loop {
-    ($port:expr, $mcu:expr, $stop:expr, $go:expr, $ready:expr, $target:expr) => {{
-        let started = Instant::now();
+    ($port:expr, $mcu:expr, $stop:expr, $go:expr, $ready:expr, $target:expr, $clock_h:expr) => {{
+        let mut clk = $clock_h.register();
         let mut last_poll_ms = u32::MAX;
         while !$stop.load(Ordering::Relaxed) {
-            let now_ms = started.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = $port.pump_until_idle(|_, frame| $mcu.on_frame(frame));
             if now_ms != last_poll_ms || $mcu.q_len > 0 || !$mcu.ready() {
                 last_poll_ms = now_ms;
@@ -360,23 +361,25 @@ macro_rules! drive_mcu_loop {
             }
             while $port.next_event().is_some() {}
             if !$mcu.ready() {
+                clk.checkpoint();
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
             $ready.store(true, Ordering::Release);
-            let tx_ns = started.elapsed().as_nanos() as u64;
+            let tx_ns = clk.now_us() * 1_000;
             $mcu.stage_telem(tx_ns, $port.stats());
             if $go.load(Ordering::Acquire) && $mcu.frame_id < $target {
                 let fid = $mcu.frame_id;
                 let mut chunk_idx = 0_usize;
                 while chunk_idx < CHUNKS_PER_FRAME && !$stop.load(Ordering::Relaxed) {
-                    let now_s = started.elapsed().as_millis() as u32;
+                    let now_s = clk.now_ms();
                     let _ = $port.pump_until_idle(|_, frame| $mcu.on_frame(frame));
                     let _ = $port
                         .pump_burst_n(5, |link| {
                             $mcu.step_burst(link, now_s, fid, &mut chunk_idx, tx_ns)
                         })
                         .expect("pump_burst_n");
+                    clk.checkpoint();
                 }
                 $mcu.frame_id += 1;
             } else {
@@ -384,6 +387,7 @@ macro_rules! drive_mcu_loop {
                 let _ = $port.pump_burst_n(4, |link| -> Result<bool, ()> {
                     Ok($mcu.step_control_or_telem(link, now_ms))
                 });
+                clk.checkpoint();
                 std::thread::sleep(Duration::from_micros(200));
             }
         }
@@ -408,6 +412,7 @@ fn run_mcu(
     go: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     target: u32,
+    clock_h: ClockHandle,
 ) -> McuReport {
     let mut mcu = MixedMcu::new(bid, bid == OTA_BOARD);
     match transport {
@@ -416,14 +421,14 @@ fn run_mcu(
                 PollTcp::connect(addr),
                 BOARD_NAMES[bid],
             );
-            drive_mcu_loop!(port, mcu, stop, go, ready, target)
+            drive_mcu_loop!(port, mcu, stop, go, ready, target, clock_h)
         }
         Transport::Pty(master) => {
             let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 2048>::new(
                 PollPty::new(master),
                 BOARD_NAMES[bid],
             );
-            drive_mcu_loop!(port, mcu, stop, go, ready, target)
+            drive_mcu_loop!(port, mcu, stop, go, ready, target, clock_h)
         }
     }
 }
@@ -452,13 +457,10 @@ fn run_sub(
     let (mut t0, mut exp_fid, mut exp_cidx) = (None, 0_u32, 0_u32);
     let mut expected_body = [0_u8; CHUNK_BODY_LEN];
     let (mut telem_rx, mut last_seq, mut max_mode, mut max_cal) = (0, 0, 0, 0);
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut bound = UsableTimer::new(Duration::from_secs(45));
 
     while exp_fid < frames {
-        assert!(
-            Instant::now() < deadline,
-            "board {bid} timeout at {exp_fid}/{frames}"
-        );
+        bound.assert_within(&format!("board {bid} timeout at {exp_fid}/{frames}"));
         let _ = chunk_sub.wait(Duration::from_millis(20));
         loop {
             match chunk_sub.next() {
@@ -526,6 +528,7 @@ fn run_rpc_driver(
     ready: Arc<AtomicBool>,
     go: Arc<AtomicBool>,
     rpcs: u32,
+    measure_usable: bool,
 ) -> Vec<u64> {
     let host = Orion::connect(&Address::Local(path), "soak-rpc").expect("rpc");
     ready.store(true, Ordering::Release);
@@ -536,6 +539,7 @@ fn run_rpc_driver(
     let (mut mode, mut cal) = ([0_u32; BOARDS], [0_u32; BOARDS]);
     for i in 0..rpcs {
         let bid = ((i / 2) as usize) % BOARDS;
+        let mut usable = measure_usable.then(|| UsableTimer::new(Duration::from_secs(5)));
         let lat = if i % 2 == 0 {
             mode[bid] += 1;
             let (got, lat) = invoke_u32_action(
@@ -554,7 +558,8 @@ fn run_rpc_driver(
             assert_eq!(got, cal[bid]);
             lat
         };
-        latencies.push(lat.as_micros() as u64);
+        let us = usable.as_mut().map_or(lat, UsableTimer::usable).as_micros() as u64;
+        latencies.push(us);
     }
     latencies
 }
@@ -589,6 +594,7 @@ fn run_mixed_soak(
     let mut board = Board::start_for_node_with_links(scratch.path(), &slaves);
     let logic = Logic::start(settings(scratch.path()));
     let sock_path = board.socket().to_owned();
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
     let stop = Arc::new(AtomicBool::new(false));
     let go = Arc::new(AtomicBool::new(false));
@@ -619,8 +625,13 @@ fn run_mixed_soak(
         .into_iter()
         .enumerate()
         .map(|(bid, tr)| {
-            let (s, g, r) = (stop.clone(), go.clone(), mcu_ready[bid].clone());
-            std::thread::spawn(move || run_mcu(bid, tr, s, g, r, frames))
+            let (s, g, r, ch) = (
+                stop.clone(),
+                go.clone(),
+                mcu_ready[bid].clone(),
+                sim_clk.handle(),
+            );
+            std::thread::spawn(move || run_mcu(bid, tr, s, g, r, frames, ch))
         })
         .collect();
     until(
@@ -638,7 +649,7 @@ fn run_mixed_soak(
         Arc::new(AtomicBool::new(false)),
     );
     let (rr, rg, rsock) = (rpc_ready.clone(), go.clone(), sock_path.clone());
-    let rpc_thread = std::thread::spawn(move || run_rpc_driver(rsock, rr, rg, rpcs));
+    let rpc_thread = std::thread::spawn(move || run_rpc_driver(rsock, rr, rg, rpcs, verify_body));
 
     let ota_image = make_test_image(ota_bytes, 0x5A);
     let (ota_img, or_bg, og) = (ota_image.clone(), ota_ready.clone(), go.clone());
@@ -673,43 +684,33 @@ fn run_mixed_soak(
     let ota_elapsed = ota_thread.join().expect("ota");
     let wall = wall_start.elapsed();
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     stop.store(true, Ordering::Relaxed);
     let mcus: Vec<_> = mcu_threads
         .into_iter()
         .map(|h| h.join().expect("mcu"))
         .collect();
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown = td0.elapsed();
+    let teardown = td.elapsed();
 
     let mut ota_flash = None;
     for (sub, mcu) in subs.iter().zip(&mcus) {
+        let (bid, ms) = (mcu.bid, mcu.stats);
         assert_eq!(
             (sub.bid, sub.frames_rx, mcu.frames_sent),
-            (mcu.bid, frames, frames)
+            (bid, frames, frames)
         );
         assert!(
             sub.telem_rx >= 4,
-            "board {} telemetry starved: {}",
-            sub.bid,
+            "board {bid} telemetry starved: {}",
             sub.telem_rx
         );
         assert!(mcu.telem_sent >= sub.telem_rx);
-        assert!(
-            mcu.mode >= 1 && mcu.cal >= 1,
-            "board {} missed RPCs",
-            mcu.bid
-        );
-        assert_eq!(
-            (
-                mcu.stats.rx_errors,
-                mcu.stats.tx_errors,
-                mcu.stats.busy_drops
-            ),
-            (0, 0, 0)
-        );
-        if mcu.bid == OTA_BOARD {
+        assert!(mcu.mode >= 1 && mcu.cal >= 1, "board {bid} missed RPCs");
+        assert_eq!((ms.rx_errors, ms.tx_errors, ms.busy_drops), (0, 0, 0));
+        if bid == OTA_BOARD {
             let (slot, flash) = mcu.ota_committed.clone().expect("OTA board must commit");
             assert_eq!(slot, 1);
             ota_flash = Some(flash);
@@ -721,10 +722,7 @@ fn run_mixed_soak(
     );
     assert_eq!(mcus.iter().map(|m| m.rpcs_done).sum::<u32>(), rpcs);
     verify_boot_and_confirm(ota_flash.expect("ota flash"), &ota_image, OTA_PREFIX);
-    assert!(
-        teardown < Duration::from_secs(2),
-        "teardown took {teardown:?}"
-    );
+    td.assert_within("mixed soak teardown");
 
     SoakOutcome {
         wall,

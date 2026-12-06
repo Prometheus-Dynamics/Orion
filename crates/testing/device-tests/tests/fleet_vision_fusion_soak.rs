@@ -22,16 +22,20 @@ use orion::topics::{Next, SampleTime};
 use orion::{Address, Orion};
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
 use orion_device_topics::{
-    ClockConfig, ClockSync, Field, FieldType, FrameStreamRx, FrameStreamTx, FrameStreamTxStats,
-    FusionConfig, FusionStats, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_STREAMING, HealthBeacon,
-    HealthReportConfig, HealthReporter, MediaFrameHeader, MediaRxEvent, MediaRxStats,
-    MultiCamFusionBuffer, PeerHealthConfig, PeerHealthMonitor, PeerHealthState, QUAT_Q14_ONE,
-    SubscribeSpec, SubscriptionHeard, Subscriptions, TagObservation, TopicSpec, Topics,
-    VISION_FLAG_CLOCK_LOCKED, VISION_FLAG_EXPOSURE_VALID, VisionPubStats, VisionPublisher,
-    VisionSubStats, VisionSubscriber, health_reset,
+    ClockSync, Field, FieldType, FrameStreamRx, FrameStreamTx, FrameStreamTxStats, FusionConfig,
+    FusionStats, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_STREAMING, HealthBeacon, HealthReportConfig,
+    HealthReporter, MediaFrameHeader, MediaRxEvent, MediaRxStats, MultiCamFusionBuffer,
+    PeerHealthConfig, PeerHealthMonitor, PeerHealthState, QUAT_Q14_ONE, SubscribeSpec,
+    SubscriptionHeard, Subscriptions, TagObservation, TopicSpec, Topics, VISION_FLAG_CLOCK_LOCKED,
+    VISION_FLAG_EXPOSURE_VALID, VisionPubStats, VisionPublisher, VisionSubStats, VisionSubscriber,
+    health_reset,
 };
 use orion_stubs::Board;
 
+use crate::common::clock::{
+    ClockHandle, SteppedClock, UsableTimer, btc4_delta_len, btc4_payload_byte, btc4_verify_payload,
+    soak_clock_cfg,
+};
 use crate::common::{Logic, PollPty, PollTcp, dir, pty, settings, summarize_latencies, until};
 
 const BOARDS: usize = 5;
@@ -79,41 +83,6 @@ static CAM_TOPICS: [[TopicSpec; 2]; CAMS] = [
 ];
 static SUB_SPECS: [SubscribeSpec; 1] = [SubscribeSpec::new("media.cam0")];
 const BOARD_NAMES: [&str; BOARDS] = ["mcu-0", "mcu-1", "mcu-2", "mcu-3", "mcu-4"];
-
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
-
-fn payload_byte(fid: u32, kf_id: u32, is_kf: bool, off: usize) -> u8 {
-    let seed = fid
-        .wrapping_mul(31)
-        .wrapping_add(kf_id.wrapping_mul(17))
-        .wrapping_add(if is_kf { 0xA5 } else { 0x3C });
-    (off as u8).wrapping_mul(13).wrapping_add(seed as u8)
-}
-
-fn verify_media(h: &MediaFrameHeader, payload: &[u8]) -> bool {
-    let want = if h.is_keyframe() {
-        KEYFRAME_BYTES
-    } else {
-        4_096 + ((h.frame_id as usize % 3) * 512)
-    };
-    h.width == 320
-        && h.height == 240
-        && h.fourcc == *b"BTC4"
-        && payload.len() == want
-        && payload
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| b == payload_byte(h.frame_id, h.keyframe_id, h.is_keyframe(), i))
-}
 
 fn make_tags(cam: usize, seq: u32) -> [TagObservation; 2] {
     let base_id = (cam as u16) * 10;
@@ -164,6 +133,10 @@ struct Shared {
     cams_ready: AtomicU32,
     start_shutter_us: AtomicU64,
     cams_done: AtomicU32,
+    prod_sent: AtomicU32,
+    cam_rx: [AtomicU32; CAMS],
+    cam_kf: [AtomicU32; CAMS],
+    min_hb: AtomicU32,
     stop: AtomicBool,
 }
 
@@ -177,14 +150,16 @@ fn spawn_preview_producer(
     addr: SocketAddr,
     ready: Arc<AtomicBool>,
     sh: Arc<Shared>,
+    clock_h: ClockHandle,
 ) -> JoinHandle<ProdReport> {
     spawn(move || {
+        let mut clk = clock_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             BOARD_NAMES[0],
         );
         let mut topics = Topics::<2>::new(&PROD_TOPICS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut stream = FrameStreamTx::<FRAME_CAP>::new(CHUNK_CAP);
         let mut health = HealthReporter::with_config(HealthReportConfig {
             period_ms: 150,
@@ -195,10 +170,10 @@ fn spawn_preview_producer(
         let boot = Instant::now();
         let local_ns = || 90_000_000_000_u64 + boot.elapsed().as_nanos() as u64;
         let (mut next_fid, mut last_kf, mut since_kf) = (1_u32, 1_u32, 0_u32);
-        let (mut t0, mut max_err) = (None::<Instant>, 0_u64);
+        let (mut t0_us, mut max_err) = (None::<u64>, 0_u64);
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
@@ -214,8 +189,8 @@ fn spawn_preview_producer(
 
             let live = sh.start_shutter_us.load(Ordering::Acquire) > 0;
             if live {
-                let start_t = *t0.get_or_insert_with(Instant::now);
-                if start_t.elapsed().as_micros() as u64 >= u64::from(next_fid - 1) * 16_666 {
+                let start_us = *t0_us.get_or_insert_with(|| clk.now_us());
+                if clk.now_us().saturating_sub(start_us) >= u64::from(next_fid - 1) * 16_666 {
                     let fid = next_fid;
                     let is_kf = fid == 1 || since_kf >= 20;
                     if is_kf {
@@ -226,7 +201,7 @@ fn spawn_preview_producer(
                     let plen = if is_kf {
                         KEYFRAME_BYTES
                     } else {
-                        4_096 + ((fid as usize % 3) * 512)
+                        btc4_delta_len(fid)
                     };
                     let hns = clock.to_host_ns(local_ns());
                     let ts_us = orion_wire::ns_to_us_u64(hns);
@@ -246,7 +221,7 @@ fn spawn_preview_producer(
                     };
                     let _ = stream.submit_with(hdr, hns, |dst| {
                         for (i, b) in dst.iter_mut().enumerate() {
-                            *b = payload_byte(fid, last_kf, is_kf, i);
+                            *b = btc4_payload_byte(fid, last_kf, is_kf, i);
                         }
                         Some(())
                     });
@@ -265,6 +240,9 @@ fn spawn_preview_producer(
                     Lane::Bulk => Ok(stream.poll(&mut topics, link, 0, 0).unwrap_or(false)),
                 })
             });
+            sh.prod_sent
+                .store(stream.stats().frames_sent, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -291,15 +269,17 @@ fn spawn_camera_mcu(
     master: File,
     target_frames: u32,
     sh: Arc<Shared>,
+    clock_h: ClockHandle,
 ) -> JoinHandle<CamReport> {
     spawn(move || {
+        let mut clk = clock_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[bid],
         );
         let mut topics = Topics::<2>::new(&CAM_TOPICS[bid - 1]);
         let mut subs = Subscriptions::<1>::new(&SUB_SPECS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut stream = FrameStreamRx::<FRAME_CAP>::new();
         let mut vpub = VisionPublisher::new(bid as u16, 640, 480);
         let mut health = HealthReporter::with_config(HealthReportConfig {
@@ -317,7 +297,7 @@ fn spawn_camera_mcu(
         let mut pending_vision: Option<(u64, [TagObservation; 2])> = None;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = skew_ns + boot.elapsed().as_nanos() as u64;
             stream.sync_session(port.link().session());
 
@@ -328,7 +308,7 @@ fn spawn_camera_mcu(
                     && let Some(MediaRxEvent::Frame { header, payload }) =
                         stream.handle_sample(s, 0)
                 {
-                    if !verify_media(&header, payload) {
+                    if !btc4_verify_payload(&header, payload, KEYFRAME_BYTES) {
                         corrupt_media += 1;
                     }
                     let rx_hus = orion_wire::ns_to_us_u64(
@@ -407,6 +387,10 @@ fn spawn_camera_mcu(
                     Lane::Bulk => Ok(false),
                 })
             });
+            let rx_s = stream.stats();
+            sh.cam_rx[bid - 1].store(rx_s.frames_delivered, Ordering::Release);
+            sh.cam_kf[bid - 1].store(rx_s.keyframes_delivered, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -436,9 +420,12 @@ struct FusionHostReport {
 fn spawn_fusion_host(
     sock: PathBuf,
     fused_count: Arc<AtomicU32>,
+    sh: Arc<Shared>,
     stop: Arc<AtomicBool>,
+    clock_h: ClockHandle,
 ) -> JoinHandle<FusionHostReport> {
     spawn(move || {
+        let mut clk = clock_h.register();
         let host = Orion::connect(&Address::Local(sock), "vision-fusion-host").expect("connect");
         let mut cam_readers: Vec<_> = (1..=CAMS)
             .map(|b| host.subscribe(&format!("cam.{b}.vision")).expect("sub vis"))
@@ -457,13 +444,12 @@ fn spawn_fusion_host(
             stale_ms: 1_500,
             dead_ms: 4_500,
         });
-        let started = Instant::now();
         let mut fusion_lat_us = Vec::with_capacity(512);
         let mut skew_us = Vec::with_capacity(512);
         let (mut tag_mismatches, mut malformed_health) = (0_u32, 0_u32);
 
         while !stop.load(Ordering::Acquire) {
-            let now_ms = started.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let mut any = false;
             for (cam, r) in cam_readers.iter_mut().enumerate() {
                 let _ = r.wait(Duration::ZERO);
@@ -494,6 +480,7 @@ fn spawn_fusion_host(
                     }
                 }
             }
+            let mut saw_hb = false;
             for (bid, r) in health_readers.iter_mut().enumerate() {
                 let _ = r.wait(Duration::ZERO);
                 loop {
@@ -505,15 +492,25 @@ fn spawn_fusion_host(
                     any = true;
                     if hmon.observe_bytes(bid, now_ms, s.payload).is_err() {
                         malformed_health += 1;
+                    } else {
+                        saw_hb = true;
                     }
                 }
             }
+            if saw_hb {
+                let min_hb = (0..BOARDS)
+                    .map(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats))
+                    .min()
+                    .unwrap_or(0);
+                sh.min_hb.store(min_hb, Ordering::Release);
+            }
+            clk.checkpoint();
             if !any {
                 std::thread::sleep(Duration::from_micros(300));
             }
         }
 
-        let now_ms = started.elapsed().as_millis() as u32;
+        let now_ms = clk.now_ms();
         hmon.poll_all(now_ms, |_| {});
         let heartbeats =
             std::array::from_fn(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats));
@@ -546,18 +543,30 @@ fn run_vision_fusion_soak(target_frames: u32, print_report: bool) {
     let mut board = Board::start_for_node_with_links(scratch.path(), &links);
     let (tcp_addr, sock) = (board.network(), board.socket().to_owned());
     let logic = Logic::start(settings(scratch.path()));
-
-    let fused_count = Arc::new(AtomicU32::new(0));
-    let host_stop = Arc::new(AtomicBool::new(false));
-    let host_h = spawn_fusion_host(sock, Arc::clone(&fused_count), Arc::clone(&host_stop));
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
     let sh = Arc::new(Shared::default());
+    let fused_count = Arc::new(AtomicU32::new(0));
+    let host_stop = Arc::new(AtomicBool::new(false));
+    let host_h = spawn_fusion_host(
+        sock,
+        Arc::clone(&fused_count),
+        Arc::clone(&sh),
+        Arc::clone(&host_stop),
+        sim_clk.handle(),
+    );
+
     let prod_ready = Arc::new(AtomicBool::new(false));
-    let prod_h = spawn_preview_producer(tcp_addr, Arc::clone(&prod_ready), Arc::clone(&sh));
+    let prod_h = spawn_preview_producer(
+        tcp_addr,
+        Arc::clone(&prod_ready),
+        Arc::clone(&sh),
+        sim_clk.handle(),
+    );
     let cam_hs: Vec<_> = masters
         .into_iter()
         .enumerate()
-        .map(|(i, m)| spawn_camera_mcu(i + 1, m, target_frames, Arc::clone(&sh)))
+        .map(|(i, m)| spawn_camera_mcu(i + 1, m, target_frames, Arc::clone(&sh), sim_clk.handle()))
         .collect();
 
     until("all 5 boards ClockSync settled & subscribed", || {
@@ -573,7 +582,20 @@ fn run_vision_fusion_soak(target_frames: u32, print_report: bool) {
     until("all 4 camera MCUs completed 120 Hz vision burst", || {
         (sh.cams_done.load(Ordering::Acquire) == CAMS as u32).then_some(())
     });
-    std::thread::sleep(Duration::from_millis(80));
+    let min_snaps = (target_frames * 7) / 10;
+    until(
+        "fused snapshots, preview frames, and health beacons drained",
+        || {
+            (fused_count.load(Ordering::Acquire) >= min_snaps
+                && sh.min_hb.load(Ordering::Acquire) >= 2
+                && sh.prod_sent.load(Ordering::Acquire) >= 30
+                && (0..CAMS).all(|i| {
+                    sh.cam_rx[i].load(Ordering::Acquire) >= 20
+                        && sh.cam_kf[i].load(Ordering::Acquire) >= 1
+                }))
+            .then_some(())
+        },
+    );
     let wall_s = run_t0.elapsed().as_secs_f64();
 
     sh.stop.store(true, Ordering::Release);
@@ -581,11 +603,12 @@ fn run_vision_fusion_soak(target_frames: u32, print_report: bool) {
     let prod = prod_h.join().expect("prod");
     let cams: Vec<CamReport> = cam_hs.into_iter().map(|h| h.join().expect("cam")).collect();
     let host = host_h.join().expect("host");
+    drop(sim_clk);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
 
     let fusion_lat = summarize_latencies(host.fusion_lat_us);
     let skew_sum = summarize_latencies(host.skew_us);
@@ -644,7 +667,6 @@ fn run_vision_fusion_soak(target_frames: u32, print_report: bool) {
         (0, 0, 0)
     );
     assert!(host.all_healthy && host.heartbeats.iter().all(|&h| h >= 2));
-    let min_snaps = (target_frames * 7) / 10;
     assert!(
         host.fstats.snapshots_emitted >= min_snaps,
         "expected >= {min_snaps} fused snapshots, got {}",
@@ -663,7 +685,7 @@ fn run_vision_fusion_soak(target_frames: u32, print_report: bool) {
         assert!(c.rx.frames_delivered >= 20 && c.rx.keyframes_delivered >= 1);
         assert!(c.clock_err_us < 50_000);
     }
-    assert!(teardown_ms < 2_000.0);
+    td.assert_within("vision fusion teardown");
 }
 
 #[test]

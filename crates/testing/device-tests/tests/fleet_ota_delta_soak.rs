@@ -20,16 +20,19 @@ use orion::{Address, Orion};
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
 use orion_device_firmware::{ResetReason, boot_checked};
 use orion_device_topics::{
-    CAP_CAMERA, CAP_CLOCKSYNC, CAP_DISPLAY, CAP_HEALTH, CAP_OTA, CAP_TOUCH, CAP_VISION,
-    ClockConfig, ClockSync, DeltaAck, DeltaRxEvent, DeltaRxStats, DeltaStatus, Field, FieldType,
-    FleetDirectory, FleetDirectoryConfig, FleetEvent, FleetNodeState, FrameStreamRx, FrameStreamTx,
+    ClockSync, DeltaAck, DeltaRxEvent, DeltaRxStats, DeltaStatus, Field, FieldType, FleetDirectory,
+    FleetDirectoryConfig, FleetEvent, FleetNodeState, FrameStreamRx, FrameStreamTx,
     FrameStreamTxStats, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_STREAMING, HealthBeacon,
     HealthReportConfig, HealthReporter, IdentityAnnounceConfig, IdentityAnnouncer,
     MediaFrameHeader, MediaRxEvent, MediaRxStats, NodeDescriptor, OtaDeltaReceiver, SubscribeSpec,
-    SubscriptionHeard, Subscriptions, TopicSpec, Topics, chip_arch, delta_reject, health_reset,
+    SubscriptionHeard, Subscriptions, TopicSpec, Topics, delta_reject, health_reset,
 };
 use orion_stubs::Board;
 
+use crate::common::clock::{
+    ClockHandle, SteppedClock, UsableTimer, btc4_payload_byte as payload_byte, btc4_verify_payload,
+    fleet_descriptor, soak_clock_cfg as clock_cfg,
+};
 use crate::common::delta::{build_ofw1_image, encode_patch_frames, policy_gt, seed_active_v1};
 use crate::common::{Logic, PollPty, PollTcp, dir, pty, settings, summarize_latencies, until};
 
@@ -94,58 +97,11 @@ fn serial_for(bid: usize) -> [u8; 6] {
 }
 
 fn descriptor_for(bid: usize, fw_ver: u32, hash: u32) -> NodeDescriptor {
-    let base = CAP_OTA | CAP_CLOCKSYNC | CAP_HEALTH;
-    let (arch, caps) = match bid {
-        0 => (chip_arch::RV32IMAFC, base | CAP_CAMERA),
-        1 => (chip_arch::XTENSA_LX7, base | CAP_DISPLAY | CAP_TOUCH),
-        2 => (chip_arch::RV32IMAC, base | CAP_VISION),
-        3 => (chip_arch::RV32IMC, base | CAP_DISPLAY),
-        _ => (chip_arch::RV32IMAC, base | CAP_VISION | CAP_TOUCH),
-    };
-    let d = NodeDescriptor::from_serial(FAMILY_CODE, arch, &serial_for(bid))
-        .expect("serial")
-        .with_firmware(fw_ver, hash)
-        .with_caps(caps);
-    if bid == 0 {
-        d.with_stream(320, 240, *b"BTC4")
-    } else {
-        d
-    }
-}
-
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
-
-fn payload_byte(fid: u32, kf_id: u32, is_kf: bool, off: usize) -> u8 {
-    let seed = fid
-        .wrapping_mul(31)
-        .wrapping_add(kf_id.wrapping_mul(17))
-        .wrapping_add(if is_kf { 0xA5 } else { 0x3C });
-    (off as u8).wrapping_mul(13).wrapping_add(seed as u8)
+    fleet_descriptor(FAMILY_CODE, bid, &serial_for(bid), fw_ver, hash, 0)
 }
 
 fn verify_payload(h: &MediaFrameHeader, payload: &[u8]) -> bool {
-    let want = if h.is_keyframe() {
-        KEYFRAME_BYTES
-    } else {
-        4_096 + ((h.frame_id as usize % 3) * 512)
-    };
-    h.width == 320
-        && h.height == 240
-        && h.fourcc == *b"BTC4"
-        && payload.len() == want
-        && payload
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| b == payload_byte(h.frame_id, h.keyframe_id, h.is_keyframe(), i))
+    btc4_verify_payload(h, payload, KEYFRAME_BYTES)
 }
 
 fn make_beacon(
@@ -177,11 +133,14 @@ struct ProdReport {
 
 fn spawn_producer(
     addr: SocketAddr,
+    clk_h: ClockHandle,
+    st: Arc<DirState>,
     ready: Arc<AtomicBool>,
     stream_on: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<ProdReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             BOARD_NAMES[0],
@@ -202,10 +161,10 @@ fn spawn_producer(
         let boot = Instant::now();
         let local_ns = || 100_000_000_000_u64 + boot.elapsed().as_nanos() as u64;
         let (mut next_fid, mut last_kf, mut since_kf) = (1_u32, 1_u32, 0_u32);
-        let (mut t0, mut max_err) = (None::<Instant>, 0_u64);
+        let (mut t0_us, mut max_err) = (None::<u64>, 0_u64);
 
         while !stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
@@ -221,8 +180,8 @@ fn spawn_producer(
 
             let live = stream_on.load(Ordering::Acquire);
             if live {
-                let start_t = *t0.get_or_insert_with(Instant::now);
-                if start_t.elapsed().as_micros() as u64 >= u64::from(next_fid - 1) * 16_666 {
+                let start_us = *t0_us.get_or_insert_with(|| clk.now_us());
+                if clk.now_us().saturating_sub(start_us) >= u64::from(next_fid - 1) * 16_666 {
                     let fid = next_fid;
                     let is_kf = fid == 1 || since_kf >= 20;
                     if is_kf {
@@ -282,6 +241,9 @@ fn spawn_producer(
                     Lane::Bulk => Ok(stream.poll(&mut topics, link, 0, 0).unwrap_or(false)),
                 })
             });
+            st.prod_sent
+                .store(stream.stats().frames_sent, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -309,12 +271,13 @@ struct SubReport {
 fn spawn_subscriber(
     bid: usize,
     master: File,
-    v1: Arc<Vec<u8>>,
-    v2: Arc<Vec<u8>>,
-    v2_hash: u32,
+    clk_h: ClockHandle,
+    st: Arc<DirState>,
+    (v1, v2, v2_hash): (Arc<Vec<u8>>, Arc<Vec<u8>>, u32),
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<SubReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[bid],
@@ -342,7 +305,7 @@ fn spawn_subscriber(
         let mut lat_us = Vec::with_capacity(256);
 
         while !stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = skew_ns + boot.elapsed().as_nanos() as u64;
             stream.sync_session(port.link().session());
 
@@ -413,6 +376,9 @@ fn spawn_subscriber(
                     _ => Ok(false),
                 })
             });
+            st.sub_rx[bid - 1].store(stream.stats().frames_delivered, Ordering::Release);
+            st.sub_kf[bid - 1].store(stream.stats().keyframes_delivered, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -440,6 +406,9 @@ struct DirState {
     malformed: AtomicU32,
     ack_seq: [AtomicU32; BOARDS],
     last_ack: [Mutex<Option<DeltaAck>>; BOARDS],
+    prod_sent: AtomicU32,
+    sub_rx: [AtomicU32; SUBS],
+    sub_kf: [AtomicU32; SUBS],
 }
 
 fn wait_ack(st: &DirState, bid: usize, prev_seq: u32) -> (u32, DeltaAck) {
@@ -453,10 +422,12 @@ fn wait_ack(st: &DirState, bid: usize, prev_seq: u32) -> (u32, DeltaAck) {
 
 fn spawn_directory_host(
     sock: PathBuf,
+    clk_h: ClockHandle,
     st: Arc<DirState>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<Vec<(usize, u32, FleetNodeState)>> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let host = Orion::connect(&Address::Local(sock), "delta-dir").expect("dir connect");
         let mut readers: Vec<_> = (0..BOARDS)
             .map(|b| host.subscribe(&format!("node.{b}.ctrl")).expect("sub ctrl"))
@@ -467,10 +438,9 @@ fn spawn_directory_host(
             evict_dead_ms: 0,
         });
         let mut topic_to_slot: [Option<usize>; BOARDS] = [None; BOARDS];
-        let started = Instant::now();
 
         while !stop.load(Ordering::Acquire) {
-            let now_ms = started.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             for (bid, r) in readers.iter_mut().enumerate() {
                 let _ = r.wait(Duration::ZERO);
                 loop {
@@ -527,6 +497,7 @@ fn spawn_directory_host(
             st.dir_len.store(dir.len() as u32, Ordering::Release);
             st.online
                 .store(dir.count_online() as u32, Ordering::Release);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_millis(2));
         }
 
@@ -558,9 +529,15 @@ fn run_ota_delta_soak(print_report: bool) {
     let v2 = Arc::new(build_ofw1_image(IMAGE_BYTES, "delta-fleet", 2, &[3, 9, 17])); // 24 unchanged (85.7%) + 4 changed.
     let v2_hash = orion_wire::crc32c(&v2);
 
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
     let st = Arc::new(DirState::default());
     let dir_stop = Arc::new(AtomicBool::new(false));
-    let dir_h = spawn_directory_host(sock.clone(), Arc::clone(&st), Arc::clone(&dir_stop));
+    let dir_h = spawn_directory_host(
+        sock.clone(),
+        sim_clk.handle(),
+        Arc::clone(&st),
+        Arc::clone(&dir_stop),
+    );
 
     let deployer = Orion::connect(&Address::Local(sock), "delta-deployer").expect("deployer");
     let df = [HostField {
@@ -592,6 +569,8 @@ fn run_ota_delta_soak(print_report: bool) {
     );
     let prod_h = spawn_producer(
         tcp_addr,
+        sim_clk.handle(),
+        Arc::clone(&st),
         Arc::clone(&prod_ready),
         Arc::clone(&stream_on),
         Arc::clone(&stop),
@@ -603,9 +582,9 @@ fn run_ota_delta_soak(print_report: bool) {
             spawn_subscriber(
                 i + 1,
                 m,
-                Arc::clone(&v1),
-                Arc::clone(&v2),
-                v2_hash,
+                sim_clk.handle(),
+                Arc::clone(&st),
+                (Arc::clone(&v1), Arc::clone(&v2), v2_hash),
                 Arc::clone(&stop),
             )
         })
@@ -623,7 +602,11 @@ fn run_ota_delta_soak(print_report: bool) {
         },
     );
     stream_on.store(true, Ordering::Release);
-    std::thread::sleep(Duration::from_millis(200));
+    until("Wave 1: initial BTC4 frames flowing", || {
+        (st.prod_sent.load(Ordering::Acquire) >= 12
+            && (0..SUBS).all(|i| st.sub_rx[i].load(Ordering::Acquire) >= 4))
+        .then_some(())
+    });
 
     let (patch_frames, wire_bytes, copy_blocks, write_blocks) = encode_patch_frames(77, &v1, &v2);
     assert_eq!((copy_blocks, write_blocks), (24, 4));
@@ -688,7 +671,14 @@ fn run_ota_delta_soak(print_report: bool) {
         },
     );
     let ota_ms = ota_t0.elapsed().as_secs_f64() * 1_000.0;
-    std::thread::sleep(Duration::from_millis(200));
+    until("Wave 3: post-OTA BTC4 frames delivered", || {
+        (st.prod_sent.load(Ordering::Acquire) >= 30
+            && (0..SUBS).all(|i| {
+                st.sub_rx[i].load(Ordering::Acquire) >= 10
+                    && st.sub_kf[i].load(Ordering::Acquire) >= 1
+            }))
+        .then_some(())
+    });
 
     // Wave 4: Clean teardown & 0 Rc leaks.
     stop.store(true, Ordering::Release);
@@ -699,10 +689,11 @@ fn run_ota_delta_soak(print_report: bool) {
     drop(delta_pubs);
     drop(deployer);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
 
     if print_report {
         println!("\n=== 5-Board Concurrent Live Delta-OTA Soak (v1 -> v2 during 60 Hz BTC4) ===");
@@ -782,7 +773,7 @@ fn run_ota_delta_soak(print_report: bool) {
         (0, 0, 0)
     );
     assert!(b4.rx.frames_delivered >= 10 && b4.clock_err_us < 50_000);
-    assert!(teardown_ms < 2_000.0);
+    td.assert_within("fleet_ota_delta_soak teardown");
 }
 
 #[test]
