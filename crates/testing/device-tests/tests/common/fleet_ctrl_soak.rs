@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::SampleTime;
 use orion_device_core::{PortStats, SocketPort, StreamPort};
@@ -19,6 +19,7 @@ use orion_device_topics::{
     Topics,
 };
 
+use super::clock::ClockHandle;
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -166,8 +167,13 @@ pub struct FollowerReport {
     pub residual_us: Vec<u64>,
 }
 
-pub fn spawn_master_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<MasterReport> {
+pub fn spawn_master_mcu(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<MasterReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             "fleet-master-0",
@@ -178,10 +184,9 @@ pub fn spawn_master_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<MasterR
         let mut fc_master = FleetControlMaster::<8>::new();
         let mut cmd_ack_lat_us = Vec::with_capacity(256);
         let mut pending: Option<MasterAction> = None;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -260,6 +265,7 @@ pub fn spawn_master_mcu(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<MasterR
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -367,8 +373,10 @@ pub fn spawn_tcp_follower(
     fidx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<FollowerReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = match fidx {
             0 => "fleet-usbncm-1",
             1 => "fleet-wifi-2",
@@ -377,10 +385,9 @@ pub fn spawn_tcp_follower(
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), name);
         let mut st = FollowerState::new(fidx);
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -392,6 +399,7 @@ pub fn spawn_tcp_follower(
             let _ = port.pump_burst_n(4, |link| -> Result<bool, ()> {
                 Ok(st.pump_tx(link, now_ms))
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(port.stats())
@@ -402,17 +410,18 @@ pub fn spawn_pty_follower(
     fidx: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<FollowerReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             "fleet-uart-4",
         );
         let mut st = FollowerState::new(fidx);
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
                 st.topics.poll(link, t);
@@ -424,6 +433,7 @@ pub fn spawn_pty_follower(
             let _ = port.pump_burst_n(4, |link| -> Result<bool, ()> {
                 Ok(st.pump_tx(link, now_ms))
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(port.stats())

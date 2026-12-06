@@ -5,10 +5,11 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::trigger_sync_soak::{
     EXP_UPDATED_US, GAIN_UPDATED_Q8, Shared, TRIG_FLAGS, spawn_mcu0_coordinator,
     spawn_pty_trig_peer, spawn_tcp_trig_peer,
@@ -39,12 +40,13 @@ fn run_trigger_sync_soak(
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let m0_h = spawn_mcu0_coordinator(tcp_addr, Arc::clone(&sh));
-    let p0_h = spawn_tcp_trig_peer(0, tcp_addr, Arc::clone(&sh));
-    let p1_h = spawn_tcp_trig_peer(1, tcp_addr, Arc::clone(&sh));
-    let p2_h = spawn_tcp_trig_peer(2, tcp_addr, Arc::clone(&sh));
-    let p3_h = spawn_pty_trig_peer(3, pty_master, Arc::clone(&sh));
+    let m0_h = spawn_mcu0_coordinator(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p0_h = spawn_tcp_trig_peer(0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p1_h = spawn_tcp_trig_peer(1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p2_h = spawn_tcp_trig_peer(2, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let p3_h = spawn_pty_trig_peer(3, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected & subscribed", || {
         sh.all_ready().then_some(())
@@ -98,7 +100,7 @@ fn run_trigger_sync_soak(
 
     let run_elapsed = run_t0.elapsed();
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let m0 = m0_h.join().expect("m0 join");
     let peers = [
@@ -107,9 +109,11 @@ fn run_trigger_sync_soak(
         p2_h.join().expect("p2 join"),
         p3_h.join().expect("p3 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet trigger sync teardown");
 
     assert_eq!(m0.port.busy_drops, 0, "m0 busy_drops");
     assert_eq!(m0.port.rx_errors, 0, "m0 rx_errors");

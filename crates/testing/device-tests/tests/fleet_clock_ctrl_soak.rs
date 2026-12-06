@@ -13,13 +13,14 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_device_topics::{
     CameraPipelineConfig, FLEET_CTRL_CMD_LEN, FiducialDict, FleetControlCmd,
 };
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::fleet_ctrl_soak::{
     CLOCK_SKEWS_US, FOLLOWERS, MasterAction, NODE_IDS, Shared, make_wave_cfg, now_fleet_us,
     spawn_master_mcu, spawn_pty_follower, spawn_tcp_follower,
@@ -35,13 +36,14 @@ fn run_fleet_clock_ctrl_soak(sync_rounds: u32, cmd_waves: u32, print_report: boo
     let mut board = Board::start_for_node_with_links(scratch.path(), &[pty_link]);
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
     let sh = Arc::new(Shared::default());
 
-    let master_h = spawn_master_mcu(tcp_addr, Arc::clone(&sh));
-    let f0_h = spawn_tcp_follower(0, tcp_addr, Arc::clone(&sh));
-    let f1_h = spawn_tcp_follower(1, tcp_addr, Arc::clone(&sh));
-    let f2_h = spawn_tcp_follower(2, tcp_addr, Arc::clone(&sh));
-    let f3_h = spawn_pty_follower(3, pty_master, Arc::clone(&sh));
+    let master_h = spawn_master_mcu(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let f0_h = spawn_tcp_follower(0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let f1_h = spawn_tcp_follower(1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let f2_h = spawn_tcp_follower(2, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let f3_h = spawn_pty_follower(3, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs connected, topics open, & subscribed", || {
         sh.all_ready().then_some(())
@@ -129,7 +131,7 @@ fn run_fleet_clock_ctrl_soak(sync_rounds: u32, cmd_waves: u32, print_report: boo
 
     // Clean teardown.
     let run_elapsed = run_t0.elapsed();
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let master = master_h.join().expect("master join");
     let followers = [
@@ -138,9 +140,11 @@ fn run_fleet_clock_ctrl_soak(sync_rounds: u32, cmd_waves: u32, print_report: boo
         f2_h.join().expect("f2 join"),
         f3_h.join().expect("f3 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet clock ctrl teardown");
 
     // Master assertions.
     assert_eq!(master.port.busy_drops, 0, "master busy_drops");

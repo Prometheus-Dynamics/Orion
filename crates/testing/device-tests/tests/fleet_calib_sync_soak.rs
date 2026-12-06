@@ -9,71 +9,18 @@
 //! - Host `PeerHealthMonitor<5>`: tracks all 5 boards `Online`.
 
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{JoinHandle, spawn};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use orion::topics::Next;
-use orion::{Address, Orion};
-use orion_device_topics::{PeerHealthConfig, PeerHealthMonitor, PeerHealthState};
 use orion_stubs::Board;
 
 use crate::common::calib_soak::{
     BOARDS, NODES, PHASE_INJECT_TAMPER, PHASE_PUSH_REV2, PHASE_PUSH_REV3, Shared, TOTAL_TARGETS,
     calib_trio, spawn_calib_coordinator, spawn_calib_node,
 };
+use crate::common::clock::{SteppedClock, UsableTimer, spawn_fleet_health_host};
 use crate::common::{Logic, dir, pty, settings, summarize_latencies, until};
-
-struct HostReport {
-    malformed_health: u32,
-    all_healthy: bool,
-    heartbeats: [u32; BOARDS],
-}
-
-fn spawn_health_host(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<HostReport> {
-    spawn(move || {
-        let host = Orion::connect(&Address::Local(sock), "calib-health-host").expect("connect");
-        let mut readers: Vec<_> = (0..BOARDS)
-            .map(|b| host.subscribe(&format!("node.{b}.ctrl")).expect("sub ctrl"))
-            .collect();
-        let mut hmon = PeerHealthMonitor::<BOARDS>::with_config(PeerHealthConfig {
-            stale_ms: 1_500,
-            dead_ms: 4_500,
-        });
-        let (started, mut malformed_health) = (Instant::now(), 0_u32);
-        while !stop.load(Ordering::Acquire) {
-            let (now_ms, mut any) = (started.elapsed().as_millis() as u32, false);
-            for (bid, r) in readers.iter_mut().enumerate() {
-                let _ = r.wait(Duration::ZERO);
-                loop {
-                    let s = match r.next() {
-                        Next::Sample(s) => s,
-                        Next::Skipped(_) => continue,
-                        Next::Empty => break,
-                    };
-                    any = true;
-                    if hmon.observe_bytes(bid, now_ms, s.payload).is_err() {
-                        malformed_health += 1;
-                    }
-                }
-            }
-            if !any {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        let now_ms = started.elapsed().as_millis() as u32;
-        hmon.poll_all(now_ms, |_| {});
-        let heartbeats =
-            std::array::from_fn(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats));
-        HostReport {
-            malformed_health,
-            all_healthy: hmon.count_in_state(PeerHealthState::Online) == BOARDS,
-            heartbeats,
-        }
-    })
-}
 
 fn run_calib_sync_soak(min_vis_frames: u32, print_report: bool) {
     let scratch = dir("fleet-calib");
@@ -89,15 +36,23 @@ fn run_calib_sync_soak(min_vis_frames: u32, print_report: bool) {
     let mut board = Board::start_for_node_with_links(scratch.path(), &links);
     let (tcp_addr, sock) = (board.network(), board.socket().to_owned());
     let logic = Logic::start(settings(scratch.path()));
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
     let host_stop = Arc::new(AtomicBool::new(false));
-    let host_h = spawn_health_host(sock, Arc::clone(&host_stop));
+    let min_hb = Arc::new(AtomicU32::new(0));
+    let host_h = spawn_fleet_health_host::<BOARDS>(
+        sock,
+        "calib-health-host",
+        Arc::clone(&host_stop),
+        Arc::clone(&min_hb),
+        sim_clk.handle(),
+    );
     let sh = Arc::new(Shared::default());
 
-    let coord_h = spawn_calib_coordinator(tcp_addr, Arc::clone(&sh));
+    let coord_h = spawn_calib_coordinator(tcp_addr, Arc::clone(&sh), sim_clk.handle());
     let node_hs: Vec<_> = masters
         .into_iter()
         .enumerate()
-        .map(|(i, m)| spawn_calib_node(i + 1, m, Arc::clone(&sh)))
+        .map(|(i, m)| spawn_calib_node(i + 1, m, Arc::clone(&sh), sim_clk.handle()))
         .collect();
 
     until("all 5 boards ClockSync settled & subscribed", || {
@@ -144,7 +99,8 @@ fn run_calib_sync_soak(min_vis_frames: u32, print_report: bool) {
                     .node_min_rev
                     .iter()
                     .all(|r| r.load(Ordering::Acquire) == 3)
-                && sh.coord_vis_rx.load(Ordering::Acquire) >= min_vis_frames)
+                && sh.coord_vis_rx.load(Ordering::Acquire) >= min_vis_frames
+                && min_hb.load(Ordering::Acquire) >= 2)
                 .then_some(())
         },
     );
@@ -159,11 +115,13 @@ fn run_calib_sync_soak(min_vis_frames: u32, print_report: bool) {
         .map(|h| h.join().expect("node"))
         .collect();
     let host = host_h.join().expect("host");
+    drop(sim_clk);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet calib sync teardown");
 
     let vis_lat = summarize_latencies(coord.vision_lat_us);
     let rtt_lat = summarize_latencies(coord.calib_rtt_us);
@@ -227,7 +185,6 @@ fn run_calib_sync_soak(min_vis_frames: u32, print_report: bool) {
             assert_eq!((got.calib_rev, got.payload), (3, want.payload));
         }
     }
-    assert!(teardown_ms < 2_000.0);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::SampleTime;
 use orion_device_core::{PortStats, SocketPort, StreamPort};
@@ -21,6 +21,7 @@ use orion_device_topics::{
     SubscriptionState, Subscriptions, TopicSpec, Topics, tag_family,
 };
 
+use super::clock::ClockHandle;
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -297,8 +298,13 @@ pub struct ConsumerReport {
     pub fault_lat_us: Vec<u64>,
 }
 
-pub fn spawn_primary_cam0(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<PrimaryCamReport> {
+pub fn spawn_primary_cam0(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<PrimaryCamReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             "fault-cam-0",
@@ -312,10 +318,9 @@ pub fn spawn_primary_cam0(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Prima
         let mut self_buf = [0_u8; MCU_PEER_BEACON_LEN];
         let mut next_tag_us = 0_u64;
         let mut pending_tags: Option<(u64, [DenseTagEntry; 16])> = None;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let uptime_s = 10 + (now_ms / 1_000);
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
@@ -383,10 +388,10 @@ pub fn spawn_primary_cam0(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Prima
                     | (if streaming { MESH_FLAG_STREAMING } else { 0 }),
             );
 
-            let host_us = now_host_us();
-            if streaming && pending_tags.is_none() && (next_tag_us == 0 || host_us >= next_tag_us) {
-                pending_tags = Some((host_us, make_tags_16(tpub.next_seq(), NODE_IDS[0])));
-                next_tag_us = host_us + TAG_PERIOD_US;
+            let clk_us = clk.now_us();
+            if streaming && pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
+                pending_tags = Some((now_host_us(), make_tags_16(tpub.next_seq(), NODE_IDS[0])));
+                next_tag_us = clk_us + TAG_PERIOD_US;
             } else if !streaming {
                 pending_tags = None;
                 next_tag_us = 0;
@@ -431,6 +436,7 @@ pub fn spawn_primary_cam0(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Prima
                 bsub.primary_camera_node_id().unwrap_or(0),
                 Ordering::Release,
             );
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -443,8 +449,13 @@ pub fn spawn_primary_cam0(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Prima
     })
 }
 
-pub fn spawn_backup_cam1(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<BackupCamReport> {
+pub fn spawn_backup_cam1(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<BackupCamReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             "fault-cam-1",
@@ -459,10 +470,9 @@ pub fn spawn_backup_cam1(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Backup
         let mut fault_lat_us = Vec::with_capacity(64);
         let mut next_tag_us = 0_u64;
         let mut pending_tags: Option<(u64, [DenseTagEntry; 16])> = None;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let uptime_s = 10 + (now_ms / 1_000);
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
@@ -504,10 +514,10 @@ pub fn spawn_backup_cam1(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Backup
                     | (if streaming { MESH_FLAG_STREAMING } else { 0 }),
             );
 
-            let host_us = now_host_us();
-            if streaming && pending_tags.is_none() && (next_tag_us == 0 || host_us >= next_tag_us) {
-                pending_tags = Some((host_us, make_tags_16(tpub.next_seq(), NODE_IDS[1])));
-                next_tag_us = host_us + TAG_PERIOD_US;
+            let clk_us = clk.now_us();
+            if streaming && pending_tags.is_none() && (next_tag_us == 0 || clk_us >= next_tag_us) {
+                pending_tags = Some((now_host_us(), make_tags_16(tpub.next_seq(), NODE_IDS[1])));
+                next_tag_us = clk_us + TAG_PERIOD_US;
             } else if !streaming {
                 pending_tags = None;
                 next_tag_us = 0;
@@ -549,6 +559,7 @@ pub fn spawn_backup_cam1(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Backup
                 bsub.primary_camera_node_id().unwrap_or(0),
                 Ordering::Release,
             );
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -686,8 +697,10 @@ pub fn spawn_tcp_consumer(
     cons_slot: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<ConsumerReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = if idx == 2 {
             "fault-cons-2"
         } else {
@@ -696,9 +709,8 @@ pub fn spawn_tcp_consumer(
         let mut port =
             SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(PollTcp::connect(addr), name);
         let mut st = ConsumerState::new(idx, cons_slot);
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let uptime_s = 10 + (now_ms / 1_000);
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
@@ -710,6 +722,7 @@ pub fn spawn_tcp_consumer(
                 Ok(st.publish_self_beacon(link, now_ms, uptime_s))
             });
             st.update_shared(&sh);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(port.stats())
@@ -721,16 +734,17 @@ pub fn spawn_pty_consumer(
     cons_slot: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<ConsumerReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 512>::new(
             PollPty::new(master),
             "fault-cons-4",
         );
         let mut st = ConsumerState::new(idx, cons_slot);
-        let boot = Instant::now();
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let uptime_s = 10 + (now_ms / 1_000);
             let _ = port.pump_until_idle(|_, frame| st.handle_frame(frame, now_ms, &sh));
             let _ = port.poll_and_write(now_ms, |link, t| {
@@ -742,6 +756,7 @@ pub fn spawn_pty_consumer(
                 Ok(st.publish_self_beacon(link, now_ms, uptime_s))
             });
             st.update_shared(&sh);
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         st.into_report(port.stats())

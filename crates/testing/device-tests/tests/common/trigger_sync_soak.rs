@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{JoinHandle, spawn};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use orion::topics::SampleTime;
 use orion_device_core::{Lane, PortStats, SocketPort, StreamPort, TxPacer};
@@ -21,6 +21,7 @@ use orion_device_topics::{
     TriggerSyncSubscriber, tag_family,
 };
 
+use super::clock::ClockHandle;
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -170,8 +171,13 @@ pub struct PeerTrigReport {
     pub final_exposure_lock: (u32, u16, u16),
 }
 
-pub fn spawn_mcu0_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Mcu0TrigReport> {
+pub fn spawn_mcu0_coordinator(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<Mcu0TrigReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             SocketPort::<PollTcp, MCU_RX, MCU_TX>::client(PollTcp::connect(addr), "trig-eth-0");
         let mut topics = Topics::<3>::new(&MCU0_TOPICS);
@@ -198,19 +204,18 @@ pub fn spawn_mcu0_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<M
         let mut next_tag_us = 0_u64;
         let mut last_cmd_seen = 0_u32;
         let mut fault_seq = 0_u16;
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame)
                     && let Ok((ack, summary)) = sched.ingest_ack(s.payload)
                 {
-                    let rx_us = now_host_us();
                     match ack.status {
                         TriggerAckStatus::Captured => {
-                            ack_lat_us.push(rx_us.saturating_sub(ack.actual_capture_ts_us));
+                            ack_lat_us.push(clk_us.saturating_sub(ack.actual_capture_ts_us));
                         }
                         TriggerAckStatus::StaleTermRejected => {
                             sh.acks_stale_rx.fetch_add(1, Ordering::AcqRel);
@@ -257,7 +262,7 @@ pub fn spawn_mcu0_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<M
                                 coordinator_peer_id: 199,
                                 term: COORD_TERM - 1,
                                 trigger_seq: STALE_TRIGGER_SEQ,
-                                target_capture_ts_us: host_us.saturating_add(LEAD_TIME_US),
+                                target_capture_ts_us: clk_us.saturating_add(LEAD_TIME_US),
                                 exposure_us: EXP_INITIAL_US,
                                 gain_q8: GAIN_INITIAL_Q8,
                                 flags: TRIG_FLAGS,
@@ -266,7 +271,7 @@ pub fn spawn_mcu0_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<M
                                 coordinator_peer_id: COORD_PEER_ID,
                                 term: COORD_TERM,
                                 trigger_seq: LATE_TRIGGER_SEQ,
-                                target_capture_ts_us: host_us.saturating_sub(8_000).max(1),
+                                target_capture_ts_us: clk_us.saturating_sub(8_000).max(1),
                                 exposure_us: EXP_INITIAL_US,
                                 gain_q8: GAIN_INITIAL_Q8,
                                 flags: TRIG_FLAGS,
@@ -294,20 +299,20 @@ pub fn spawn_mcu0_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<M
                 }
 
                 if next_trig_us == 0 {
-                    next_trig_us = host_us;
+                    next_trig_us = clk_us;
                 }
-                if host_us >= next_trig_us {
-                    let _ = sched.schedule_next(host_us);
-                    next_trig_us = host_us.saturating_add(TRIG_PERIOD_US);
+                if clk_us >= next_trig_us {
+                    let _ = sched.schedule_next(clk_us);
+                    next_trig_us = clk_us.saturating_add(TRIG_PERIOD_US);
                 }
 
                 if next_tag_us == 0 {
-                    next_tag_us = host_us;
+                    next_tag_us = clk_us;
                 }
-                if host_us >= next_tag_us && pending_tags.is_none() {
+                if clk_us >= next_tag_us && pending_tags.is_none() {
                     let seq = tpub.stats().frames_sent.wrapping_add(1);
                     pending_tags = Some((host_us, make_tags_16(seq)));
-                    next_tag_us = host_us.saturating_add(TAG_PERIOD_US);
+                    next_tag_us = clk_us.saturating_add(TAG_PERIOD_US);
                 }
 
                 // Drain Urgent triggers & faults first, then High-lane 60 Hz tags.
@@ -345,6 +350,7 @@ pub fn spawn_mcu0_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<M
                     })
                 });
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -362,8 +368,10 @@ pub fn spawn_tcp_trig_peer(
     peer_idx: usize,
     addr: SocketAddr,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerTrigReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let name = match peer_idx {
             0 => "trig-ncm-1",
             1 => "trig-wifi-2",
@@ -380,10 +388,10 @@ pub fn spawn_tcp_trig_peer(
         let mut trig_delivery_us = Vec::with_capacity(256);
         let mut capture_skew_us = Vec::with_capacity(256);
         let mut tag_lat_us = Vec::with_capacity(512);
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -394,7 +402,7 @@ pub fn spawn_tcp_trig_peer(
                                 trig_delivery_us.push(rx_us.saturating_sub(s.time_ns / 1_000));
                             }
                             if let Ok(orion_device_topics::TriggerRxOutcome::Captured(ev)) =
-                                sub.ingest(s.payload, rx_us)
+                                sub.ingest(s.payload, clk_us)
                             {
                                 capture_skew_us.push(u64::from(ev.skew_us.unsigned_abs()));
                             }
@@ -416,8 +424,7 @@ pub fn spawn_tcp_trig_peer(
                 }
             });
 
-            let cap_us = now_host_us();
-            if let Some(ev) = sub.poll_capture(cap_us) {
+            if let Some(ev) = sub.poll_capture(clk_us) {
                 capture_skew_us.push(u64::from(ev.skew_us.unsigned_abs()));
             }
 
@@ -425,15 +432,17 @@ pub fn spawn_tcp_trig_peer(
                 topics.poll(link, t);
                 subs.poll(link, t);
             });
+            let ack_ns = now_host_us() * 1_000;
             let _ = port.pump_burst_n(8, |link| -> Result<bool, ()> {
                 Ok(sub
-                    .poll_ack_wanted(&mut topics, link, (0, 0), cap_us * 1_000)
+                    .poll_ack_wanted(&mut topics, link, (0, 0), ack_ns)
                     .unwrap_or(false))
             });
 
             if topics_ready(&topics, 1) && subs_ready(&subs) {
                 sh.ready[peer_idx + 1].store(true, Ordering::Release);
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -454,8 +463,10 @@ pub fn spawn_pty_trig_peer(
     peer_idx: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<PeerTrigReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port =
             StreamPort::<PollPty, MCU_RX, MCU_TX>::new(PollPty::new(master), "trig-uart-4");
         let mut topics = Topics::<1>::new(&PEER_TOPICS[peer_idx]);
@@ -468,10 +479,10 @@ pub fn spawn_pty_trig_peer(
         let mut trig_delivery_us = Vec::with_capacity(256);
         let mut capture_skew_us = Vec::with_capacity(256);
         let mut tag_lat_us = Vec::with_capacity(512);
-        let boot = Instant::now();
 
         while !sh.stop.load(Ordering::Acquire) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
+            let clk_us = clk.now_us();
             let _ = port.pump_until_idle(|_, frame| {
                 let _ = topics.handle(frame);
                 if let SubscriptionHeard::Sample(s) = subs.handle(frame) {
@@ -482,7 +493,7 @@ pub fn spawn_pty_trig_peer(
                                 trig_delivery_us.push(rx_us.saturating_sub(s.time_ns / 1_000));
                             }
                             if let Ok(orion_device_topics::TriggerRxOutcome::Captured(ev)) =
-                                sub.ingest(s.payload, rx_us)
+                                sub.ingest(s.payload, clk_us)
                             {
                                 capture_skew_us.push(u64::from(ev.skew_us.unsigned_abs()));
                             }
@@ -510,8 +521,7 @@ pub fn spawn_pty_trig_peer(
                 }
             });
 
-            let cap_us = now_host_us();
-            if let Some(ev) = sub.poll_capture(cap_us) {
+            if let Some(ev) = sub.poll_capture(clk_us) {
                 capture_skew_us.push(u64::from(ev.skew_us.unsigned_abs()));
             }
 
@@ -519,15 +529,17 @@ pub fn spawn_pty_trig_peer(
                 topics.poll(link, t);
                 subs.poll(link, t);
             });
+            let ack_ns = now_host_us() * 1_000;
             let _ = port.pump_burst_n(8, |link| -> Result<bool, ()> {
                 Ok(sub
-                    .poll_ack_wanted(&mut topics, link, (0, 0), cap_us * 1_000)
+                    .poll_ack_wanted(&mut topics, link, (0, 0), ack_ns)
                     .unwrap_or(false))
             });
 
             if topics_ready(&topics, 1) && subs_ready(&subs) {
                 sh.ready[peer_idx + 1].store(true, Ordering::Release);
             }
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 

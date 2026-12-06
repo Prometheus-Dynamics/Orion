@@ -12,7 +12,7 @@ use orion_device_core::{PortStats, SocketPort, StreamPort};
 use orion_device_topics::{
     CALIB_FLAG_CLOCK_LOCKED, CALIB_FLAG_FACTORY, CALIB_FLAG_FIELD, CALIB_Q14_ONE, CalibPayload,
     CalibReceiver, CalibRxStats, CalibSensorKind, CalibSyncManager, CalibSyncStats,
-    CameraExtrinsicsCalib, CameraIntrinsicsCalib, ClockConfig, ClockSync, Field, FieldType,
+    CameraExtrinsicsCalib, CameraIntrinsicsCalib, ClockSync, Field, FieldType,
     HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_STREAMING, HealthBeacon, HealthReportConfig,
     HealthReporter, ImuBiasCalib, QUAT_Q14_ONE, SENSOR_CALIB_LEN, SensorCalibRecord, SubscribeSpec,
     SubscriptionHeard, SubscriptionState, Subscriptions, TagObservation, TopicSpec, Topics,
@@ -20,6 +20,7 @@ use orion_device_topics::{
     VisionSubStats, VisionSubscriber, health_reset,
 };
 
+use super::clock::{ClockHandle, soak_clock_cfg};
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -79,17 +80,6 @@ static NODE_TOPICS: [[TopicSpec; 3]; NODES] = [
 ];
 static CALIB_SUB: [SubscribeSpec; 1] = [SubscribeSpec::new("fleet.calib")];
 const BOARD_NAMES: [&str; BOARDS] = ["mcu-0", "mcu-1", "mcu-2", "mcu-3", "mcu-4"];
-
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
 
 fn health_rep() -> HealthReporter {
     HealthReporter::with_config(HealthReportConfig {
@@ -249,15 +239,20 @@ pub struct NodeCalibReport {
     pub clock_err_us: u64,
 }
 
-pub fn spawn_calib_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordCalibReport> {
+pub fn spawn_calib_coordinator(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<CoordCalibReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             BOARD_NAMES[0],
         );
         let mut topics = Topics::<2>::new(&COORD_TOPICS);
         let mut subs = Subscriptions::<8>::new(&COORD_SUBS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut mgr = CalibSyncManager::<TOTAL_TARGETS>::new();
         let mut vsub = VisionSubscriber::new();
         let mut health = health_rep();
@@ -273,7 +268,7 @@ pub fn spawn_calib_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
         let mut push_ts_us = [[0_u64; 3]; NODES];
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let phase = sh.phase.load(Ordering::Acquire);
             if phase != registered_phase {
                 registered_phase = phase;
@@ -393,6 +388,7 @@ pub fn spawn_calib_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -409,8 +405,14 @@ pub fn spawn_calib_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<
     })
 }
 
-pub fn spawn_calib_node(bid: usize, master: File, sh: Arc<Shared>) -> JoinHandle<NodeCalibReport> {
+pub fn spawn_calib_node(
+    bid: usize,
+    master: File,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<NodeCalibReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let idx = bid - 1;
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
@@ -418,7 +420,7 @@ pub fn spawn_calib_node(bid: usize, master: File, sh: Arc<Shared>) -> JoinHandle
         );
         let mut topics = Topics::<3>::new(&NODE_TOPICS[idx]);
         let mut subs = Subscriptions::<1>::new(&CALIB_SUB);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut vpub = VisionPublisher::new(bid as u16, 640, 480);
         let mut rx = CalibReceiver::<4>::new(bid as u16);
         let mut health = health_rep();
@@ -438,7 +440,7 @@ pub fn spawn_calib_node(bid: usize, master: File, sh: Arc<Shared>) -> JoinHandle
         let want_rev2 = calib_trio(bid as u16, 2, false);
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
                 let _ = clock.handle(f, now_ms, lns);
@@ -521,6 +523,7 @@ pub fn spawn_calib_node(bid: usize, master: File, sh: Arc<Shared>) -> JoinHandle
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 

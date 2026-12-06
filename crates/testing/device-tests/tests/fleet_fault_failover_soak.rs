@@ -16,10 +16,11 @@
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer};
 use crate::common::fault_soak::{
     FaultCommand, LEASE_MS, NODE_IDS, Shared, spawn_backup_cam1, spawn_primary_cam0,
     spawn_pty_consumer, spawn_tcp_consumer,
@@ -36,12 +37,13 @@ fn run_fault_failover_soak(cycles: u32, frames_per_phase: u32, print_report: boo
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
     let sh = Arc::new(Shared::default());
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
-    let cam0_h = spawn_primary_cam0(tcp_addr, Arc::clone(&sh));
-    let cam1_h = spawn_backup_cam1(tcp_addr, Arc::clone(&sh));
-    let cons2_h = spawn_tcp_consumer(2, 0, tcp_addr, Arc::clone(&sh));
-    let cons3_h = spawn_tcp_consumer(3, 1, tcp_addr, Arc::clone(&sh));
-    let cons4_h = spawn_pty_consumer(4, 2, pty_master, Arc::clone(&sh));
+    let cam0_h = spawn_primary_cam0(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let cam1_h = spawn_backup_cam1(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let cons2_h = spawn_tcp_consumer(2, 0, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let cons3_h = spawn_tcp_consumer(3, 1, tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let cons4_h = spawn_pty_consumer(4, 2, pty_master, Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 MCUs ready", || sh.all_ready().then_some(()));
 
@@ -60,12 +62,14 @@ fn run_fault_failover_soak(cycles: u32, frames_per_phase: u32, print_report: boo
     );
 
     let mut failover_times_us = Vec::with_capacity(cycles as usize);
+    let mut failover_clk_us = Vec::with_capacity(cycles as usize);
     let mut recovery_times_us = Vec::with_capacity(cycles as usize);
     let mut expected_faults_rx = 0_u32;
 
     for _cycle in 0..cycles {
         // Inject CsiTimeout + IspError Critical burst on 101 -> IMMEDIATE failover to 102!
         let f_t0 = Instant::now();
+        let f_clk0 = sim_clk.now_us();
         let prev_src1 = sh.min_src1();
         expected_faults_rx += 2;
         sh.send_cam0_cmd(FaultCommand::InjectCsiAndIspBurst);
@@ -77,6 +81,7 @@ fn run_fault_failover_soak(cycles: u32, frames_per_phase: u32, print_report: boo
             },
         );
         failover_times_us.push(f_t0.elapsed().as_micros() as u64);
+        failover_clk_us.push(sim_clk.now_us().saturating_sub(f_clk0));
 
         // Verify backup 102 immediately streams dense tag frames!
         until("consumers receive failover frames from backup 102", || {
@@ -106,7 +111,7 @@ fn run_fault_failover_soak(cycles: u32, frames_per_phase: u32, print_report: boo
 
     // Clean teardown.
     let run_elapsed = run_t0.elapsed();
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let cam0 = cam0_h.join().expect("cam0 join");
     let cam1 = cam1_h.join().expect("cam1 join");
@@ -115,9 +120,11 @@ fn run_fault_failover_soak(cycles: u32, frames_per_phase: u32, print_report: boo
         cons3_h.join().expect("cons3 join"),
         cons4_h.join().expect("cons4 join"),
     ];
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
+    td.assert_within("fleet fault failover teardown");
 
     // Hygiene & instant-failover assertions (0 lease expirations proves 100% fault-driven!).
     assert_eq!(cam0.port.busy_drops, 0);
@@ -168,8 +175,8 @@ fn run_fault_failover_soak(cycles: u32, frames_per_phase: u32, print_report: boo
         }
     }
 
-    // Prove every failover completed far faster than LEASE_MS (2,000 ms)!
-    for &ft_us in &failover_times_us {
+    // Prove every failover completed far faster than LEASE_MS (2,000 ms) in logical fleet time!
+    for &ft_us in &failover_clk_us {
         assert!(
             ft_us < 250_000,
             "fault-driven failover took {ft_us} us (expected << {LEASE_MS} ms lease)"
