@@ -89,9 +89,14 @@ impl FrameRead for MemRead {
                             "frame too large",
                         ));
                     };
-                    for (byte, out) in state.bytes.drain(..len).zip(out) {
-                        *out = byte;
+                    let (front, back) = state.bytes.as_slices();
+                    let first = front.len().min(len);
+                    out[..first].copy_from_slice(&front[..first]);
+                    let second = len - first;
+                    if second > 0 {
+                        out[first..len].copy_from_slice(&back[..second]);
                     }
+                    state.bytes.drain(..len);
                     for _ in 0..count {
                         if let Some(fd) = state.fds.pop_front() {
                             fds.push(fd);

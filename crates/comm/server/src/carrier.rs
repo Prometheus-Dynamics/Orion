@@ -27,6 +27,18 @@ pub trait FrameRead {
 pub trait FrameWrite {
     /// Sends one whole frame, with `fds` attached if the carrier can pass descriptors.
     fn send(&mut self, frame: &[u8], fds: &[OwnedFd]) -> impl Future<Output = io::Result<()>>;
+
+    /// Sends one whole frame, with `more` indicating whether another frame is already waiting
+    /// immediately behind it in the session's outbox. Buffered carriers (such as TCP) coalesce
+    /// frames while `more` is `true` and flush when `more` is `false` or their buffer fills.
+    fn send_more(
+        &mut self,
+        frame: &[u8],
+        fds: &[OwnedFd],
+        _more: bool,
+    ) -> impl Future<Output = io::Result<()>> {
+        self.send(frame, fds)
+    }
 }
 
 /// One connection, before it has said hello.

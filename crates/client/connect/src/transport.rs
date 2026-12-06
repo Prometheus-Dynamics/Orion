@@ -39,6 +39,9 @@ use crate::piped::{TcpRead, TcpWrite};
 
 /// The largest frame a link carries.
 const LINK_FRAME: usize = 8192;
+/// Room for one maximum-size COBS-encoded frame with leading/trailing delimiters plus one
+/// optional trailing `0x00` USB short-packet pad.
+const LINK_TX_BUF: usize = LINK_FRAME + LINK_FRAME.div_ceil(254) + 3;
 
 /// How long a send waits for the other end to make room before the session counts as lost.
 const SEND_WAIT: Duration = Duration::from_secs(5);
@@ -220,7 +223,8 @@ pub(crate) enum Transport {
     Link {
         io: Io,
         decoder: Box<StreamDecoder<LINK_FRAME>>,
-        chunk: Box<[u8; 1024]>,
+        chunk: Vec<u8>,
+        tx_wire: Vec<u8>,
         at: usize,
         len: usize,
         /// Once the link's session is signed: the board's seal, then this client's.
@@ -344,7 +348,8 @@ impl Transport {
         Self::Link {
             io,
             decoder: Box::new(StreamDecoder::new()),
-            chunk: Box::new([0; 1024]),
+            chunk: vec![0; 8192],
+            tx_wire: vec![0; LINK_TX_BUF],
             at: 0,
             len: 0,
             seals: None,
@@ -577,7 +582,11 @@ impl Transport {
                 Ok(())
             }
             Self::Link {
-                io, seals, sealed, ..
+                io,
+                seals,
+                sealed,
+                tx_wire,
+                ..
             } => {
                 let frame = match seals {
                     Some((_, to_board)) => {
@@ -593,13 +602,17 @@ impl Transport {
                     None => frame,
                 };
                 let mut encoder = StreamEncoder::for_frame(frame).with_leading_delimiter();
-                let mut out = [0_u8; 512];
+                let cap = tx_wire.len() - 1;
                 loop {
-                    let len = encoder.fill(&mut out);
+                    let mut len = encoder.fill(&mut tx_wire[..cap]);
                     if len == 0 {
                         return Ok(());
                     }
-                    io.write_all(&out[..len])?;
+                    if len >= 2 && tx_wire[len - 1] == 0 && len.is_multiple_of(64) {
+                        tx_wire[len] = 0;
+                        len += 1;
+                    }
+                    io.write_all(&tx_wire[..len])?;
                 }
             }
         }

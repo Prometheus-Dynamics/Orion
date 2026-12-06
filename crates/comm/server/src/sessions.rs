@@ -198,7 +198,7 @@ pub(crate) struct Entry {
 
 /// What the writer finds when it looks for the next frame.
 pub(crate) enum Popped {
-    Frame,
+    Frame { more: bool },
     Empty,
     Closed,
 }
@@ -541,7 +541,9 @@ impl Sessions {
             return Popped::Closed;
         };
         if entry.outbox.pop(frame, fds) {
-            Popped::Frame
+            Popped::Frame {
+                more: entry.outbox.pending() > 0,
+            }
         } else if entry.closing {
             Popped::Closed
         } else {

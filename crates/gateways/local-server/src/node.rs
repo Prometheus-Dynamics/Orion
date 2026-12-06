@@ -111,8 +111,8 @@ impl Out for Queue {
         }
         // A result too large for a frame: its run failed, saying so, so its caller is not left
         // waiting. The wrapper around it takes at most a few bytes more than when empty.
-        let mut out = vec![0_u8; MAX_FRAME];
         if kind == orion_wire::kind::ACTION_RESULT {
+            let mut out = vec![0_u8; MAX_FRAME];
             let empty = NodeAnswer {
                 payload: Bytes(&[]),
                 ..answer

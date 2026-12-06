@@ -141,20 +141,25 @@ pub fn hello(fresh: &Fresh, key: &[u8; 32]) -> [u8; 96] {
     out
 }
 
-/// One direction's frame MAC: a key and a count of frames, so a frame only verifies in its
-/// place in the order.
+/// One direction's frame MAC: a pre-keyed HMAC state and a count of frames, so a frame only
+/// verifies in its place in the order without recomputing the HMAC key schedule per frame.
 pub struct Seal {
-    key: [u8; 32],
+    base: Box<Hmac<Sha256>>,
     count: u64,
 }
 
 impl Seal {
-    pub const fn new(key: [u8; 32]) -> Self {
-        Self { key, count: 0 }
+    pub fn new(key: [u8; 32]) -> Self {
+        Self {
+            base: Box::new(
+                <Hmac<Sha256> as KeyInit>::new_from_slice(&key).expect("any key length"),
+            ),
+            count: 0,
+        }
     }
 
     fn tag(&self, frame: &[u8]) -> [u8; TAG_LEN] {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key).expect("any key length");
+        let mut mac = (*self.base).clone();
         mac.update(&self.count.to_le_bytes());
         mac.update(&(frame.len() as u32).to_le_bytes());
         mac.update(frame);

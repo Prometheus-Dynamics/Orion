@@ -35,10 +35,19 @@ impl Writing {
     pub fn new(topic: &Topic) -> Result<Self, Error> {
         let ring = topic.ring.as_ref().ok_or(Error::NotFound)?;
         let writer = ring.writer().map_err(|_| Error::Internal)?;
+        // Off-board subscribers all share one `Outbound` doorbell; attach it at most once so
+        // `wake()` does not issue duplicate eventfd writes per sample.
+        let mut offboard_attached = false;
         let bells = topic
             .subscribers
             .iter()
             .filter_map(|subscription| {
+                if !subscription.shared {
+                    if offboard_attached {
+                        return None;
+                    }
+                    offboard_attached = true;
+                }
                 let (eventfd, page) = subscription.bell.as_ref()?;
                 Bell::attach(eventfd.try_clone().ok()?, page.try_clone().ok()?).ok()
             })

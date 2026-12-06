@@ -4,6 +4,8 @@
 //! Kept only for a link someone watches ([`crate::StreamCarrier::watching`]), in a ring of fixed
 //! size: the newest bytes win. Nothing is allocated once it is made.
 
+use std::collections::VecDeque;
+
 /// What happens to a link's sessions, told to whoever watches it
 /// ([`crate::StreamCarrier::watching`]).
 #[derive(Debug)]
@@ -69,11 +71,8 @@ impl Watch {
 
 /// The ring. See the module's notes.
 struct Unframed {
-    buf: Box<[u8]>,
-    /// Index of the oldest byte held in `buf`.
-    head: usize,
-    /// Number of bytes currently held (`<= buf.len()`).
-    len: usize,
+    bytes: VecDeque<u8>,
+    capacity: usize,
     /// Bytes pushed since the last delimiter.
     in_packet: usize,
     /// The bytes of the last whole packet, its delimiter with them.
@@ -85,9 +84,8 @@ struct Unframed {
 impl Unframed {
     fn new(capacity: usize) -> Self {
         Self {
-            buf: vec![0; capacity].into_boxed_slice(),
-            head: 0,
-            len: 0,
+            bytes: VecDeque::with_capacity(capacity),
+            capacity,
             in_packet: 0,
             last_packet: 0,
             stale: false,
@@ -96,8 +94,7 @@ impl Unframed {
 
     /// Notes bytes the decoder took.
     fn push(&mut self, from: &[u8]) {
-        let cap = self.buf.len();
-        if cap == 0 || from.is_empty() {
+        if self.capacity == 0 || from.is_empty() {
             return;
         }
         if self.stale {
@@ -112,30 +109,23 @@ impl Unframed {
         } else {
             self.in_packet += from.len();
         }
-        if from.len() >= cap {
-            self.buf.copy_from_slice(&from[from.len() - cap..]);
-            self.head = 0;
-            self.len = cap;
+        if from.len() >= self.capacity {
+            self.bytes.clear();
+            self.bytes.extend(&from[from.len() - self.capacity..]);
         } else {
-            let drop_count = (self.len + from.len()).saturating_sub(cap);
-            self.head = (self.head + drop_count) % cap;
-            self.len -= drop_count;
-            let tail = (self.head + self.len) % cap;
-            let first = (cap - tail).min(from.len());
-            self.buf[tail..tail + first].copy_from_slice(&from[..first]);
-            let second = from.len() - first;
-            if second > 0 {
-                self.buf[..second].copy_from_slice(&from[first..]);
+            let drop_count = (self.bytes.len() + from.len()).saturating_sub(self.capacity);
+            if drop_count > 0 {
+                self.bytes.drain(..drop_count);
             }
-            self.len += from.len();
+            self.bytes.extend(from);
         }
     }
 
     /// The last packet pushed was a whole frame: its bytes are not kept, and what came before
     /// it is over unless [`Unframed::keep`] says otherwise.
     fn framed(&mut self) {
-        let frame = self.last_packet.min(self.len);
-        self.len -= frame;
+        let frame = self.last_packet.min(self.bytes.len());
+        self.bytes.truncate(self.bytes.len() - frame);
         self.last_packet = 0;
         self.stale = true;
     }
@@ -152,19 +142,11 @@ impl Unframed {
             self.clear();
         }
         self.stale = true;
-        if self.len == 0 {
-            return &[];
-        }
-        if self.head + self.len > self.buf.len() {
-            self.buf.rotate_left(self.head);
-            self.head = 0;
-        }
-        &self.buf[self.head..self.head + self.len]
+        self.bytes.make_contiguous()
     }
 
     fn clear(&mut self) {
-        self.head = 0;
-        self.len = 0;
+        self.bytes.clear();
         self.in_packet = 0;
         self.last_packet = 0;
         self.stale = false;

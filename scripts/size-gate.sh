@@ -68,7 +68,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #                                      symbol in docs/prs/C41.md)
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
-ORION_HOST=6797000
+ORION_HOST=6805000
 CAPI_HOST=774000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
@@ -244,8 +244,19 @@ CAPI_HOST=774000
 # feature and adds 0 B to board binaries. Held under the 4,000-byte margin rule:
 #   x86_64 gnu:     orion 6,791,824 (limit 6,797,000); liborion_c.so 769,504 (limit 774,000)
 #   aarch64 musl:   orion 5,708,624 (limit 5,714,000)
+# Raised for USB/TCP/outbound throughput and latency optimizations (pipelined 64 KiB TX ring in
+# orion-link-usb, 32 KiB burst coalescing via FrameWrite::send_more in orion-tcp/server/comm-app,
+# 75% watermark yield + immediate drain/watch wakeup in orion-outbound, pre-keyed HMAC Seal in
+# orion-net-handshake, USB short-packet pad in orion-link-serial/connect, lazy epoll + 8 KiB link
+# buffers in orion-connect), after cutting 6.4 KB host / 8.1 KB aarch64 (boxed Hmac<Sha256> in
+# Seal, send_more instead of separate flush future, poll_fn instead of tokio::select!, Vec instead
+# of Box<[u8; N]>, #[inline(never)] on Outbound::turn and Comm::write_failed). Prior baseline at
+# 23ef5078 had only 464 B host / 2,920 B aarch64 margin; held under the 4,000-byte margin rule
+# (orion-recovery and liborion_c.so limits unchanged):
+#   x86_64 gnu:     orion 6,800,000 (+3,464 over 23ef5078 -> limit 6,805,000)
+#   aarch64 musl:   orion 5,716,272 (+5,192 over 23ef5078 -> limit 5,721,000)
 BOARDS=(
-    "aarch64-unknown-linux-musl     2783000          5714000   every     release"
+    "aarch64-unknown-linux-musl     2783000          5721000   every     release"
     "armv7-unknown-linux-musleabihf 2810000          5550000   release"
     "riscv64gc-unknown-linux-musl   3040000          5812000   release"
 )

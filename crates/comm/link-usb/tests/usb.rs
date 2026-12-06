@@ -714,17 +714,23 @@ fn stalled_write_unblocks_immediately_when_end_descriptor_fires() {
             link.open().await.expect("open")
         };
 
-        // Start a write that blocks on the full pipe, then trigger `end_write` after 20 ms.
+        // Fill the pipelined outgoing ring until `stream.write` stalls behind the full pipe,
+        // then trigger `end_write` after 20 ms and verify it unblocks immediately.
         let started = std::time::Instant::now();
         let trigger = tokio::task::spawn_local(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             end_write.write_all(b"!").expect("signal end");
         });
-        let res = tokio::time::timeout(Duration::from_secs(1), stream.write(&fill)).await;
+        let err = loop {
+            match tokio::time::timeout(Duration::from_secs(1), stream.write(&fill))
+                .await
+                .expect("write unblocked before timeout")
+            {
+                Ok(_) => {}
+                Err(err) => break err,
+            }
+        };
         trigger.await.expect("trigger");
-        let err = res
-            .expect("write unblocked before timeout")
-            .expect_err("write must fail once ended");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
         assert!(
             started.elapsed() < Duration::from_millis(500),

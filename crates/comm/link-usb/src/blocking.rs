@@ -26,12 +26,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-/// How many bytes wait for the comm core to read them. The reading thread stops reading while
-/// it is full, which is the device's flow control.
+/// How many bytes wait in either direction before backpressure applies.
 const BUFFER: usize = 64 * 1024;
-/// Fits one full `MAX_FRAME = 8192` COBS-encoded frame with leading and trailing delimiters
-/// (`8227` bytes) so each frame crosses `Blocking::write` in a single round-trip.
-const CHUNK: usize = 8256;
+/// Bulk OUT read buffer size (exact multiple of 64, 512, and 1024-byte USB packet sizes so
+/// dwc2/dwc3 FunctionFS reads never risk `EOVERFLOW` on >8 KiB transfers).
+const RX_CHUNK: usize = 16 * 1024;
+/// Maximum bytes written in a single bulk IN `write_all` call (coalesces queued bursts into
+/// fewer FunctionFS syscalls while staying a clean multiple of 512/1024-byte USB packets).
+const TX_CHUNK: usize = 16 * 1024;
 /// What an endpoint's error was. Either way the stream lets its endpoints go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -103,9 +105,7 @@ struct Incoming {
 
 #[derive(Default)]
 struct Outgoing {
-    bytes: Vec<u8>,
-    /// The writing thread has these bytes and has not finished with them.
-    busy: bool,
+    bytes: VecDeque<u8>,
     failed: bool,
     stop: bool,
 }
@@ -168,7 +168,7 @@ pub(crate) struct Blocking(Arc<Shared>);
 /// The reading thread: reads until the end or an error, then closes its endpoint (it owns
 /// it) and stops the writer, so the stream holds none of them.
 fn reading(mut read: impl Read, shared: &Shared) {
-    let mut chunk = [0_u8; CHUNK];
+    let mut chunk = [0_u8; RX_CHUNK];
     loop {
         if lock(&shared.incoming).stop {
             return;
@@ -205,14 +205,14 @@ fn reading(mut read: impl Read, shared: &Shared) {
     }
 }
 
-/// The writing thread: writes what it is given until it is stopped or the endpoint fails, then
-/// closes its endpoint (it owns it), and on a failure stops the reader too.
+/// The writing thread: drains queued outbound bytes in coalesced bulk chunks until stopped
+/// or the endpoint fails, then closes its endpoint and stops the reader on failure.
 fn writing(mut write: impl Write, shared: &Shared) {
-    let mut mine = Vec::with_capacity(CHUNK);
+    let mut mine = Vec::with_capacity(TX_CHUNK);
     loop {
-        {
+        let drained = {
             let mut outgoing = lock(&shared.outgoing);
-            while !outgoing.stop && !outgoing.busy {
+            while !outgoing.stop && outgoing.bytes.is_empty() {
                 outgoing = shared
                     .work
                     .wait(outgoing)
@@ -221,18 +221,29 @@ fn writing(mut write: impl Write, shared: &Shared) {
             if outgoing.stop {
                 return;
             }
-            // The two buffers change hands, so neither is ever made again.
-            std::mem::swap(&mut mine, &mut outgoing.bytes);
-        }
-        let result = write.write_all(&mine).and_then(|()| write.flush());
+            let take = outgoing.bytes.len().min(TX_CHUNK);
+            let (front, back) = outgoing.bytes.as_slices();
+            let first = front.len().min(take);
+            mine.extend_from_slice(&front[..first]);
+            let second = take - first;
+            if second > 0 {
+                mine.extend_from_slice(&back[..second]);
+            }
+            outgoing.bytes.drain(..take);
+            outgoing.bytes.is_empty()
+        };
+        // Wake any async writer waiting for ring space immediately so the next frame pipelines
+        // while this bulk IN transfer is in flight.
+        shared.written.notify_one();
+        let result = write
+            .write_all(&mine)
+            .and_then(|()| if drained { write.flush() } else { Ok(()) });
         mine.clear();
-        lock(&shared.outgoing).busy = false;
         if let Err(error) = &result {
             tell(error);
             gone(shared);
             return;
         }
-        shared.written.notify_one();
     }
 }
 
@@ -245,7 +256,7 @@ impl Blocking {
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
         lock(&shared.incoming).bytes.reserve_exact(BUFFER);
-        lock(&shared.outgoing).bytes.reserve_exact(CHUNK);
+        lock(&shared.outgoing).bytes.reserve_exact(BUFFER);
 
         let reader = shared.clone();
         std::thread::Builder::new()
@@ -283,33 +294,25 @@ impl Blocking {
     }
 
     pub(crate) async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        let len = bytes.len().min(CHUNK);
+        if bytes.is_empty() {
+            return Ok(0);
+        }
         loop {
             {
                 let mut outgoing = lock(&self.0.outgoing);
                 if outgoing.failed {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
-                if !outgoing.busy {
-                    outgoing.bytes.clear();
-                    outgoing.bytes.extend_from_slice(&bytes[..len]);
-                    outgoing.busy = true;
-                    break;
+                let room = BUFFER.saturating_sub(outgoing.bytes.len());
+                if room > 0 {
+                    let len = bytes.len().min(room);
+                    outgoing.bytes.extend(&bytes[..len]);
+                    drop(outgoing);
+                    self.0.work.notify_one();
+                    return Ok(len);
                 }
             }
             self.0.written.notified().await;
-        }
-        self.0.work.notify_one();
-        // The bytes are the device's only when the thread has written them.
-        loop {
-            self.0.written.notified().await;
-            let outgoing = lock(&self.0.outgoing);
-            if outgoing.failed {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            if !outgoing.busy {
-                return Ok(len);
-            }
         }
     }
 }
@@ -495,9 +498,14 @@ mod tests {
                 Script::new(vec![Ok(Vec::new()), Err(os(Errno::SHUTDOWN))]);
             let link = Blocking::start(Gated(endpoint), write).expect("start");
             assert_eq!(link.write(b"one").await.expect("written"), 3);
-            assert!(link.write(b"lost").await.is_err());
-            assert_eq!(&*lock(&written), b"one");
+            until("first write reaches endpoint", || {
+                lock(&written).as_slice() == b"one"
+            })
+            .await;
+            let _ = link.write(b"lost").await;
             closed_within("the endpoint written", &write_closed).await;
+            assert!(link.write(b"after").await.is_err());
+            assert_eq!(&*lock(&written), b"one");
             // The stream is over though its reader is still in a read, which only the endpoint
             // can end (a function disabled ends it too); then that endpoint closes as well.
             let mut buf = [0_u8; 8];
@@ -572,6 +580,7 @@ mod tests {
             // call instead of splitting across multiple round-trips.
             let big: Vec<u8> = (0..8227_u32).map(|i| (i * 37 + 11) as u8).collect();
             assert_eq!(link.write(&big).await.expect("write"), big.len());
+            until("big frame written", || lock(&written).len() == big.len()).await;
             assert_eq!(&*lock(&written), &big);
 
             // Push enough bytes through the 64 KiB VecDeque to force wraparound past the end of
@@ -592,6 +601,70 @@ mod tests {
                 }
             }
             assert_eq!(got, expected);
+        });
+    }
+
+    #[test]
+    fn burst_writes_pipeline_and_coalesce_across_slow_endpoint() {
+        struct GatedWrite {
+            gate: std::sync::mpsc::Receiver<()>,
+            first_seen: Arc<AtomicBool>,
+            calls: Arc<Mutex<Vec<usize>>>,
+            total: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for GatedWrite {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if !self.first_seen.swap(true, Ordering::SeqCst) {
+                    let _ = self.gate.recv();
+                }
+                lock(&self.calls).push(buf.len());
+                lock(&self.total).extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        run(async {
+            let (_tx_in, rx_in) = std::sync::mpsc::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let first_seen = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let total = Arc::new(Mutex::new(Vec::new()));
+            let writer = GatedWrite {
+                gate,
+                first_seen: Arc::clone(&first_seen),
+                calls: Arc::clone(&calls),
+                total: Arc::clone(&total),
+            };
+            let link = Blocking::start(Gated(rx_in), writer).expect("start");
+
+            // First write parks the background thread inside write() on `gate`.
+            let chunk = vec![0x5A_u8; 4096];
+            assert_eq!(link.write(&chunk).await.expect("w0"), 4096);
+            until("writer parked on first write", || {
+                first_seen.load(Ordering::SeqCst)
+            })
+            .await;
+
+            // Pipelining: 4 more 4 KiB frames must return immediately while the endpoint is busy.
+            for _ in 0..4 {
+                let n = tokio::time::timeout(Duration::from_millis(200), link.write(&chunk))
+                    .await
+                    .expect("pipelined write must not stall behind in-flight endpoint call")
+                    .expect("write");
+                assert_eq!(n, 4096);
+            }
+            release.send(()).expect("release");
+            until("all 5 chunks written", || lock(&total).len() == 5 * 4096).await;
+
+            // The 4 queued 4 KiB frames coalesce into one 16 KiB write (2 total calls, not 5).
+            let got_calls = lock(&calls).clone();
+            assert!(
+                got_calls.len() <= 2,
+                "expected queued burst to coalesce into <= 2 writes, got {got_calls:?}"
+            );
         });
     }
 }

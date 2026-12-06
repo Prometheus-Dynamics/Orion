@@ -170,3 +170,78 @@ fn a_subscriber_across_the_network_is_given_the_newest_of_each_field_when_the_to
     assert_eq!(read(&mut given, 1), [(now, 4.0)]);
     assert_eq!(read(&mut nothing, 1), [(now, 4.0)]);
 }
+
+#[test]
+fn a_healthy_shm_burst_past_outbox_limit_delivers_all_samples_over_tcp() {
+    let board = Board::start("outbound-burst");
+    let on_board = Address::Local(board.socket().to_owned());
+    let across: Address = format!("orion+tcp://{}", board.network())
+        .parse()
+        .expect("address");
+
+    let sensor = Orion::connect(&on_board, "camera").expect("connect");
+    let mut frames = sensor
+        .declare(&TopicDecl {
+            name: "camera.burst",
+            fields: &fields![frame: Bytes ""],
+            history: 128,
+            expiry_ms: 0,
+            max_payload: 4096,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare");
+
+    // Synchronously burst 64 x 4 KiB = 256 KiB (2x the 128 KiB default `outbound.max_bytes`)
+    // directly into shared memory while the TCP subscriber drains concurrently.
+    const BURST: u32 = 64;
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let far = Orion::connect(&across, "viewer").expect("connect tcp");
+        let mut sub = far.subscribe("camera.burst").expect("subscribe");
+        assert_eq!(sub.status(), Status::Live);
+        ready_tx.send(()).expect("ready");
+        let mut seen = Vec::with_capacity(BURST as usize);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.len() < BURST as usize && Instant::now() < deadline {
+            sub.wait(Duration::from_millis(50)).expect("wait");
+            loop {
+                match sub.next() {
+                    Next::Sample(sample) => {
+                        let seq = u32::from_le_bytes(sample.payload[..4].try_into().expect("u32"));
+                        seen.push(seq);
+                    }
+                    Next::Empty => break,
+                    Next::Skipped(lost) => panic!("client ring skipped {lost}"),
+                }
+            }
+        }
+        seen
+    });
+    ready_rx.recv().expect("subscriber ready");
+    let wait_start = Instant::now();
+    while frames.subscribers() < 1 {
+        assert!(wait_start.elapsed() < Duration::from_secs(5));
+        frames.poll().expect("poll");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut payload = [0xAB_u8; 4096];
+    for seq in 0..BURST {
+        payload[..4].copy_from_slice(&seq.to_le_bytes());
+        frames
+            .publish(
+                FieldId(0),
+                SampleTime::from_nanos(u64::from(seq) + 1),
+                &payload,
+            )
+            .expect("publish");
+    }
+
+    let seen = reader.join().expect("reader thread");
+    assert_eq!(
+        seen,
+        (0..BURST).collect::<Vec<_>>(),
+        "synchronous 256 KiB SHM burst should deliver all 64 frames without false drops (got {})",
+        seen.len()
+    );
+}

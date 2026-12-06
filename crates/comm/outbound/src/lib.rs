@@ -60,6 +60,7 @@ use shm_ring::{FieldId, Flags, Next, Reader, SampleTime};
 use shm_ring_doorbell::Doorbell;
 use tokio::io::Interest;
 use tokio::net::UnixDatagram;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -157,13 +158,16 @@ const fn bit(field: u16) -> u64 {
 
 /// Told by the broker the moment a subscription is made or a topic changes hands. A reader
 /// sees what is published after it is made, so it has to be made then and not later.
-struct Watching(Rc<RefCell<State>>);
+struct Watching {
+    state: Rc<RefCell<State>>,
+    wake: Rc<Notify>,
+}
 
 impl TopicWatch for Watching {
     fn declared(&mut self, topic: &Topic, sessions: &mut Sessions) {
         // A new ring, or a publisher that is back: every subscriber without a ring reads
         // the ring there is now.
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         let before: Vec<SessionId> = state
             .carried
             .iter()
@@ -171,14 +175,19 @@ impl TopicWatch for Watching {
             .map(|carried| carried.session)
             .collect();
         state.carried.retain(|carried| carried.topic != topic.id);
+        let mut added = false;
         for subscription in topic.subscribers.iter().filter(|sub| !sub.shared) {
             let first = !before.contains(&subscription.session);
             state.carry(topic, subscription.session, first, sessions);
+            added = true;
+        }
+        if added {
+            self.wake.notify_one();
         }
     }
 
     fn subscribed(&mut self, topic: &Topic, session: SessionId, sessions: &mut Sessions) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         state
             .carried
             .retain(|carried| !(carried.topic == topic.id && carried.session == session));
@@ -188,11 +197,12 @@ impl TopicWatch for Watching {
             .any(|subscription| subscription.session == session && !subscription.shared);
         if without_ring {
             state.carry(topic, session, true, sessions);
+            self.wake.notify_one();
         }
     }
 
     fn left(&mut self, topic: &Topic, session: SessionId, _sessions: &mut Sessions) {
-        self.0
+        self.state
             .borrow_mut()
             .carried
             .retain(|carried| !(carried.topic == topic.id && carried.session == session));
@@ -268,7 +278,8 @@ impl State {
     }
 
     /// Sends every carried subscription what it has room for. Returns whether any unblocked
-    /// subscription sent a sample or still has deliverable work waiting.
+    /// subscription still has deliverable work waiting after yielding to let writers drain.
+    #[inline(never)]
     fn turn(&mut self, sessions: &mut Sessions, sweep_full: bool) -> bool {
         let mut made_progress = false;
         // A session that ended is the broker's to tell of. Until it has, nothing is read
@@ -276,17 +287,29 @@ impl State {
         self.carried
             .retain(|carried| sessions.get(carried.session).is_some());
         let (limits, counters) = (self.limits, &mut self.counters);
+        let yield_mark = limits.max_bytes.saturating_sub(limits.max_bytes / 4);
         for carried in &mut self.carried {
-            let pending = sessions.pending(carried.session);
+            let start_pending = sessions.pending(carried.session);
             if let Some(at) = carried.blocked_at {
-                if pending < at {
+                if start_pending < at {
                     carried.blocked_at = None;
                 } else if !sweep_full {
                     continue;
                 }
             }
             let mut steps = 0_usize;
+            let mut queued_this_turn = 0_usize;
             while steps < limits.turn {
+                // If this turn started below the 75% watermark and crossed it without yielding,
+                // pause before reading the next sample so `Comm::write` on this `LocalSet` can
+                // flush to the kernel socket/USB ring before risking a false drop on a healthy burst.
+                if queued_this_turn > 0
+                    && start_pending < yield_mark
+                    && sessions.pending(carried.session) >= yield_mark
+                {
+                    made_progress = true;
+                    break;
+                }
                 let sample = match carried.reader.next() {
                     Next::Empty => break,
                     Next::Skipped(lost) => {
@@ -326,6 +349,7 @@ impl State {
                     && send(sessions, carried.session, carried.topic, &sample, marks) == Ok(());
                 if sent {
                     counters.sent += 1;
+                    queued_this_turn += 1;
                     carried.skipping &= !field;
                     carried.blocked_at = None;
                 } else {
@@ -403,7 +427,11 @@ impl Outbound {
             carried: Vec::new(),
             counters: Counters::default(),
         }));
-        topics.borrow_mut().watch(Watching(state.clone()));
+        let wake = comm.outbox_drained();
+        topics.borrow_mut().watch(Watching {
+            state: state.clone(),
+            wake: Rc::clone(&wake),
+        });
         let (comm, running) = (comm.clone(), state.clone());
         let task = tokio::task::spawn_local(async move {
             let mut last_sweep = tokio::time::Instant::now();
@@ -429,15 +457,30 @@ impl Outbound {
                     comm.with(|sessions, _| state.turn(sessions, false))
                 };
                 if !again {
-                    // Also woken now and then: a subscriber that had no room may have some.
+                    // Wake immediately on a doorbell ring, a new/redeclared subscription, or a
+                    // session outbox draining; fall back to 20 ms for un-polled SHM publishers
+                    // and overrun accounting.
+                    let ready = waiter.ready(Interest::READABLE);
+                    let woken = wake.notified();
+                    tokio::pin!(ready, woken);
                     let _ = tokio::time::timeout(
                         Duration::from_millis(20),
-                        waiter.ready(Interest::READABLE),
+                        std::future::poll_fn(|cx| {
+                            if std::future::Future::poll(ready.as_mut(), cx).is_ready() {
+                                let _ = waiter.try_io(Interest::READABLE, || {
+                                    Err::<(), _>(std::io::Error::from(
+                                        std::io::ErrorKind::WouldBlock,
+                                    ))
+                                });
+                                return std::task::Poll::Ready(());
+                            }
+                            if std::future::Future::poll(woken.as_mut(), cx).is_ready() {
+                                return std::task::Poll::Ready(());
+                            }
+                            std::task::Poll::Pending
+                        }),
                     )
                     .await;
-                    let _ = waiter.try_io(Interest::READABLE, || {
-                        Err::<(), _>(std::io::Error::from(std::io::ErrorKind::WouldBlock))
-                    });
                 }
                 doorbell.disarm();
             }

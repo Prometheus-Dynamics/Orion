@@ -23,15 +23,11 @@ impl Session {
         &mut self,
         wait: Duration,
     ) -> Result<Option<Incoming<'_>>, ClientError> {
-        // Tokio waits on a duplicate of the session's descriptor. Which kind of socket it
-        // is told it has does not matter: it is only ever asked whether there is
-        // something to read.
-        #[cfg(target_os = "linux")]
-        let waiter = {
-            let duplicate = self.transport.fd().try_clone_to_owned()?;
-            UnixDatagram::from_std(std::os::unix::net::UnixDatagram::from(duplicate))?
-        };
         let deadline = Instant::now() + wait;
+        // Lazily duplicated only if we actually have to wait: already-buffered frames and
+        // non-blocking polls avoid dup + epoll_ctl + close completely.
+        #[cfg(target_os = "linux")]
+        let mut waiter: Option<UnixDatagram> = None;
         loop {
             if self.take()? {
                 return Ok(Some(self.incoming()));
@@ -45,6 +41,15 @@ impl Session {
             let step = until.saturating_duration_since(now);
             #[cfg(target_os = "linux")]
             {
+                let waiter = match &waiter {
+                    Some(w) => w,
+                    None => {
+                        let duplicate = self.transport.fd().try_clone_to_owned()?;
+                        waiter.insert(UnixDatagram::from_std(
+                            std::os::unix::net::UnixDatagram::from(duplicate),
+                        )?)
+                    }
+                };
                 let ready = tokio::time::timeout(step, waiter.ready(Interest::READABLE)).await;
                 if let Ok(ready) = ready {
                     ready?;

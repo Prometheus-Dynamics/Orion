@@ -31,6 +31,7 @@ const LAST_WORDS: u32 = 1024;
 #[derive(Clone)]
 pub struct Comm {
     core: Rc<RefCell<Server>>,
+    drained: Rc<Notify>,
     started: Instant,
 }
 
@@ -38,6 +39,7 @@ pub struct Comm {
 #[derive(Clone)]
 pub struct WeakComm {
     core: std::rc::Weak<RefCell<Server>>,
+    drained: std::rc::Weak<Notify>,
     started: Instant,
 }
 
@@ -47,6 +49,7 @@ impl WeakComm {
     pub fn upgrade(&self) -> Option<Comm> {
         Some(Comm {
             core: self.core.upgrade()?,
+            drained: self.drained.upgrade()?,
             started: self.started,
         })
     }
@@ -70,6 +73,7 @@ impl Comm {
     ) -> Self {
         Self {
             core: Rc::new(RefCell::new(Server::new(node, security, grants, limits))),
+            drained: Rc::new(Notify::new()),
             started: Instant::now(),
         }
     }
@@ -104,8 +108,15 @@ impl Comm {
     pub fn downgrade(&self) -> WeakComm {
         WeakComm {
             core: Rc::downgrade(&self.core),
+            drained: Rc::downgrade(&self.drained),
             started: self.started,
         }
+    }
+
+    /// Notified whenever any session's writer pops a frame from its outbox and frees room.
+    #[must_use]
+    pub fn outbox_drained(&self) -> Rc<Notify> {
+        Rc::clone(&self.drained)
     }
 
     /// Runs `f` with every session, for a service's own task to send from.
@@ -373,6 +384,25 @@ impl Comm {
         }
     }
 
+    #[inline(never)]
+    fn write_failed(&self, session: SessionId, why: Dropped) {
+        let mut core = self.core.borrow_mut();
+        core.stats.dropped += 1;
+        if matches!(
+            why,
+            Dropped::WriteFailed {
+                error: io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset,
+                ..
+            }
+        ) {
+            // Its program closed its end: what it said before it went is still read.
+            core.sessions.gone(session, why);
+            return;
+        }
+        // Stop the reader too.
+        core.sessions.end(session, Some(why));
+    }
+
     async fn write(self, session: SessionId, wake: Rc<Notify>, mut write: impl FrameWrite) {
         let write_ms =
             Duration::from_millis(u64::from(self.core.borrow().sessions.limits.write_ms));
@@ -385,11 +415,14 @@ impl Comm {
                 .sessions
                 .pop(session, &mut frame, &mut fds);
             match popped {
-                Popped::Frame => {
-                    let sent = timeout(write_ms, write.send(&frame, &fds)).await;
+                Popped::Frame { more } => {
+                    let sent = timeout(write_ms, write.send_more(&frame, &fds, more)).await;
                     fds.clear();
                     let why = match sent {
-                        Ok(Ok(())) => continue,
+                        Ok(Ok(())) => {
+                            self.drained.notify_one();
+                            continue;
+                        }
                         // It is not taking what it is sent.
                         Err(_) => Dropped::WriteStalled {
                             kind: frame_kind(&frame),
@@ -401,22 +434,7 @@ impl Comm {
                             error: error.kind(),
                         },
                     };
-                    let mut core = self.core.borrow_mut();
-                    core.stats.dropped += 1;
-                    if matches!(
-                        why,
-                        Dropped::WriteFailed {
-                            error: io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset,
-                            ..
-                        }
-                    ) {
-                        // Its program closed its end: what it said before it went is still
-                        // read.
-                        core.sessions.gone(session, why);
-                        return;
-                    }
-                    // Stop the reader too.
-                    core.sessions.end(session, Some(why));
+                    self.write_failed(session, why);
                     return;
                 }
                 Popped::Empty => wake.notified().await,

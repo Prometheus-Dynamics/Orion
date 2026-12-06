@@ -553,8 +553,8 @@ impl Session {
             outbox,
             ..
         } = self;
-        let view = frame::decode(&inbox[..*inbox_len])
-            .map_err(|_| ClientError::Protocol("a damaged frame"))?;
+        let view = frame::view_unchecked(&inbox[..*inbox_len])
+            .ok_or(ClientError::Protocol("a damaged frame"))?;
         Ok(Some((
             Incoming { view },
             Cx {
@@ -666,10 +666,10 @@ impl Session {
     }
 
     fn incoming(&self) -> Incoming<'_> {
-        // Checked when it was taken.
+        // CRC already validated in `take()`.
         Incoming {
-            view: frame::decode(&self.inbox[..self.inbox_len])
-                .unwrap_or_else(|_| unreachable!("checked on arrival")),
+            view: frame::view_unchecked(&self.inbox[..self.inbox_len])
+                .unwrap_or_else(|| unreachable!("checked on arrival")),
         }
     }
 

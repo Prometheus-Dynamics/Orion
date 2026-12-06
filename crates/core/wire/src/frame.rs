@@ -270,7 +270,8 @@ pub fn decode(bytes: &[u8]) -> Result<FrameView<'_>, FrameError> {
 }
 
 /// Splits an already-validated frame into a view without recomputing the CRC.
-pub(crate) fn view_unchecked(bytes: &[u8]) -> Option<FrameView<'_>> {
+#[must_use]
+pub fn view_unchecked(bytes: &[u8]) -> Option<FrameView<'_>> {
     let header = FrameHeader::from_bytes(take_array(bytes)?);
     let payload = bytes.get(HEADER_LEN..bytes.len().checked_sub(CRC_LEN)?)?;
     Some(FrameView { header, payload })

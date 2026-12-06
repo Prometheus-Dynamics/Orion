@@ -24,9 +24,10 @@ use crate::unframed::{LinkEvent, Watch};
 pub const MAX_FRAME: usize = 8192;
 /// How many bytes are read from the stream at a time.
 const CHUNK: usize = 8192;
-/// Room for one maximum-size COBS-encoded frame with leading and trailing delimiters so every
-/// valid frame flushes in a single `ByteStream::write` call (one USB bulk OUT / serial write).
-const TX_BUF: usize = MAX_FRAME + MAX_FRAME.div_ceil(254) + 2;
+/// Room for one maximum-size COBS-encoded frame with leading and trailing delimiters plus one
+/// optional trailing `0x00` short-packet pad when the encoded length lands on a 64-byte USB
+/// packet boundary, so every valid frame flushes in a single `ByteStream::write` call.
+const TX_BUF: usize = MAX_FRAME + MAX_FRAME.div_ceil(254) + 3;
 
 /// Bytes in order, both ways. Hang-up is a read of 0.
 pub trait ByteStream {
@@ -221,10 +222,18 @@ async fn write_frame<S: ByteStream>(
         armed: false,
     };
     loop {
-        let len = encoder.fill(out);
+        let cap = out.len().saturating_sub(1);
+        let mut len = encoder.fill(&mut out[..cap]);
         if len == 0 {
             guard.armed = false;
             return Ok(());
+        }
+        // If a completed COBS frame lands on a 64-byte USB packet boundary (which covers 64 B
+        // FS, 512 B HS, and 1024 B SS bulk packets), append one extra 0x00 delimiter so bulk
+        // USB endpoints always see a short packet without a separate ZLP syscall.
+        if len >= 2 && out[len - 1] == 0 && len.is_multiple_of(64) {
+            out[len] = 0;
+            len += 1;
         }
         let mut sent = 0;
         while sent < len {

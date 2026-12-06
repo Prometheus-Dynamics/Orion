@@ -426,6 +426,9 @@ pub(crate) fn fan_out_sample(
     payload: &[u8],
     sessions: &mut Sessions,
 ) {
+    if topic.subscribers.is_empty() {
+        return;
+    }
     let field_bit = bit(field);
     let is_key = flags.has(Flags::OTHERS_DEPEND);
     let needed = payload.len() + 32;
@@ -436,6 +439,25 @@ pub(crate) fn fan_out_sample(
         flags: SampleFlags(flags.0),
         payload: Bytes(payload),
     };
+    // When multiple subscribers receive the same sample, encode the `Sample` body once instead
+    // of re-running postcard serialization per subscriber.
+    let mut stack = [0_u8; 512];
+    let mut heap = Vec::new();
+    let encoded: Option<&[u8]> = if topic.subscribers.len() > 1 {
+        let cap = payload.len() + 64;
+        if cap <= stack.len() {
+            body::encode_fields(&frame, &mut stack)
+                .ok()
+                .map(|n| &stack[..n])
+        } else {
+            heap.resize(cap, 0);
+            body::encode_fields(&frame, &mut heap)
+                .ok()
+                .map(|n| &heap[..n])
+        }
+    } else {
+        None
+    };
     for sub in &mut topic.subscribers {
         if is_key {
             sub.keyed |= field_bit;
@@ -445,9 +467,20 @@ pub(crate) fn fan_out_sample(
         }
         let pending = sessions.pending(sub.session);
         let ok = pending + needed <= OUTBOUND_MAX_BYTES
-            && sessions
-                .send(sub.session, &frame, Delivery::MayDrop)
-                .is_ok();
+            && match encoded {
+                Some(bytes) => sessions
+                    .send_frame(
+                        sub.session,
+                        kind::TOPIC_SAMPLE,
+                        bytes,
+                        [],
+                        Delivery::MayDrop,
+                    )
+                    .is_ok(),
+                None => sessions
+                    .send(sub.session, &frame, Delivery::MayDrop)
+                    .is_ok(),
+            };
         if ok {
             sub.skipping &= !field_bit;
         } else {

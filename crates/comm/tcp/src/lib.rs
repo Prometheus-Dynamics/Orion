@@ -59,6 +59,9 @@ const NETWORK_ROLES: Roles = Roles::CLIENT.and(Roles::PEER);
 const READY: usize = 16;
 /// Read buffer per connection so bursts of length-prefixed frames drain in bulk syscalls.
 const RX_BUF: usize = 32 * 1024;
+/// Write coalescing buffer per connection so bursts queued in a session's outbox flush in a
+/// single TCP/USB-NCM write while single frames flush immediately on `FrameWrite::flush`.
+const TX_BUF: usize = 32 * 1024;
 
 /// What both ends of the carrier need to know.
 #[derive(Clone, Debug)]
@@ -90,6 +93,7 @@ pub struct TcpRead {
 pub struct TcpWrite {
     stream: OwnedWriteHalf,
     seal: Option<Seal>,
+    buf: Vec<u8>,
 }
 
 impl FrameRead for TcpRead {
@@ -124,25 +128,12 @@ impl FrameRead for TcpRead {
     }
 }
 
-async fn write_all_vectored(
-    stream: &mut OwnedWriteHalf,
-    mut slices: &mut [io::IoSlice<'_>],
-) -> io::Result<()> {
-    while !slices.is_empty() {
-        let n = stream.write_vectored(slices).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "failed to write whole frame",
-            ));
-        }
-        io::IoSlice::advance_slices(&mut slices, n);
-    }
-    Ok(())
-}
-
 impl FrameWrite for TcpWrite {
     async fn send(&mut self, frame: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
+        self.send_more(frame, fds, false).await
+    }
+
+    async fn send_more(&mut self, frame: &[u8], fds: &[OwnedFd], more: bool) -> io::Result<()> {
         if !fds.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -150,19 +141,20 @@ impl FrameWrite for TcpWrite {
             ));
         }
         let prefix = (frame.len() as u32).to_le_bytes();
-        // Coalesce length prefix, frame body, and optional MAC tag into one `writev` syscall so
-        // `TCP_NODELAY` never emits a separate 4-byte TCP segment per frame.
+        let total = 4 + frame.len() + if self.seal.is_some() { TAG_LEN } else { 0 };
+        if !self.buf.is_empty() && self.buf.len() + total > TX_BUF {
+            self.stream.write_all(&self.buf).await?;
+            self.buf.clear();
+        }
+        self.buf.extend_from_slice(&prefix);
+        self.buf.extend_from_slice(frame);
         if let Some(seal) = &mut self.seal {
             let tag = seal.seal(frame);
-            let mut slices = [
-                io::IoSlice::new(&prefix),
-                io::IoSlice::new(frame),
-                io::IoSlice::new(&tag),
-            ];
-            write_all_vectored(&mut self.stream, &mut slices).await?;
-        } else {
-            let mut slices = [io::IoSlice::new(&prefix), io::IoSlice::new(frame)];
-            write_all_vectored(&mut self.stream, &mut slices).await?;
+            self.buf.extend_from_slice(&tag);
+        }
+        if !more || self.buf.len() >= TX_BUF {
+            self.stream.write_all(&self.buf).await?;
+            self.buf.clear();
         }
         Ok(())
     }
@@ -253,7 +245,6 @@ const KEEPALIVE_PROBES: u32 = 3;
 const USER_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn tune(stream: &TcpStream) {
-    let _ = stream.set_nodelay(true);
     let socket = socket2::SockRef::from(stream);
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(KEEPALIVE_IDLE)
@@ -289,6 +280,7 @@ fn connection(
         write: TcpWrite {
             stream: write,
             seal: writing,
+            buf: Vec::with_capacity(TX_BUF),
         },
         principal,
         peer_key,

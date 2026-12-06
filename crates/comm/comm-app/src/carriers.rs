@@ -95,7 +95,18 @@ macro_rules! carriers {
 
         impl orion_server::FrameWrite for Writes {
             async fn send(&mut self, frame: &[u8], fds: &[std::os::fd::OwnedFd]) -> std::io::Result<()> {
-                match self { $( $(#[$cfg])* Self::$variant(write) => write.send(frame, fds).await, )* }
+                self.send_more(frame, fds, false).await
+            }
+
+            async fn send_more(
+                &mut self,
+                frame: &[u8],
+                fds: &[std::os::fd::OwnedFd],
+                more: bool,
+            ) -> std::io::Result<()> {
+                match self {
+                    $( $(#[$cfg])* Self::$variant(write) => write.send_more(frame, fds, more).await, )*
+                }
             }
         }
     };
