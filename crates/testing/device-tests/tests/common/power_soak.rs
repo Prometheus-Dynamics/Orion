@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use orion::topics::SampleTime;
 use orion_device_core::{PortStats, SocketPort, StreamPort};
 use orion_device_topics::{
-    BrownoutConfig, BrownoutGovernor, BrownoutStats, ClockConfig, ClockSync, Field, FieldType,
+    BrownoutConfig, BrownoutGovernor, BrownoutStats, ClockSync, Field, FieldType,
     HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_STREAMING, HealthBeacon, HealthReportConfig,
     HealthReporter, ObstacleRadarPublisher, ObstacleRadarSubscriber, POWER_FLAG_CLOCK_LOCKED,
     POWER_FLAG_SOC_VALID, POWER_FLAG_VALID, PowerBudgetPolicy, PowerBudgetPublisher,
@@ -21,6 +21,7 @@ use orion_device_topics::{
     VisionSubStats, VisionSubscriber, health_reset,
 };
 
+use super::clock::{ClockHandle, soak_clock_cfg};
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -72,17 +73,6 @@ static BUDGET_SUB: [SubscribeSpec; 1] = [SubscribeSpec::new("power.budget")];
 static SAFETY_TOPICS: [TopicSpec; 2] =
     [topic("safety.radar", 64, 128), topic("node.4.ctrl", 32, 64)];
 const BOARD_NAMES: [&str; BOARDS] = ["mcu-0", "mcu-1", "mcu-2", "mcu-3", "mcu-4"];
-
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
 
 fn health_rep() -> HealthReporter {
     HealthReporter::with_config(HealthReportConfig {
@@ -144,8 +134,10 @@ pub struct Shared {
     pub coord_vis_rx: AtomicU32,
     pub cam_tier: [AtomicU8; 2],
     pub cam_preview_tx: [AtomicU32; 2],
+    pub cam_vis_tx: [AtomicU32; 2],
     pub safety_tier: AtomicU8,
     pub safety_drive_q8: AtomicU8,
+    pub safety_radar_tx: AtomicU32,
     pub stop: AtomicBool,
 }
 
@@ -198,14 +190,19 @@ pub struct SafetyCtrlReport {
     pub clock_err_us: u64,
 }
 
-pub fn spawn_power_monitor(master: File, sh: Arc<Shared>) -> JoinHandle<PowerMonReport> {
+pub fn spawn_power_monitor(
+    master: File,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<PowerMonReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[1],
         );
         let mut topics = Topics::<2>::new(&PWR_TOPICS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut ppub = PowerPublisher::new(1);
         let mut health = health_rep();
         let boot = Instant::now();
@@ -215,7 +212,7 @@ pub fn spawn_power_monitor(master: File, sh: Arc<Shared>) -> JoinHandle<PowerMon
         let mut pending: Option<(u64, PowerStatusFrame)> = None;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
                 let _ = clock.handle(f, now_ms, lns);
@@ -284,6 +281,7 @@ pub fn spawn_power_monitor(master: File, sh: Arc<Shared>) -> JoinHandle<PowerMon
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
         PowerMonReport {
@@ -294,15 +292,20 @@ pub fn spawn_power_monitor(master: File, sh: Arc<Shared>) -> JoinHandle<PowerMon
     })
 }
 
-pub fn spawn_coord_governor(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordGovReport> {
+pub fn spawn_coord_governor(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<CoordGovReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             BOARD_NAMES[0],
         );
         let mut topics = Topics::<2>::new(&COORD_TOPICS);
         let mut subs = Subscriptions::<4>::new(&COORD_SUBS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut psub = PowerSubscriber::new();
         let mut bpub = PowerBudgetPublisher::new();
         let mut vsub = VisionSubscriber::new();
@@ -325,7 +328,7 @@ pub fn spawn_coord_governor(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Coo
         let mut pending_pol: Option<(u64, PowerBudgetPolicy)> = None;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
                 let _ = clock.handle(f, now_ms, lns);
@@ -403,6 +406,7 @@ pub fn spawn_coord_governor(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Coo
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         CoordGovReport {
@@ -426,8 +430,10 @@ pub fn spawn_vision_media_mcu(
     bid: usize,
     master: File,
     sh: Arc<Shared>,
+    clk_h: ClockHandle,
 ) -> JoinHandle<CamMediaReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let cam_idx = bid - 2;
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
@@ -435,7 +441,7 @@ pub fn spawn_vision_media_mcu(
         );
         let mut topics = Topics::<3>::new(&CAM_TOPICS[cam_idx]);
         let mut subs = Subscriptions::<1>::new(&BUDGET_SUB);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut vpub = VisionPublisher::new(bid as u16, 640, 480);
         let mut bsub = PowerBudgetSubscriber::new();
         let mut health = health_rep();
@@ -451,7 +457,7 @@ pub fn spawn_vision_media_mcu(
         let prev_buf = [0x5A_u8; PREVIEW_PAYLOAD_LEN];
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
                 let _ = clock.handle(f, now_ms, lns);
@@ -527,6 +533,7 @@ pub fn spawn_vision_media_mcu(
                         .unwrap_or(false)
                 {
                     pending_vis = None;
+                    sh.cam_vis_tx[cam_idx].store(vpub.stats().frames_sent, Ordering::Release);
                     return Ok(true);
                 }
                 if let Some(t_ns) = pending_prev
@@ -543,6 +550,7 @@ pub fn spawn_vision_media_mcu(
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         CamMediaReport {
@@ -558,15 +566,20 @@ pub fn spawn_vision_media_mcu(
     })
 }
 
-pub fn spawn_safety_controller(master: File, sh: Arc<Shared>) -> JoinHandle<SafetyCtrlReport> {
+pub fn spawn_safety_controller(
+    master: File,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<SafetyCtrlReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[4],
         );
         let mut topics = Topics::<2>::new(&SAFETY_TOPICS);
         let mut subs = Subscriptions::<1>::new(&BUDGET_SUB);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut rpub = ObstacleRadarPublisher::new(4, 9_000, 150, 5_000);
         let mut bsub = PowerBudgetSubscriber::new();
         let mut health = health_rep();
@@ -578,7 +591,7 @@ pub fn spawn_safety_controller(master: File, sh: Arc<Shared>) -> JoinHandle<Safe
         sh.safety_drive_q8.store(255, Ordering::Release);
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
                 let _ = clock.handle(f, now_ms, lns);
@@ -625,10 +638,13 @@ pub fn spawn_safety_controller(master: File, sh: Arc<Shared>) -> JoinHandle<Safe
                         .unwrap_or(false)
                 {
                     pending = None;
+                    sh.safety_radar_tx
+                        .store(rpub.stats().frames_sent, Ordering::Release);
                     return Ok(true);
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(250));
         }
         SafetyCtrlReport {

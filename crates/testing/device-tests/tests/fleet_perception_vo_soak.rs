@@ -10,72 +10,18 @@
 //! - Host `PeerHealthMonitor<5>`: tracks all 5 boards `Online`.
 
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{JoinHandle, spawn};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use orion::topics::Next;
-use orion::{Address, Orion};
-use orion_device_topics::{PeerHealthConfig, PeerHealthMonitor, PeerHealthState};
 use orion_stubs::Board;
 
+use crate::common::clock::{SteppedClock, UsableTimer, spawn_fleet_health_host};
 use crate::common::perception_soak::{
     BOARDS, DR_TAG_LOCKED, DR_VO_FALLBACK, Shared, now_host_us, spawn_blob_mcu,
     spawn_display_controller, spawn_dr_coordinator, spawn_tag_pose_mcu, spawn_vo_mcu,
 };
 use crate::common::{Logic, dir, pty, settings, summarize_latencies, until};
-
-struct HostReport {
-    malformed_health: u32,
-    all_healthy: bool,
-    heartbeats: [u32; BOARDS],
-}
-
-fn spawn_health_host(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<HostReport> {
-    spawn(move || {
-        let host =
-            Orion::connect(&Address::Local(sock), "perception-health-host").expect("connect");
-        let mut readers: Vec<_> = (0..BOARDS)
-            .map(|b| host.subscribe(&format!("node.{b}.ctrl")).expect("sub ctrl"))
-            .collect();
-        let mut hmon = PeerHealthMonitor::<BOARDS>::with_config(PeerHealthConfig {
-            stale_ms: 1_500,
-            dead_ms: 4_500,
-        });
-        let (started, mut malformed_health) = (Instant::now(), 0_u32);
-        while !stop.load(Ordering::Acquire) {
-            let (now_ms, mut any) = (started.elapsed().as_millis() as u32, false);
-            for (bid, r) in readers.iter_mut().enumerate() {
-                let _ = r.wait(Duration::ZERO);
-                loop {
-                    let s = match r.next() {
-                        Next::Sample(s) => s,
-                        Next::Skipped(_) => continue,
-                        Next::Empty => break,
-                    };
-                    any = true;
-                    if hmon.observe_bytes(bid, now_ms, s.payload).is_err() {
-                        malformed_health += 1;
-                    }
-                }
-            }
-            if !any {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        let now_ms = started.elapsed().as_millis() as u32;
-        hmon.poll_all(now_ms, |_| {});
-        let heartbeats =
-            std::array::from_fn(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats));
-        HostReport {
-            malformed_health,
-            all_healthy: hmon.count_in_state(PeerHealthState::Online) == BOARDS,
-            heartbeats,
-        }
-    })
-}
 
 fn run_perception_vo_soak(
     baseline_tag_poses: u32,
@@ -96,16 +42,24 @@ fn run_perception_vo_soak(
     let mut board = Board::start_for_node_with_links(scratch.path(), &links);
     let (tcp_addr, sock) = (board.network(), board.socket().to_owned());
     let logic = Logic::start(settings(scratch.path()));
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
     let host_stop = Arc::new(AtomicBool::new(false));
-    let host_h = spawn_health_host(sock, Arc::clone(&host_stop));
+    let min_hb = Arc::new(AtomicU32::new(0));
+    let host_h = spawn_fleet_health_host::<BOARDS>(
+        sock,
+        "perception-health-host",
+        Arc::clone(&host_stop),
+        Arc::clone(&min_hb),
+        sim_clk.handle(),
+    );
     let sh = Arc::new(Shared::default());
 
     let mut mit = masters.into_iter();
-    let coord_h = spawn_dr_coordinator(tcp_addr, Arc::clone(&sh));
-    let blob_h = spawn_blob_mcu(mit.next().unwrap(), Arc::clone(&sh));
-    let vo_h = spawn_vo_mcu(mit.next().unwrap(), Arc::clone(&sh));
-    let tag_h = spawn_tag_pose_mcu(mit.next().unwrap(), Arc::clone(&sh));
-    let ctrl_h = spawn_display_controller(mit.next().unwrap(), Arc::clone(&sh));
+    let coord_h = spawn_dr_coordinator(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let blob_h = spawn_blob_mcu(mit.next().unwrap(), Arc::clone(&sh), sim_clk.handle());
+    let vo_h = spawn_vo_mcu(mit.next().unwrap(), Arc::clone(&sh), sim_clk.handle());
+    let tag_h = spawn_tag_pose_mcu(mit.next().unwrap(), Arc::clone(&sh), sim_clk.handle());
+    let ctrl_h = spawn_display_controller(mit.next().unwrap(), Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 boards ClockSync settled & subscribed", || {
         sh.all_ready().then_some(())
@@ -121,17 +75,19 @@ fn run_perception_vo_soak(
     });
 
     // Phase 2: 400 ms fiducial occlusion blackout -> seamless VO dead reckoning!
-    let blackout_t0 = Instant::now();
+    let blackout_start_ms = sim_clk.now_ms();
     sh.tag_occluded.store(true, Ordering::Release);
-    until("coordinator engages VO fallback during occlusion", || {
-        (sh.dr_mode.load(Ordering::Acquire) == DR_VO_FALLBACK
-            && sh.dr_blackouts.load(Ordering::Acquire) == 1
-            && sh.ctrl_vo_poses.load(Ordering::Acquire) >= 12)
-            .then_some(())
-    });
-    if let Some(rem) = Duration::from_millis(blackout_ms).checked_sub(blackout_t0.elapsed()) {
-        std::thread::sleep(rem);
-    }
+    until(
+        "coordinator holds VO fallback across full occlusion",
+        || {
+            (sh.dr_mode.load(Ordering::Acquire) == DR_VO_FALLBACK
+                && sh.dr_blackouts.load(Ordering::Acquire) == 1
+                && sh.dr_vo_steps.load(Ordering::Acquire) >= 15
+                && sh.ctrl_vo_poses.load(Ordering::Acquire) >= 15
+                && sim_clk.now_ms().wrapping_sub(blackout_start_ms) >= blackout_ms as u32)
+                .then_some(())
+        },
+    );
 
     // Phase 3: Fiducial re-lock -> snaps cleanly back to TagLocked!
     let pre_relock_tags = sh.ctrl_tag_poses.load(Ordering::Acquire);
@@ -139,7 +95,11 @@ fn run_perception_vo_soak(
     until("coordinator re-locks onto fresh fiducial pose", || {
         (sh.dr_mode.load(Ordering::Acquire) == DR_TAG_LOCKED
             && sh.dr_relocks.load(Ordering::Acquire) == 1
-            && sh.ctrl_tag_poses.load(Ordering::Acquire) >= pre_relock_tags + tail_tag_poses)
+            && sh.ctrl_tag_poses.load(Ordering::Acquire) >= pre_relock_tags + tail_tag_poses
+            && sh.blob_tx.load(Ordering::Acquire) >= 60
+            && sh.vo_tx.load(Ordering::Acquire) >= 30
+            && sh.tag_tx.load(Ordering::Acquire) >= 15
+            && min_hb.load(Ordering::Acquire) >= 2)
             .then_some(())
     });
 
@@ -153,11 +113,12 @@ fn run_perception_vo_soak(
     let tag = tag_h.join().expect("tag");
     let ctrl = ctrl_h.join().expect("ctrl");
     let host = host_h.join().expect("host");
+    drop(sim_clk);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
 
     let blob_lat = summarize_latencies(ctrl.blob_lat_us);
     let vo_lat = summarize_latencies(coord.vo_lat_us);
@@ -229,7 +190,7 @@ fn run_perception_vo_soak(
     assert!(
         blob.bpub.frames_sent >= 60 && vo.vopub.frames_sent >= 30 && tag.ppub.frames_sent >= 15
     );
-    assert!(teardown_ms < 2_000.0);
+    td.assert_within("perception vo teardown");
 }
 
 #[test]

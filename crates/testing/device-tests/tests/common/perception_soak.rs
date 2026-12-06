@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use orion::topics::SampleTime;
 use orion_device_core::{PortStats, SocketPort, StreamPort};
 use orion_device_topics::{
-    BLOB_FLAG_CLOCK_LOCKED, BLOB_FLAG_EXPOSURE_VALID, BlobObservation, ClockConfig, ClockSync,
+    BLOB_FLAG_CLOCK_LOCKED, BLOB_FLAG_EXPOSURE_VALID, BlobObservation, ClockSync,
     ColorBlobPublisher, ColorBlobSubscriber, DeadReckoningConfig, DeadReckoningIntegrator,
     DeadReckoningMode, DeadReckoningStats, Field, FieldPoseFrame, FieldPosePublisher,
     FieldPoseSubscriber, FieldType, HEALTH_FLAG_CLOCK_LOCKED, HEALTH_FLAG_STREAMING, HealthBeacon,
@@ -21,6 +21,7 @@ use orion_device_topics::{
     VisualOdometrySubscriber, health_reset,
 };
 
+use super::clock::{ClockHandle, soak_clock_cfg};
 use super::{PollPty, PollTcp};
 
 pub const BOARDS: usize = 5;
@@ -63,17 +64,6 @@ static CTRL_SUBS: [SubscribeSpec; 2] = [
     SubscribeSpec::new("perception.blobs"),
 ];
 const BOARD_NAMES: [&str; BOARDS] = ["mcu-0", "mcu-1", "mcu-2", "mcu-3", "mcu-4"];
-
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
 
 fn health_rep() -> HealthReporter {
     HealthReporter::with_config(HealthReportConfig {
@@ -148,6 +138,9 @@ pub struct Shared {
     pub ctrl_tag_poses: AtomicU32,
     pub ctrl_vo_poses: AtomicU32,
     pub ctrl_blob_rx: AtomicU32,
+    pub blob_tx: AtomicU32,
+    pub vo_tx: AtomicU32,
+    pub tag_tx: AtomicU32,
     pub stop: AtomicBool,
 }
 
@@ -201,14 +194,19 @@ pub struct DisplayCtrlReport {
     pub clock_err_us: u64,
 }
 
-pub fn spawn_blob_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<BlobMcuReport> {
+pub fn spawn_blob_mcu(
+    master: File,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<BlobMcuReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[1],
         );
         let mut topics = Topics::<2>::new(&BLOB_TOPICS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut bpub = ColorBlobPublisher::new(1, 2, 640, 480);
         let mut health = health_rep();
         let boot = Instant::now();
@@ -217,7 +215,7 @@ pub fn spawn_blob_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<BlobMcuReport
         let mut pending: Option<(u64, u64, [BlobObservation; 2])> = None;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
                 let _ = clock.handle(f, now_ms, lns);
@@ -262,10 +260,13 @@ pub fn spawn_blob_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<BlobMcuReport
                         .unwrap_or(false)
                 {
                     pending = None;
+                    sh.blob_tx
+                        .store(bpub.stats().frames_sent, Ordering::Release);
                     return Ok(true);
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         BlobMcuReport {
@@ -276,14 +277,15 @@ pub fn spawn_blob_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<BlobMcuReport
     })
 }
 
-pub fn spawn_vo_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<VoMcuReport> {
+pub fn spawn_vo_mcu(master: File, sh: Arc<Shared>, clk_h: ClockHandle) -> JoinHandle<VoMcuReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[2],
         );
         let mut topics = Topics::<2>::new(&VO_TOPICS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut vopub = VisualOdometryPublisher::new(2);
         let mut health = health_rep();
         let boot = Instant::now();
@@ -292,7 +294,7 @@ pub fn spawn_vo_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<VoMcuReport> {
         let mut pending: Option<(u64, VisualOdometryFrame)> = None;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
                 let _ = clock.handle(f, now_ms, lns);
@@ -350,10 +352,12 @@ pub fn spawn_vo_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<VoMcuReport> {
                         .unwrap_or(false)
                 {
                     pending = None;
+                    sh.vo_tx.store(vopub.stats().frames_sent, Ordering::Release);
                     return Ok(true);
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         VoMcuReport {
@@ -364,14 +368,19 @@ pub fn spawn_vo_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<VoMcuReport> {
     })
 }
 
-pub fn spawn_tag_pose_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<TagMcuReport> {
+pub fn spawn_tag_pose_mcu(
+    master: File,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<TagMcuReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[3],
         );
         let mut topics = Topics::<2>::new(&TAG_TOPICS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut ppub = FieldPosePublisher::new();
         let mut health = health_rep();
         let boot = Instant::now();
@@ -380,7 +389,7 @@ pub fn spawn_tag_pose_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<TagMcuRep
         let mut pending: Option<(u64, FieldPoseFrame)> = None;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let (now_ms, lns) = (boot.elapsed().as_millis() as u32, local_ns());
+            let (now_ms, lns) = (clk.now_ms(), local_ns());
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
                 let _ = clock.handle(f, now_ms, lns);
@@ -444,10 +453,12 @@ pub fn spawn_tag_pose_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<TagMcuRep
                         .unwrap_or(false)
                 {
                     pending = None;
+                    sh.tag_tx.store(ppub.stats().frames_sent, Ordering::Release);
                     return Ok(true);
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
         TagMcuReport {
@@ -458,15 +469,20 @@ pub fn spawn_tag_pose_mcu(master: File, sh: Arc<Shared>) -> JoinHandle<TagMcuRep
     })
 }
 
-pub fn spawn_dr_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<CoordDrReport> {
+pub fn spawn_dr_coordinator(
+    addr: SocketAddr,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<CoordDrReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(addr),
             BOARD_NAMES[0],
         );
         let mut topics = Topics::<2>::new(&COORD_TOPICS);
         let mut subs = Subscriptions::<2>::new(&COORD_SUBS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut psub = FieldPoseSubscriber::new();
         let mut vosub = VisualOdometrySubscriber::new();
         let mut ppub = FieldPosePublisher::new();
@@ -483,8 +499,8 @@ pub fn spawn_dr_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Coo
         let mut max_err = 0_u64;
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
-            let dr_us = boot.elapsed().as_micros() as u64;
+            let now_ms = clk.now_ms();
+            let dr_us = clk.now_us();
             let lns = local_ns();
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
@@ -547,6 +563,7 @@ pub fn spawn_dr_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Coo
                 }
                 Ok(false)
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 
@@ -562,15 +579,20 @@ pub fn spawn_dr_coordinator(addr: SocketAddr, sh: Arc<Shared>) -> JoinHandle<Coo
     })
 }
 
-pub fn spawn_display_controller(master: File, sh: Arc<Shared>) -> JoinHandle<DisplayCtrlReport> {
+pub fn spawn_display_controller(
+    master: File,
+    sh: Arc<Shared>,
+    clk_h: ClockHandle,
+) -> JoinHandle<DisplayCtrlReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(master),
             BOARD_NAMES[4],
         );
         let mut topics = Topics::<1>::new(&CTRL_TOPICS);
         let mut subs = Subscriptions::<2>::new(&CTRL_SUBS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut psub = FieldPoseSubscriber::new();
         let mut bsub = ColorBlobSubscriber::new();
         let mut health = health_rep();
@@ -582,8 +604,8 @@ pub fn spawn_display_controller(master: File, sh: Arc<Shared>) -> JoinHandle<Dis
         let (mut tag_poses, mut vo_poses, mut max_err) = (0_u32, 0_u32, 0_u64);
 
         while !sh.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
-            let now_us = boot.elapsed().as_micros() as u64;
+            let now_ms = clk.now_ms();
+            let now_us = clk.now_us();
             let lns = local_ns();
             let _ = port.pump_until_idle(|_, f| {
                 let _ = topics.handle(f);
@@ -634,6 +656,7 @@ pub fn spawn_display_controller(master: File, sh: Arc<Shared>) -> JoinHandle<Dis
                     .poll(&mut topics, link, (0, 0), now_ms, hns, || bcn)
                     .unwrap_or(false))
             });
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(200));
         }
 

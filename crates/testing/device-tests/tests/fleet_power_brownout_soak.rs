@@ -13,7 +13,7 @@
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{JoinHandle, spawn};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use orion::{Address, Orion};
 use orion_device_topics::{PeerHealthConfig, PeerHealthMonitor, PeerHealthState, PowerTier};
 use orion_stubs::Board;
 
+use crate::common::clock::{ClockHandle, SteppedClock, UsableTimer};
 use crate::common::power_soak::{
     BOARDS, PWR_CONSERVE, PWR_INRUSH, PWR_NOMINAL, PWR_SURVIVAL, Shared, spawn_coord_governor,
     spawn_power_monitor, spawn_safety_controller, spawn_vision_media_mcu,
@@ -35,8 +36,14 @@ struct HostReport {
     preview_rx: [u32; 2],
 }
 
-fn spawn_power_host(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<HostReport> {
+fn spawn_power_host(
+    sock: PathBuf,
+    stop: Arc<AtomicBool>,
+    min_hb: Arc<AtomicU32>,
+    clk_h: ClockHandle,
+) -> JoinHandle<HostReport> {
     spawn(move || {
+        let mut clk = clk_h.register();
         let host = Orion::connect(&Address::Local(sock), "power-soak-host").expect("connect");
         let mut h_readers: Vec<_> = (0..BOARDS)
             .map(|b| host.subscribe(&format!("node.{b}.ctrl")).expect("sub ctrl"))
@@ -49,9 +56,10 @@ fn spawn_power_host(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<HostRepo
             stale_ms: 1_500,
             dead_ms: 4_500,
         });
-        let (started, mut malformed_health, mut preview_rx) = (Instant::now(), 0_u32, [0_u32; 2]);
+        let (mut malformed_health, mut preview_rx) = (0_u32, [0_u32; 2]);
         while !stop.load(Ordering::Acquire) {
-            let (now_ms, mut any) = (started.elapsed().as_millis() as u32, false);
+            let (now_ms, mut any) = (clk.now_ms(), false);
+            let mut saw_hb = false;
             for (bid, r) in h_readers.iter_mut().enumerate() {
                 let _ = r.wait(Duration::ZERO);
                 loop {
@@ -63,8 +71,17 @@ fn spawn_power_host(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<HostRepo
                     any = true;
                     if hmon.observe_bytes(bid, now_ms, s.payload).is_err() {
                         malformed_health += 1;
+                    } else {
+                        saw_hb = true;
                     }
                 }
+            }
+            if saw_hb {
+                let lo = (0..BOARDS)
+                    .map(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats))
+                    .min()
+                    .unwrap_or(0);
+                min_hb.store(lo, Ordering::Release);
             }
             for (idx, r) in p_readers.iter_mut().enumerate() {
                 let _ = r.wait(Duration::ZERO);
@@ -79,11 +96,12 @@ fn spawn_power_host(sock: PathBuf, stop: Arc<AtomicBool>) -> JoinHandle<HostRepo
                     }
                 }
             }
+            clk.checkpoint();
             if !any {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-        let now_ms = started.elapsed().as_millis() as u32;
+        let now_ms = clk.now_ms();
         hmon.poll_all(now_ms, |_| {});
         let heartbeats =
             std::array::from_fn(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats));
@@ -115,16 +133,23 @@ fn run_power_brownout_soak(
     let mut board = Board::start_for_node_with_links(scratch.path(), &links);
     let (tcp_addr, sock) = (board.network(), board.socket().to_owned());
     let logic = Logic::start(settings(scratch.path()));
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
     let host_stop = Arc::new(AtomicBool::new(false));
-    let host_h = spawn_power_host(sock, Arc::clone(&host_stop));
+    let min_hb = Arc::new(AtomicU32::new(0));
+    let host_h = spawn_power_host(
+        sock,
+        Arc::clone(&host_stop),
+        Arc::clone(&min_hb),
+        sim_clk.handle(),
+    );
     let sh = Arc::new(Shared::default());
 
     let mut mit = masters.into_iter();
-    let coord_h = spawn_coord_governor(tcp_addr, Arc::clone(&sh));
-    let pwr_h = spawn_power_monitor(mit.next().unwrap(), Arc::clone(&sh));
-    let cam2_h = spawn_vision_media_mcu(2, mit.next().unwrap(), Arc::clone(&sh));
-    let cam3_h = spawn_vision_media_mcu(3, mit.next().unwrap(), Arc::clone(&sh));
-    let safety_h = spawn_safety_controller(mit.next().unwrap(), Arc::clone(&sh));
+    let coord_h = spawn_coord_governor(tcp_addr, Arc::clone(&sh), sim_clk.handle());
+    let pwr_h = spawn_power_monitor(mit.next().unwrap(), Arc::clone(&sh), sim_clk.handle());
+    let cam2_h = spawn_vision_media_mcu(2, mit.next().unwrap(), Arc::clone(&sh), sim_clk.handle());
+    let cam3_h = spawn_vision_media_mcu(3, mit.next().unwrap(), Arc::clone(&sh), sim_clk.handle());
+    let safety_h = spawn_safety_controller(mit.next().unwrap(), Arc::clone(&sh), sim_clk.handle());
 
     until("all 5 boards ClockSync settled & subscribed", || {
         sh.all_ready().then_some(())
@@ -169,7 +194,10 @@ fn run_power_brownout_soak(
             && sh.safety_drive_q8.load(Ordering::Acquire) == 160)
             .then_some(())
     });
-    std::thread::sleep(Duration::from_millis(conserve_hold_ms));
+    let conserve_t0 = sim_clk.now_ms();
+    until("hold Conserve tier across logical window", || {
+        (sim_clk.now_ms().wrapping_sub(conserve_t0) >= conserve_hold_ms as u32).then_some(())
+    });
     let prev_conserve = [
         sh.cam_preview_tx[0].load(Ordering::Acquire) - prev_before_conserve[0],
         sh.cam_preview_tx[1].load(Ordering::Acquire) - prev_before_conserve[1],
@@ -191,7 +219,15 @@ fn run_power_brownout_soak(
         sh.cam_preview_tx[1].load(Ordering::Acquire),
     ];
     let vis_at_survival = sh.coord_vis_rx.load(Ordering::Acquire);
-    std::thread::sleep(Duration::from_millis(survival_hold_ms));
+    let survival_t0 = sim_clk.now_ms();
+    until(
+        "hold Survival tier while 120 Hz Vision stays uninterrupted",
+        || {
+            (sim_clk.now_ms().wrapping_sub(survival_t0) >= survival_hold_ms as u32
+                && sh.coord_vis_rx.load(Ordering::Acquire) >= vis_at_survival + 20)
+                .then_some(())
+        },
+    );
     let prev_during_survival = [
         sh.cam_preview_tx[0].load(Ordering::Acquire) - prev_at_survival[0],
         sh.cam_preview_tx[1].load(Ordering::Acquire) - prev_at_survival[1],
@@ -224,8 +260,14 @@ fn run_power_brownout_soak(
         sh.cam_preview_tx[1].load(Ordering::Acquire),
     ];
     until("preview cleanly resumes after recovery to Nominal", || {
-        (sh.cam_preview_tx[0].load(Ordering::Acquire) >= prev_at_recover[0] + 4
-            && sh.cam_preview_tx[1].load(Ordering::Acquire) >= prev_at_recover[1] + 4)
+        let p0 = sh.cam_preview_tx[0].load(Ordering::Acquire);
+        let p1 = sh.cam_preview_tx[1].load(Ordering::Acquire);
+        (p0 >= (prev_at_recover[0] + 4).max(12)
+            && p1 >= (prev_at_recover[1] + 4).max(12)
+            && sh.cam_vis_tx[0].load(Ordering::Acquire) >= 50
+            && sh.cam_vis_tx[1].load(Ordering::Acquire) >= 50
+            && sh.safety_radar_tx.load(Ordering::Acquire) >= 30
+            && min_hb.load(Ordering::Acquire) >= 2)
             .then_some(())
     });
 
@@ -238,11 +280,12 @@ fn run_power_brownout_soak(
     let cams = [cam2_h.join().expect("cam2"), cam3_h.join().expect("cam3")];
     let safety = safety_h.join().expect("safety");
     let host = host_h.join().expect("host");
+    drop(sim_clk);
 
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
 
     let mut budget_all = Vec::new();
     budget_all.extend_from_slice(&cams[0].budget_lat_us);
@@ -339,7 +382,7 @@ fn run_power_brownout_soak(
             .all(|c| c.preview_sent >= 12 && c.vpub.frames_sent >= 50)
     );
     assert!(safety.rpub.frames_sent >= 30);
-    assert!(teardown_ms < 2_000.0);
+    td.assert_within("power brownout teardown");
 }
 
 #[test]

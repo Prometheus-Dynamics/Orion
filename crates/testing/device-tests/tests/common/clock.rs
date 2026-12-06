@@ -15,15 +15,18 @@
 //! the barrier so remaining boards and `FleetDirectory` continue advancing smoothly.
 
 use std::os::unix::fs::symlink;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use orion::topics::Next;
+use orion::{Address, Orion};
 use orion_device_topics::{
     CAP_CAMERA, CAP_CLOCKSYNC, CAP_DISPLAY, CAP_HEALTH, CAP_OTA, CAP_TOUCH, CAP_VISION,
-    ClockConfig, MediaFrameHeader, NodeDescriptor, chip_arch,
+    ClockConfig, MediaFrameHeader, NodeDescriptor, PeerHealthConfig, PeerHealthMonitor,
+    PeerHealthState, chip_arch,
 };
 
 struct SyncState {
@@ -342,4 +345,70 @@ pub fn btc4_verify_payload_with(
 /// Verifies a received 320x240 BTC4 media frame payload bit-for-bit (4-5 KiB deltas).
 pub fn btc4_verify_payload(h: &MediaFrameHeader, payload: &[u8], keyframe_bytes: usize) -> bool {
     btc4_verify_payload_with(h, payload, keyframe_bytes, btc4_delta_len)
+}
+
+/// Summary returned by [`spawn_fleet_health_host`].
+pub struct HealthHostReport<const N: usize> {
+    pub malformed_health: u32,
+    pub all_healthy: bool,
+    pub heartbeats: [u32; N],
+}
+
+/// Spawns a host `PeerHealthMonitor<N>` subscribing to `node.{0..N}.ctrl` driven by [`SteppedClock`].
+pub fn spawn_fleet_health_host<const N: usize>(
+    sock: PathBuf,
+    client_name: &'static str,
+    stop: Arc<AtomicBool>,
+    min_hb: Arc<AtomicU32>,
+    clk_h: ClockHandle,
+) -> JoinHandle<HealthHostReport<N>> {
+    std::thread::spawn(move || {
+        let mut clk = clk_h.register();
+        let host = Orion::connect(&Address::Local(sock), client_name).expect("health connect");
+        let mut readers: Vec<_> = (0..N)
+            .map(|b| host.subscribe(&format!("node.{b}.ctrl")).expect("sub ctrl"))
+            .collect();
+        let mut hmon = PeerHealthMonitor::<N>::with_config(PeerHealthConfig {
+            stale_ms: 1_500,
+            dead_ms: 4_500,
+        });
+        let mut malformed_health = 0_u32;
+        while !stop.load(Ordering::Acquire) {
+            let (now_ms, mut any) = (clk.now_ms(), false);
+            for (bid, r) in readers.iter_mut().enumerate() {
+                let _ = r.wait(Duration::ZERO);
+                loop {
+                    let s = match r.next() {
+                        Next::Sample(s) => s,
+                        Next::Skipped(_) => continue,
+                        Next::Empty => break,
+                    };
+                    any = true;
+                    if hmon.observe_bytes(bid, now_ms, s.payload).is_err() {
+                        malformed_health += 1;
+                    }
+                }
+            }
+            if any {
+                let lo = (0..N)
+                    .map(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats))
+                    .min()
+                    .unwrap_or(0);
+                min_hb.store(lo, Ordering::Release);
+            }
+            clk.checkpoint();
+            if !any {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let now_ms = clk.now_ms();
+        hmon.poll_all(now_ms, |_| {});
+        let heartbeats =
+            std::array::from_fn(|b| hmon.snapshot(b, now_ms).map_or(0, |s| s.heartbeats));
+        HealthHostReport {
+            malformed_health,
+            all_healthy: hmon.count_in_state(PeerHealthState::Online) == N,
+            heartbeats,
+        }
+    })
 }
