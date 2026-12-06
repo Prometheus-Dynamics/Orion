@@ -18,7 +18,8 @@ use orion_device_topics::{
 use orion_stubs::{Board, Options};
 use orion_wire::FrameView;
 
-use crate::common::{PollPty, PollTcp, dir, pty};
+use crate::common::clock::{ClockHandle, SteppedClock, UsableTimer};
+use crate::common::{PollPty, PollTcp, dir, percentile, pty, u32_le};
 
 const BOARDS: usize = 5;
 const CHUNK_HDR_LEN: usize = 40;
@@ -86,10 +87,6 @@ fn encode_chunk_hdr(bid: u32, fid: u32, cidx: u32, param: u32, tx_ns: u64) -> [u
     hdr[16..24].copy_from_slice(&tx_ns.to_le_bytes());
     hdr[24..28].copy_from_slice(b"FAN5");
     hdr
-}
-
-fn u32_le(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(bytes[off..off + 4].try_into().expect("u32"))
 }
 
 fn decode_stats_sample(payload: &[u8]) -> (u32, u32) {
@@ -185,6 +182,7 @@ enum Transport {
 #[derive(Clone)]
 struct RunSync {
     epoch: Instant,
+    clock_h: ClockHandle,
     go: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     frames: u32,
@@ -199,6 +197,7 @@ fn run_mcu(
 ) -> McuReport {
     let RunSync {
         epoch,
+        clock_h,
         go,
         done,
         frames: frames_to_send,
@@ -210,14 +209,14 @@ fn run_mcu(
 
     macro_rules! run_loop {
         ($port:expr, $kind_label:expr) => {{
+            let mut clk = clock_h.register();
             let mut port = $port;
-            let started = Instant::now();
-            let mut last_warmup = Instant::now();
+            let mut last_warmup_us = 0_u64;
             let warmup_body = [0xA5_u8; CHUNK_BODY_LEN];
 
             macro_rules! step_io {
                 () => {{
-                    let now = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    let now = clk.now_ms();
                     let r = port.pump_read(|_, f| cfg.handle_frame(&mut topics, &mut subs, f));
                     while port.next_event().is_some() {}
                     let w = port.poll_and_write(now, |l, t| {
@@ -232,22 +231,25 @@ fn run_mcu(
             // until host confirms all shared-memory rings are attached and sets `go`.
             while !go.load(Ordering::Acquire) {
                 assert!(step_io!(), "mcu warmup io");
+                let now_us = clk.now_us();
                 if topics.subscribers(0) > 0
                     && topics.subscribers(1) > 0
                     && cfg.patches_seen > 0
-                    && last_warmup.elapsed() >= Duration::from_millis(2)
+                    && (last_warmup_us == 0 || now_us.saturating_sub(last_warmup_us) >= 2_000)
                 {
                     let hdr =
                         encode_chunk_hdr(board_id as u32, WARMUP_FRAME_ID, 0, cfg.current_param, 0);
                     let _ = topics.publish_parts(port.link(), 0, 0, 0, &[&hdr, &warmup_body]);
                     port.pump_write().expect("warmup write");
-                    last_warmup = Instant::now();
+                    last_warmup_us = now_us;
                 } else {
                     std::thread::sleep(Duration::from_micros(200));
                 }
+                clk.checkpoint();
             }
 
             if stall_after_warmup {
+                drop(clk);
                 while !done.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -271,9 +273,11 @@ fn run_mcu(
                 let want = 1
                     + u32::from(gate_midstream && frame_id >= mid1)
                     + u32::from(gate_midstream && frame_id >= mid2);
-                let wait_start = Instant::now();
-                while cfg.last_seq < want && wait_start.elapsed() < Duration::from_secs(5) {
+                let mut wait_bound = UsableTimer::new(Duration::from_secs(5));
+                while cfg.last_seq < want {
+                    wait_bound.assert_within(&format!("board {board_id} patch wait seq {want}"));
                     assert!(step_io!(), "mcu stream io");
+                    clk.checkpoint();
                     if cfg.last_seq < want {
                         std::thread::sleep(Duration::from_micros(100));
                     }
@@ -310,11 +314,13 @@ fn run_mcu(
                     Ok(false)
                 })
                 .expect("mcu pump_burst");
+                clk.checkpoint();
             }
 
             // Phase 3: stay alive pumping RX until host finishes reading all frames (no TCP RST).
             while !done.load(Ordering::Acquire) {
                 let _ = step_io!();
+                clk.checkpoint();
                 std::thread::sleep(Duration::from_millis(1));
             }
             McuReport {
@@ -392,7 +398,7 @@ fn spawn_host_consumer(
             .subscribe(BOARD_TOPICS[board_id][1].name)
             .expect("sub stats");
 
-        let warmup_deadline = Instant::now() + Duration::from_secs(15);
+        let mut warmup_bound = UsableTimer::new(Duration::from_secs(15));
         loop {
             match sub_chunks.next() {
                 Next::Sample(s) if u32_le(s.payload, 4) == WARMUP_FRAME_ID => {
@@ -401,10 +407,7 @@ fn spawn_host_consumer(
                 }
                 Next::Sample(_) | Next::Skipped(_) => {}
                 Next::Empty => {
-                    assert!(
-                        Instant::now() < warmup_deadline,
-                        "board {board_id} warmup timeout"
-                    );
+                    warmup_bound.assert_within(&format!("board {board_id} warmup timeout"));
                     let _ = sub_chunks.wait(Duration::from_millis(5));
                 }
             }
@@ -425,7 +428,7 @@ fn spawn_host_consumer(
         let mut stats = StatsAcc::default();
         let mut params_observed = Vec::new();
         let mut latencies_us = Vec::with_capacity(frames_per_board as usize);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut frame_bound = UsableTimer::new(Duration::from_secs(30));
 
         while expected_frame < frames_per_board {
             let mut progressed = false;
@@ -481,16 +484,17 @@ fn spawn_host_consumer(
 
             progressed |= stats.drain(board_id, &mut sub_stats);
             if expected_frame < frames_per_board && !progressed {
-                assert!(
-                    Instant::now() < deadline,
+                frame_bound.assert_within(&format!(
                     "board {board_id} stalled at frame {expected_frame}/{frames_per_board}"
-                );
+                ));
                 let _ = sub_chunks.wait(Duration::from_millis(2));
             }
         }
         let elapsed = t0.elapsed();
-        let tail = Instant::now() + Duration::from_millis(200);
-        while stats.count < frames_per_board as usize && Instant::now() < tail {
+        let mut tail_bound = UsableTimer::new(Duration::from_millis(200));
+        while stats.count < frames_per_board as usize
+            && tail_bound.usable() < Duration::from_millis(200)
+        {
             if !stats.drain(board_id, &mut sub_stats) {
                 let _ = sub_stats.wait(Duration::from_millis(2));
             }
@@ -560,8 +564,10 @@ fn run_fleet_scenario(
         })
         .collect();
 
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
     let sync = RunSync {
         epoch: Instant::now(),
+        clock_h: sim_clk.handle(),
         go: Arc::new(AtomicBool::new(false)),
         done: Arc::new(AtomicBool::new(false)),
         frames: frames_per_board,
@@ -606,16 +612,13 @@ fn run_fleet_scenario(
         })
         .collect();
 
-    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    let mut ready_bound = UsableTimer::new(Duration::from_secs(15));
     while !warm_ready.iter().all(|w| w.load(Ordering::Acquire)) {
-        assert!(
-            Instant::now() < ready_deadline,
-            "not all 5 boards warmed up"
-        );
+        ready_bound.assert_within("not all 5 boards warmed up");
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    let wall_start = Instant::now();
+    let mut run_timer = UsableTimer::new(Duration::from_secs(5));
     sync.go.store(true, Ordering::Release);
 
     // If a board is intentionally stalled, flood its downlink topic with 200 x 1 KiB samples
@@ -635,7 +638,7 @@ fn run_fleet_scenario(
         .max(mid1 + 1)
         .min(frames_per_board - 1);
     let mut sent_stage = [1_u32; BOARDS];
-    let patch_deadline = Instant::now() + Duration::from_secs(30);
+    let mut patch_bound = UsableTimer::new(Duration::from_secs(30));
     while (0..BOARDS)
         .filter(|&i| stalled_board != Some(i))
         .any(|i| frames_seen[i].load(Ordering::Acquire) < frames_per_board)
@@ -658,7 +661,7 @@ fn run_fleet_scenario(
                 sent_stage[i] = seq;
             }
         }
-        assert!(Instant::now() < patch_deadline, "fleet run timed out");
+        patch_bound.assert_within("fleet run timed out");
         std::thread::sleep(Duration::from_micros(250));
     }
 
@@ -666,18 +669,23 @@ fn run_fleet_scenario(
         .into_iter()
         .map(|h| h.join().expect("host thread"))
         .collect();
-    let wall_elapsed = wall_start.elapsed();
+    if stalled_board.is_some() {
+        run_timer.assert_within("stalled board slowed healthy boards");
+    }
+    let wall_elapsed = run_timer.elapsed();
 
     sync.done.store(true, Ordering::Release);
     let mcu_reports: Vec<_> = mcu_handles
         .into_iter()
         .map(|h| h.join().expect("mcu thread"))
         .collect();
+    drop(sim_clk);
 
     (mcu_reports, host_reports, wall_elapsed)
 }
 
 fn assert_healthy_board(i: usize, frames_per_board: u32, mcu: &McuReport, host: &HostBoardReport) {
+    let s = mcu.stats;
     assert_eq!((mcu.board_id, host.board_id), (i, i));
     assert_eq!(host.frames_received, frames_per_board as usize);
     assert_eq!(
@@ -689,14 +697,7 @@ fn assert_healthy_board(i: usize, frames_per_board: u32, mcu: &McuReport, host: 
         [100 + i as u32, 200 + i as u32, 300 + i as u32]
     );
     assert_eq!((mcu.final_param, mcu.patches_seen), (300 + i as u32, 3));
-    assert_eq!(
-        (
-            mcu.stats.rx_errors,
-            mcu.stats.tx_errors,
-            mcu.stats.busy_drops
-        ),
-        (0, 0, 0)
-    );
+    assert_eq!((s.rx_errors, s.tx_errors, s.busy_drops), (0, 0, 0));
 }
 
 #[test]
@@ -717,22 +718,11 @@ fn five_boards_concurrent_fanin_with_telemetry_and_independent_downlink_patches(
 fn stalled_board_does_not_block_other_four_boards_or_downlink() {
     let frames_per_board = 15_u32;
     let stalled = 2_usize;
-    let (mcu_reports, host_reports, wall) =
+    let (mcu_reports, host_reports, _wall) =
         run_fleet_scenario("fleet-5-hol", frames_per_board, false, true, Some(stalled));
-    assert!(
-        wall < Duration::from_secs(5),
-        "stalled board slowed healthy boards: {wall:?}"
-    );
     for i in (0..BOARDS).filter(|&i| i != stalled) {
         assert_healthy_board(i, frames_per_board, &mcu_reports[i], &host_reports[i]);
     }
-}
-
-fn percentile(sorted: &[u64], pct: f64) -> u64 {
-    sorted
-        .get((((sorted.len().saturating_sub(1)) as f64 * pct).round()) as usize)
-        .copied()
-        .unwrap_or(0)
 }
 
 #[test]
@@ -752,14 +742,8 @@ fn bench_five_boards_concurrent_fanin() {
     for i in 0..BOARDS {
         let (mcu, host) = (&mcu_reports[i], &host_reports[i]);
         assert_eq!(host.frames_received, frames_per_board as usize);
-        assert_eq!(
-            (
-                mcu.stats.rx_errors,
-                mcu.stats.tx_errors,
-                mcu.stats.busy_drops
-            ),
-            (0, 0, 0)
-        );
+        let s = mcu.stats;
+        assert_eq!((s.rx_errors, s.tx_errors, s.busy_drops), (0, 0, 0));
         assert!(mcu.patches_seen >= 2);
         let mut lats = host.latencies_us.clone();
         lats.sort_unstable();
@@ -775,8 +759,8 @@ fn bench_five_boards_concurrent_fanin() {
             mib_s,
             host.frames_received as f64 / secs,
             secs * 1e3,
-            percentile(&lats, 0.50),
-            percentile(&lats, 0.95),
+            percentile(&lats, 50),
+            percentile(&lats, 95),
             lats.last().copied().unwrap_or(0),
             mcu.patches_seen,
             host.stats.count,

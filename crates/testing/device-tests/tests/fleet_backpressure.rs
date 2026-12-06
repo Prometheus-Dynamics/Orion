@@ -29,6 +29,7 @@ use orion_device_topics::{
 use orion_stubs::Board;
 use orion_wire::FrameView;
 
+use crate::common::clock::{ClockHandle, SteppedClock, UsableTimer};
 use crate::common::{
     Logic, PollPty, PollTcp, dir, invoke_u32_action, percentile, pty, settings, u32_le, until,
 };
@@ -106,21 +107,18 @@ fn encode_u32s<const N: usize>(vals: &[u32], tag: &[u8; 4], tag_off: usize) -> [
 }
 
 fn encode_batch_rec(bid: u32, seq: u32, mode: u32, cal: u32, s: PortStats) -> [u8; BATCH_REC_LEN] {
-    let mut out = encode_u32s(
-        &[
-            bid,
-            seq,
-            mode,
-            cal,
-            s.tx_frames,
-            s.rx_frames,
-            s.rx_errors,
-            s.tx_errors,
-            s.busy_drops,
-        ],
-        b"BTCH",
-        36,
-    );
+    let vals = [
+        bid,
+        seq,
+        mode,
+        cal,
+        s.tx_frames,
+        s.rx_frames,
+        s.rx_errors,
+        s.tx_errors,
+        s.busy_drops,
+    ];
+    let mut out = encode_u32s(&vals, b"BTCH", 36);
     for (k, b) in out[40..].iter_mut().enumerate() {
         *b = (seq as u8).wrapping_add(k as u8);
     }
@@ -250,23 +248,10 @@ impl BackpressureMcu {
                 .flush_wanted(&mut self.topics, link, 1, 0, now_ns)
                 .unwrap_or(false),
             Lane::Bulk if self.live_chunks => {
-                let hdr: [u8; CHUNK_HDR_LEN] = encode_u32s(
-                    &[
-                        self.bid as u32,
-                        self.frame_id,
-                        self.next_chunk as u32,
-                        self.mode,
-                        self.cal,
-                    ],
-                    b"BKPR",
-                    24,
-                );
-                fill_body(
-                    self.bid as u32,
-                    self.frame_id,
-                    self.next_chunk as u32,
-                    &mut self.body,
-                );
+                let (bid, fid, cidx) = (self.bid as u32, self.frame_id, self.next_chunk as u32);
+                let hdr: [u8; CHUNK_HDR_LEN] =
+                    encode_u32s(&[bid, fid, cidx, self.mode, self.cal], b"BKPR", 24);
+                fill_body(bid, fid, cidx, &mut self.body);
                 self.topics
                     .publish_parts(link, 0, 0, now_ns, &[&hdr, &self.body])
                     .expect("publish chunk");
@@ -294,13 +279,13 @@ type McuReport = (usize, u32, u32, u32, PortStats);
 type SubReport = (usize, u32, u32, u32);
 
 macro_rules! drive_port {
-    ($port:expr, $mcu:expr, $stop:expr, $go:expr, $ready:expr, $exp:expr, $min_f:expr) => {{
-        let t0 = Instant::now();
+    ($port:expr, $mcu:expr, $stop:expr, $go:expr, $ready:expr, $exp:expr, $min_f:expr, $clk_h:expr) => {{
+        let mut clk = $clk_h.register();
         let mut pacer = TxPacer::new(4);
         let mut last_poll_ms = u32::MAX;
         let (exp_c, exp_b) = $exp;
         while !$stop.load(Ordering::Acquire) {
-            let now_ms = t0.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             $port.pump_until_idle(|_, f| $mcu.on_frame(f)).expect("rx");
             if now_ms != last_poll_ms || !$ready.load(Ordering::Acquire) {
                 last_poll_ms = now_ms;
@@ -313,6 +298,7 @@ macro_rules! drive_port {
                 $ready.store(true, Ordering::Release);
             }
             if !$go.load(Ordering::Acquire) {
+                clk.checkpoint();
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
@@ -322,11 +308,12 @@ macro_rules! drive_port {
             if $mcu.batch.is_empty() {
                 $mcu.fill_telemetry_batch($port.stats());
             }
-            let now_ns = t0.elapsed().as_nanos() as u64;
+            let now_ns = clk.now_us() * 1_000;
             let n = if $mcu.frame_id < $min_f { 5 } else { 2 };
             let _ = $port.pump_burst_n(n, |link| -> Result<bool, ()> {
                 pacer.schedule_one(link, |l, lk| Ok($mcu.step_lane(l, lk, now_ns, $min_f)))
             });
+            clk.checkpoint();
             if !$mcu.live_chunks {
                 std::thread::sleep(Duration::from_millis(2));
                 ($mcu.live_chunks, $mcu.next_chunk) = (true, 0);
@@ -345,11 +332,10 @@ macro_rules! drive_port {
 fn run_mcu(
     bid: usize,
     transport: Transport,
-    stop: Arc<AtomicBool>,
-    go: Arc<AtomicBool>,
-    ready: Arc<AtomicBool>,
+    (stop, go, ready): (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>),
     exp_subs: (u32, u32),
     min_frames: u32,
+    clk_h: ClockHandle,
 ) -> McuReport {
     let mut mcu = BackpressureMcu::new(bid);
     match transport {
@@ -358,14 +344,14 @@ fn run_mcu(
                 PollTcp::connect(addr),
                 BOARD_NAMES[bid],
             );
-            drive_port!(port, mcu, stop, go, ready, exp_subs, min_frames)
+            drive_port!(port, mcu, stop, go, ready, exp_subs, min_frames, clk_h)
         }
         Transport::Pty(master) => {
             let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 512>::new(
                 PollPty::new(master),
                 BOARD_NAMES[bid],
             );
-            drive_port!(port, mcu, stop, go, ready, exp_subs, min_frames)
+            drive_port!(port, mcu, stop, go, ready, exp_subs, min_frames, clk_h)
         }
     }
 }
@@ -416,10 +402,10 @@ fn run_healthy_local_sub(
     let (mut exp_fid, mut exp_cidx) = (0_u32, 0_u32);
     let mut expected_body = [0_u8; CHUNK_BODY_LEN];
     let (mut batches_rx, mut records_rx, mut last_seq) = (0_u32, 0_u32, 0_u32);
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut bound = UsableTimer::new(Duration::from_secs(45));
 
     while exp_fid < frames {
-        assert!(Instant::now() < deadline, "healthy {bid} timeout");
+        bound.assert_within(&format!("healthy {bid} timeout"));
         let _ = chunk_sub.wait(Duration::from_millis(20));
         loop {
             match chunk_sub.next() {
@@ -517,9 +503,10 @@ fn run_stalled_orion_sub(
     while !wake.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (mut skipped, mut recovered, deadline) =
-        (0_u64, 0_u32, Instant::now() + Duration::from_secs(10));
-    while recovered < 5 && Instant::now() < deadline {
+    let (mut skipped, mut recovered, mut bound) =
+        (0_u64, 0_u32, UsableTimer::new(Duration::from_secs(10)));
+    while recovered < 5 {
+        bound.assert_within(&format!("{name} failed to recover after stall"));
         let _ = sub.wait(Duration::from_millis(20));
         while recovered < 5 {
             match sub.next() {
@@ -535,20 +522,25 @@ fn run_stalled_orion_sub(
             }
         }
     }
-    assert!(recovered >= 5, "{name} failed to recover after stall");
     (skipped, recovered)
 }
 
-fn run_stalled_raw_tcp_sub(addr: SocketAddr, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+fn run_stalled_raw_tcp_sub(
+    addr: SocketAddr,
+    ready: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    clk_h: ClockHandle,
+) {
+    let mut clk = clk_h.register();
     let mut port =
         SocketPort::<PollTcp, 16384, 512>::client(PollTcp::connect(addr), "stalled-raw-tcp");
     let mut subs = Subscriptions::<1>::new(&STALL_SUB_SPEC);
-    let t0 = Instant::now();
     until("stalled raw TCP live", || {
         let _ = port.pump_until_idle(|_, frame| {
             let _ = subs.handle(frame);
         });
-        let _ = port.poll_and_write(t0.elapsed().as_millis() as u32, |l, t| subs.poll(l, t));
+        let _ = port.poll_and_write(clk.now_ms(), |l, t| subs.poll(l, t));
+        clk.checkpoint();
         matches!(
             subs.state(0),
             Some(SubscriptionState::Subscribed {
@@ -558,6 +550,7 @@ fn run_stalled_raw_tcp_sub(addr: SocketAddr, ready: Arc<AtomicBool>, stop: Arc<A
         )
         .then_some(())
     });
+    drop(clk);
     ready.store(true, Ordering::Release);
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(10));
@@ -569,6 +562,7 @@ fn run_rpc_driver(
     ready: Arc<AtomicBool>,
     go: Arc<AtomicBool>,
     rpcs: u32,
+    measure_usable: bool,
 ) -> Vec<u64> {
     let host = Orion::connect(&Address::Local(path), "bkpr-rpc").expect("rpc");
     ready.store(true, Ordering::Release);
@@ -594,9 +588,11 @@ fn run_rpc_driver(
             cal[bid] += 1;
             ("step_cal", Vec::new(), "stepping", cal[bid])
         };
+        let mut usable = measure_usable.then(|| UsableTimer::new(Duration::from_secs(5)));
         let (got, lat) = invoke_u32_action(&host, BOARD_NAMES[bid], name, &arg, prog);
         assert_eq!(got, want);
-        latencies.push(lat.as_micros() as u64);
+        let us = usable.as_mut().map_or(lat, UsableTimer::usable).as_micros() as u64;
+        latencies.push(us);
     }
     latencies
 }
@@ -633,11 +629,13 @@ fn run_backpressure_soak(
     let sock_path = board.socket().to_owned();
     let net_sock = board.network();
     let net_addr: Address = format!("orion+tcp://{net_sock}").parse().expect("net addr");
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
     let (stop, go, wake, net_done) = (flag(), flag(), flag(), flag());
     let sub_rdy: Vec<_> = (0..BOARDS).map(|_| flag()).collect();
     let mcu_rdy: Vec<_> = (0..BOARDS).map(|_| flag()).collect();
     let (st_shm_r, st_net_r, st_raw_r, ok_net_r, rpc_r) = (flag(), flag(), flag(), flag(), flag());
+    let all_set = |fs: &[Arc<AtomicBool>]| fs.iter().all(|f| f.load(Ordering::Acquire));
 
     let sub_ts: Vec<_> = (0..BOARDS)
         .map(|bid| {
@@ -647,17 +645,16 @@ fn run_backpressure_soak(
         .collect();
     let (a, r, d) = (net_addr.clone(), ok_net_r.clone(), net_done.clone());
     let ok_net_t = spawn(move || run_healthy_net_sub(3, a, r, d));
-    let (a, r, w) = (
+    let (loc, r, w) = (
         Address::Local(sock_path.clone()),
         st_shm_r.clone(),
         wake.clone(),
     );
-    let st_shm_t = spawn(move || run_stalled_orion_sub(0, a, "stalled-shm-0", r, w));
+    let st_shm_t = spawn(move || run_stalled_orion_sub(0, loc, "stalled-shm-0", r, w));
     let (a, r, w) = (net_addr, st_net_r.clone(), wake.clone());
     let st_net_t = spawn(move || run_stalled_orion_sub(1, a, "stalled-net-1", r, w));
     until("healthy subs", || {
-        (sub_rdy.iter().all(|f| f.load(Ordering::Acquire)) && ok_net_r.load(Ordering::Acquire))
-            .then_some(())
+        (all_set(&sub_rdy) && ok_net_r.load(Ordering::Acquire)).then_some(())
     });
 
     let mut transports = vec![Transport::Tcp(net_sock)];
@@ -671,26 +668,20 @@ fn run_backpressure_soak(
                 3 => (1, 2),
                 _ => (1, 1),
             };
-            let (s, g, r) = (stop.clone(), go.clone(), mcu_rdy[bid].clone());
-            spawn(move || run_mcu(bid, tr, s, g, r, exp, frames))
+            let flags = (stop.clone(), go.clone(), mcu_rdy[bid].clone());
+            let ch = sim_clk.handle();
+            spawn(move || run_mcu(bid, tr, flags, exp, frames, ch))
         })
         .collect();
-    until("all 5 MCUs ready", || {
-        mcu_rdy
-            .iter()
-            .all(|f| f.load(Ordering::Acquire))
-            .then_some(())
-    });
+    until("all 5 MCUs ready", || all_set(&mcu_rdy).then_some(()));
 
-    let (r, s) = (st_raw_r.clone(), stop.clone());
-    let st_raw_t = spawn(move || run_stalled_raw_tcp_sub(net_sock, r, s));
+    let (r, s, ch) = (st_raw_r.clone(), stop.clone(), sim_clk.handle());
+    let st_raw_t = spawn(move || run_stalled_raw_tcp_sub(net_sock, r, s, ch));
     let (p, r, g) = (sock_path, rpc_r.clone(), go.clone());
-    let rpc_t = spawn(move || run_rpc_driver(p, r, g, rpcs));
+    let rpc_t = spawn(move || run_rpc_driver(p, r, g, rpcs, verify_body));
+    let gate = [st_shm_r, st_net_r, st_raw_r, rpc_r];
     until("stalled live and rpc ready", || {
-        [&st_shm_r, &st_net_r, &st_raw_r, &rpc_r]
-            .iter()
-            .all(|f| f.load(Ordering::Acquire))
-            .then_some(())
+        all_set(&gate).then_some(())
     });
 
     let rss_before = rss_kib();
@@ -709,12 +700,14 @@ fn run_backpressure_soak(
     let healthy_net = ok_net_t.join().expect("healthy net");
 
     stop.store(true, Ordering::Release);
-    let t_down = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     st_raw_t.join().expect("stalled raw tcp");
     let mcus: Vec<_> = mcu_ts.into_iter().map(|t| t.join().expect("mcu")).collect();
+    drop(sim_clk);
     drop(logic);
     board.stop();
-    let teardown = t_down.elapsed();
+    let teardown = td.elapsed();
+    td.assert_within("backpressure teardown");
 
     BackpressureOutcome {
         wall,
@@ -757,7 +750,6 @@ fn five_board_slow_consumer_backpressure_and_batched_telemetry_soak() {
         o.healthy_net
     );
     assert!(percentile(&o.rpc_latencies_us, 99) < 500_000);
-    assert!(o.teardown < Duration::from_secs(2), "{:?}", o.teardown);
     assert!(o.rss_delta_kib < 64 * 1024, "{} KiB", o.rss_delta_kib);
 }
 

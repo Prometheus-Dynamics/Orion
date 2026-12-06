@@ -24,14 +24,18 @@ use std::time::{Duration, Instant};
 use orion::topics::SampleTime;
 use orion_device_core::{Link, PortStats, SocketPort, StreamPort};
 use orion_device_topics::{
-    ClockConfig, ClockSync, Field, FieldType, FrameStreamRx, FrameStreamTx, FrameStreamTxStats,
+    ClockSync, Field, FieldType, FrameStreamRx, FrameStreamTx, FrameStreamTxStats,
     MediaFrameHeader, MediaRxEvent, MediaRxStats, SubscribeSpec, SubscriptionHeard, Subscriptions,
     TopicSpec, Topics,
 };
 use orion_stubs::Board;
 use orion_wire::FrameView;
 
-use crate::common::{Logic, PollPty, PollTcp, dir, percentile, pty, settings, until};
+use crate::common::clock::{
+    ClockHandle, SteppedClock, UsableTimer, btc4_delta_len_6k, btc4_payload_byte,
+    btc4_verify_payload_with, soak_clock_cfg,
+};
+use crate::common::{Logic, PollPty, PollTcp, dir, pty, settings, summarize_latencies, until};
 
 const SUBS: usize = 4;
 const FRAME_CAP: usize = 20_480;
@@ -56,90 +60,9 @@ static PROD_TOPICS: [TopicSpec; 1] = [TopicSpec {
 static SUB_SPECS: [SubscribeSpec; 1] = [SubscribeSpec::new("media.cam0")];
 const SUB_NAMES: [&str; SUBS] = ["sub-mcu-1", "sub-mcu-2", "sub-mcu-3", "sub-mcu-4"];
 
-fn clock_cfg() -> ClockConfig {
-    ClockConfig {
-        fast_poll_ms: 15,
-        poll_ms: 250,
-        retry_ms: 60,
-        max_rtt_us: 100_000,
-        ewma_shift: 2,
-        ..ClockConfig::new()
-    }
-}
-
-fn delta_len(frame_id: u32) -> usize {
-    4_096 + ((frame_id as usize % 5) * 512) // 4_096..=6_144 B (4-6 KiB)
-}
-
-fn payload_byte(frame_id: u32, keyframe_id: u32, is_kf: bool, offset: usize) -> u8 {
-    let seed = frame_id
-        .wrapping_mul(31)
-        .wrapping_add(keyframe_id.wrapping_mul(17))
-        .wrapping_add(if is_kf { 0xA5 } else { 0x3C });
-    (offset as u8).wrapping_mul(13).wrapping_add(seed as u8)
-}
-
 fn fill_payload(frame_id: u32, keyframe_id: u32, is_kf: bool, dst: &mut [u8]) {
     for (i, b) in dst.iter_mut().enumerate() {
-        *b = payload_byte(frame_id, keyframe_id, is_kf, i);
-    }
-}
-
-fn verify_payload(header: &MediaFrameHeader, payload: &[u8]) -> bool {
-    let want_len = if header.is_keyframe() {
-        KEYFRAME_BYTES
-    } else {
-        delta_len(header.frame_id)
-    };
-    if header.width != WIDTH
-        || header.height != HEIGHT
-        || header.fourcc != FOURCC
-        || payload.len() != want_len
-    {
-        return false;
-    }
-    let is_kf = header.is_keyframe();
-    payload
-        .iter()
-        .enumerate()
-        .all(|(i, &b)| b == payload_byte(header.frame_id, header.keyframe_id, is_kf, i))
-}
-
-struct LatencySummary {
-    count: usize,
-    avg_us: u64,
-    p50_us: u64,
-    p90_us: u64,
-    p99_us: u64,
-    max_us: u64,
-}
-
-fn summarize_latencies(mut samples: Vec<u64>) -> LatencySummary {
-    if samples.is_empty() {
-        return LatencySummary {
-            count: 0,
-            avg_us: 0,
-            p50_us: 0,
-            p90_us: 0,
-            p99_us: 0,
-            max_us: 0,
-        };
-    }
-    samples.sort_unstable();
-    let count = samples.len();
-    let sum: u128 = samples.iter().map(|&v| u128::from(v)).sum();
-    let avg_us = (sum / count as u128) as u64;
-    let p50_us = percentile(&samples, 50);
-    let p90_us = percentile(&samples, 90);
-    let p99_us = percentile(&samples, 99);
-    let max_us = *samples.last().unwrap_or(&0);
-    LatencySummary {
-        count,
-        avg_us,
-        p50_us,
-        p90_us,
-        p99_us,
-        max_us,
+        *b = btc4_payload_byte(frame_id, keyframe_id, is_kf, i);
     }
 }
 
@@ -170,10 +93,19 @@ struct SubscriberReport {
     post_resync_latencies_us: Vec<u64>,
 }
 
+#[derive(Default)]
+struct SubProgress {
+    rx: [AtomicU32; SUBS],
+    stall_kf: AtomicU32,
+    stall_post_frames: AtomicU32,
+    stall_post_deltas: AtomicU32,
+}
+
 struct ProducerCfg {
     addr: SocketAddr,
     total_frames: u32,
     keyframe_interval: u32,
+    clock_h: ClockHandle,
     clock_ready: Arc<AtomicBool>,
     subs_open: Arc<AtomicU32>,
     start_stream: Arc<AtomicBool>,
@@ -183,12 +115,13 @@ struct ProducerCfg {
 
 fn spawn_producer(cfg: ProducerCfg) -> JoinHandle<ProducerReport> {
     spawn(move || {
+        let mut clk = cfg.clock_h.register();
         let mut port = SocketPort::<PollTcp, DEVICE_RX, DEVICE_TX>::client(
             PollTcp::connect(cfg.addr),
             "cam-producer",
         );
         let mut topics = Topics::<1>::new(&PROD_TOPICS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut stream = FrameStreamTx::<FRAME_CAP>::new(CHUNK_CAP);
 
         let boot = Instant::now();
@@ -198,12 +131,14 @@ fn spawn_producer(cfg: ProducerCfg) -> JoinHandle<ProducerReport> {
 
         let mut next_frame_id = 1_u32;
         let mut last_kf_id = 1_u32;
-        let mut stream_t0: Option<Instant> = None;
+        let mut stream_wall_t0: Option<Instant> = None;
+        let mut stream_t0_us: Option<u64> = None;
         let mut stream_wall_ms = 0.0_f64;
         let mut max_host_clock_err_us = 0_u64;
 
         while !cfg.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
+            let now_us = clk.now_us();
             let lns = local_ns();
             let _ = port.pump_until_idle(|_link: &mut Link<DEVICE_TX>, frame: &FrameView<'_>| {
                 let _ = topics.handle(frame);
@@ -221,9 +156,10 @@ fn spawn_producer(cfg: ProducerCfg) -> JoinHandle<ProducerReport> {
                 .store(topics.subscribers(0), Ordering::Release);
 
             if cfg.start_stream.load(Ordering::Acquire) && next_frame_id <= cfg.total_frames {
-                let t0 = *stream_t0.get_or_insert_with(Instant::now);
+                stream_wall_t0.get_or_insert_with(Instant::now);
+                let t0_us = *stream_t0_us.get_or_insert(now_us);
                 let due_us = u64::from(next_frame_id - 1) * FRAME_PERIOD_US;
-                if t0.elapsed().as_micros() as u64 >= due_us {
+                if now_us.saturating_sub(t0_us) >= due_us {
                     let fid = next_frame_id;
                     let is_kf = (fid - 1).is_multiple_of(cfg.keyframe_interval);
                     if is_kf {
@@ -232,7 +168,7 @@ fn spawn_producer(cfg: ProducerCfg) -> JoinHandle<ProducerReport> {
                     let plen = if is_kf {
                         KEYFRAME_BYTES
                     } else {
-                        delta_len(fid)
+                        btc4_delta_len_6k(fid)
                     };
                     let now_lns = local_ns();
                     let host_ns = clock.to_host_ns(now_lns);
@@ -272,12 +208,13 @@ fn spawn_producer(cfg: ProducerCfg) -> JoinHandle<ProducerReport> {
                 && stream.is_idle()
                 && !cfg.done.load(Ordering::Relaxed)
             {
-                if let Some(t0) = stream_t0 {
+                if let Some(t0) = stream_wall_t0 {
                     stream_wall_ms = t0.elapsed().as_secs_f64() * 1_000.0;
                 }
                 cfg.done.store(true, Ordering::Release);
             }
 
+            clk.checkpoint();
             std::thread::sleep(Duration::from_micros(300));
         }
 
@@ -297,18 +234,21 @@ struct SubCfg {
     master: File,
     inject_stall_and_drop: bool,
     stall_ms: u64,
+    clock_h: ClockHandle,
+    progress: Arc<SubProgress>,
     ready: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
 fn spawn_subscriber(cfg: SubCfg) -> JoinHandle<SubscriberReport> {
     spawn(move || {
+        let mut clk = cfg.clock_h.register();
         let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 256>::new(
             PollPty::new(cfg.master),
             SUB_NAMES[cfg.idx],
         );
         let mut subs = Subscriptions::<1>::new(&SUB_SPECS);
-        let mut clock = ClockSync::with_config(clock_cfg());
+        let mut clock = ClockSync::with_config(soak_clock_cfg());
         let mut stream = FrameStreamRx::<FRAME_CAP>::new();
 
         let boot = Instant::now();
@@ -330,7 +270,7 @@ fn spawn_subscriber(cfg: SubCfg) -> JoinHandle<SubscriberReport> {
         let mut post_resync_deltas = 0_u32;
 
         while !cfg.stop.load(Ordering::Relaxed) {
-            let now_ms = boot.elapsed().as_millis() as u32;
+            let now_ms = clk.now_ms();
             let lns = local_ns();
             stream.sync_session(port.link().session());
 
@@ -354,7 +294,12 @@ fn spawn_subscriber(cfg: SubCfg) -> JoinHandle<SubscriberReport> {
                     if let Some(MediaRxEvent::Frame { header, payload }) =
                         stream.handle_sample(sample, 0)
                     {
-                        if !verify_payload(&header, payload) {
+                        if !btc4_verify_payload_with(
+                            &header,
+                            payload,
+                            KEYFRAME_BYTES,
+                            btc4_delta_len_6k,
+                        ) {
                             corrupt_frames += 1;
                         }
                         let recv_lns = local_ns();
@@ -395,13 +340,30 @@ fn spawn_subscriber(cfg: SubCfg) -> JoinHandle<SubscriberReport> {
             if clock.is_settled() && subs.status(0).is_some() {
                 cfg.ready.store(true, Ordering::Release);
             }
+            let rx_s = stream.stats();
+            cfg.progress.rx[cfg.idx].store(rx_s.frames_delivered, Ordering::Release);
+            if cfg.inject_stall_and_drop {
+                cfg.progress
+                    .stall_kf
+                    .store(rx_s.keyframes_delivered, Ordering::Release);
+                cfg.progress
+                    .stall_post_frames
+                    .store(post_resync_frames, Ordering::Release);
+                cfg.progress
+                    .stall_post_deltas
+                    .store(post_resync_deltas, Ordering::Release);
+            }
 
-            // Phase A: once 15 frames have been cleanly received, stall this PTY subscriber for
-            // `stall_ms` so Outbound buffers back up, drop chunks, and shed dependent deltas.
-            if cfg.inject_stall_and_drop && !stall_done && stream.stats().frames_delivered >= 15 {
+            // Phase A: once 15 frames have been cleanly received, deregister from SteppedClock and
+            // stall this PTY subscriber for `stall_ms` so the producer keeps advancing at 60 Hz and
+            // Outbound buffers back up, drop chunks, and shed dependent deltas.
+            if cfg.inject_stall_and_drop && !stall_done && rx_s.frames_delivered >= 15 {
                 stall_done = true;
+                drop(clk);
                 std::thread::sleep(Duration::from_millis(cfg.stall_ms));
+                clk = cfg.clock_h.register();
             } else {
+                clk.checkpoint();
                 std::thread::sleep(Duration::from_micros(300));
             }
         }
@@ -438,17 +400,20 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
     let mut board = Board::start_for_node_with_links(scratch.path(), &paths);
     let tcp_addr = board.network();
     let logic = Logic::start(settings(scratch.path()));
+    let sim_clk = SteppedClock::start(Duration::from_millis(5));
 
     let prod_ready = Arc::new(AtomicBool::new(false));
     let subs_open = Arc::new(AtomicU32::new(0));
     let start_stream = Arc::new(AtomicBool::new(false));
     let prod_done = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    let progress = Arc::new(SubProgress::default());
 
     let prod_handle = spawn_producer(ProducerCfg {
         addr: tcp_addr,
         total_frames,
         keyframe_interval,
+        clock_h: sim_clk.handle(),
         clock_ready: Arc::clone(&prod_ready),
         subs_open: Arc::clone(&subs_open),
         start_stream: Arc::clone(&start_stream),
@@ -466,6 +431,8 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
             master,
             inject_stall_and_drop: idx == STALL_SUB_IDX,
             stall_ms,
+            clock_h: sim_clk.handle(),
+            progress: Arc::clone(&progress),
             ready,
             stop: Arc::clone(&stop),
         }));
@@ -489,8 +456,16 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
     until("producer finishes streaming all 60 Hz frames", || {
         prod_done.load(Ordering::Acquire).then_some(())
     });
-    // Allow final frame chunks to finish draining across PTYs.
-    std::thread::sleep(Duration::from_millis(120));
+    let min_expected = (total_frames * 95) / 100;
+    until("all 4 subscribers drained final frames", || {
+        let healthy_ok = (0..SUBS)
+            .filter(|&i| i != STALL_SUB_IDX)
+            .all(|i| progress.rx[i].load(Ordering::Acquire) >= min_expected);
+        let stall_ok = progress.stall_kf.load(Ordering::Acquire) >= 3
+            && progress.stall_post_frames.load(Ordering::Acquire) >= 10
+            && progress.stall_post_deltas.load(Ordering::Acquire) >= 5;
+        (healthy_ok && stall_ok).then_some(())
+    });
 
     stop.store(true, Ordering::Release);
     let prod = prod_handle.join().expect("producer thread");
@@ -498,12 +473,13 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
     for h in sub_handles {
         subs.push(h.join().expect("subscriber thread"));
     }
+    drop(sim_clk);
 
     // Teardown timing + Board::stop() 0-Rc-leak assertion.
-    let td0 = Instant::now();
+    let mut td = UsableTimer::new(Duration::from_secs(2));
     drop(logic);
     board.stop();
-    let teardown_ms = td0.elapsed().as_secs_f64() * 1_000.0;
+    let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;
 
     if print_report {
         let fps = f64::from(prod.tx_stats.frames_sent) / (prod.wall_ms / 1_000.0);
@@ -534,7 +510,7 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
                 summarize_latencies(s.latencies_us.clone())
             };
             println!(
-                "  Sub {} ({}): rx={} ({} KF + {} delta) | resyncs={} skipped_deltas={} stale_drop={} corrupt={} | lat(n={}) AVG={} P50={} P90={} P99={} MAX={} us | ClockSync off={} us rtt={} us err<={} us",
+                "  Sub {} ({}): rx={} ({} KF + {} delta) | resyncs={} skipped_deltas={} stale_drop={} corrupt={} | lat {lat} | ClockSync off={} us rtt={} us err<={} us",
                 s.idx + 1,
                 role,
                 s.rx_stats.frames_delivered,
@@ -544,12 +520,6 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
                 s.rx_stats.deltas_skipped_awaiting_keyframe,
                 s.rx_stats.stale_frames_dropped,
                 s.corrupt_frames,
-                lat.count,
-                lat.avg_us,
-                lat.p50_us,
-                lat.p90_us,
-                lat.p99_us,
-                lat.max_us,
                 s.clock_offset_us,
                 s.clock_rtt_us,
                 s.max_host_clock_err_us,
@@ -621,13 +591,12 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
             );
             let post_lat = summarize_latencies(s.post_resync_latencies_us.clone());
             assert!(
-                post_lat.p99_us < 150_000,
+                post_lat.p99 < 150_000,
                 "post-resync P99 latency {} us too high",
-                post_lat.p99_us
+                post_lat.p99
             );
         } else {
             // Healthy subscribers must stay unaffected by the stalled sibling.
-            let min_expected = (total_frames * 95) / 100;
             assert!(
                 s.rx_stats.frames_delivered >= min_expected,
                 "healthy sub {} received only {}/{} frames",
@@ -642,10 +611,10 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
                 s.idx + 1
             );
             assert!(
-                lat.p99_us < 150_000,
+                lat.p99 < 150_000,
                 "healthy sub {} P99 latency {} us too high",
                 s.idx + 1,
-                lat.p99_us
+                lat.p99
             );
         }
     }
@@ -662,10 +631,7 @@ fn run_fanout_soak(total_frames: u32, keyframe_interval: u32, stall_ms: u64, pri
         );
     }
 
-    assert!(
-        teardown_ms < 2_000.0,
-        "teardown took {teardown_ms:.1} ms (>= 2000 ms)"
-    );
+    td.assert_within("camera fanout teardown");
 }
 
 #[test]

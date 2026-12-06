@@ -298,9 +298,14 @@ pub fn fleet_descriptor(
     }
 }
 
-/// Deterministic BTC4 delta payload length for frame `fid`.
+/// Deterministic BTC4 delta payload length for frame `fid` (4-5 KiB).
 pub const fn btc4_delta_len(fid: u32) -> usize {
     4_096 + ((fid as usize % 3) * 512)
+}
+
+/// Deterministic BTC4 delta payload length for frame `fid` (4-6 KiB).
+pub const fn btc4_delta_len_6k(fid: u32) -> usize {
+    4_096 + ((fid as usize % 5) * 512)
 }
 
 /// Deterministic BTC4 payload byte generator shared across producer and subscriber soaks.
@@ -312,12 +317,17 @@ pub const fn btc4_payload_byte(fid: u32, kf_id: u32, is_kf: bool, off: usize) ->
     (off as u8).wrapping_mul(13).wrapping_add(seed as u8)
 }
 
-/// Verifies a received 320x240 BTC4 media frame payload bit-for-bit.
-pub fn btc4_verify_payload(h: &MediaFrameHeader, payload: &[u8], keyframe_bytes: usize) -> bool {
+/// Verifies a received 320x240 BTC4 media frame payload bit-for-bit using a custom delta length.
+pub fn btc4_verify_payload_with(
+    h: &MediaFrameHeader,
+    payload: &[u8],
+    keyframe_bytes: usize,
+    delta_len: fn(u32) -> usize,
+) -> bool {
     let want = if h.is_keyframe() {
         keyframe_bytes
     } else {
-        btc4_delta_len(h.frame_id)
+        delta_len(h.frame_id)
     };
     h.width == 320
         && h.height == 240
@@ -327,4 +337,9 @@ pub fn btc4_verify_payload(h: &MediaFrameHeader, payload: &[u8], keyframe_bytes:
             .iter()
             .enumerate()
             .all(|(i, &b)| b == btc4_payload_byte(h.frame_id, h.keyframe_id, h.is_keyframe(), i))
+}
+
+/// Verifies a received 320x240 BTC4 media frame payload bit-for-bit (4-5 KiB deltas).
+pub fn btc4_verify_payload(h: &MediaFrameHeader, payload: &[u8], keyframe_bytes: usize) -> bool {
+    btc4_verify_payload_with(h, payload, keyframe_bytes, btc4_delta_len)
 }
