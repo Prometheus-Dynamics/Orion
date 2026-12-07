@@ -631,3 +631,94 @@ fn what_a_device_printed_before_it_dropped_off_usb_is_its_fault_when_it_is_back_
         });
     }
 }
+
+#[test]
+fn a_device_at_a_fallback_baud_is_found_automatically() {
+    run(async {
+        let comm = comm();
+        let plugged = Plugged::default();
+        let (master, path) = pty();
+        plugged.plug(&path, "P4-FALLBACK");
+        let mut config = plugged.config();
+        assert_eq!(config.baud, 921_600);
+        assert_eq!(config.fallback_bauds, [460_800, 115_200]);
+        config.listen_for = Duration::from_millis(900);
+        let ports = DevicePorts::start(&comm, config);
+
+        // Stay silent while the host probes 921_600 and 460_800, then answer at 115_200.
+        let saw_921k = Rc::new(Cell::new(false));
+        let saw_460k = Rc::new(Cell::new(false));
+        let saw_921k_task = saw_921k.clone();
+        let saw_460k_task = saw_460k.clone();
+        let rx = pipe::Receiver::from_file_unchecked(master.try_clone().expect("dup")).expect("rx");
+        let tx = pipe::Sender::from_file_unchecked(master.try_clone().expect("dup")).expect("tx");
+        let master_check = master.try_clone().expect("dup");
+        let _device = Device(tokio::task::spawn_local(async move {
+            let hello = Hello {
+                name: "uart-board",
+                roles: Roles::DEVICE,
+                max_frame: 512,
+                revision: orion_wire::frame::INTERFACE_REVISION,
+                level: 0,
+            };
+            let mut decoder = Box::new(StreamDecoder::<1024>::new());
+            let mut chunk = [0_u8; 256];
+            let mut seq = 0_u16;
+            let mut welcomed = false;
+            loop {
+                let speed = rustix::termios::tcgetattr(&master_check)
+                    .map(|tio| tio.input_speed())
+                    .unwrap_or(0);
+                if speed == 921_600 {
+                    saw_921k_task.set(true);
+                } else if speed == 460_800 {
+                    saw_460k_task.set(true);
+                } else if speed == 115_200 {
+                    seq = seq.wrapping_add(1);
+                    if welcomed {
+                        send(&tx, &Ping { now_ms: 0 }, seq).await;
+                    } else {
+                        send(&tx, &hello, seq).await;
+                    }
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+                while tokio::time::Instant::now() < deadline {
+                    if tokio::time::timeout_at(deadline, rx.readable())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let len = match rx.try_read(&mut chunk) {
+                        Ok(len) if len > 0 => len,
+                        _ => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
+                    let mut bytes = &chunk[..len];
+                    while !bytes.is_empty() {
+                        let (used, pushed) = decoder.push_slice(bytes);
+                        bytes = bytes.get(used.max(1)..).unwrap_or_default();
+                        if let Ok(Some(frame)) = pushed
+                            && frame.kind() == kind::WELCOME
+                        {
+                            welcomed = true;
+                        }
+                    }
+                }
+            }
+        }));
+
+        until("served after fallback to 115_200", || {
+            state(&ports, &path)
+                == Some(PortState::Serving {
+                    device: "uart-board".to_owned(),
+                })
+        })
+        .await;
+        until("session open", || session(&comm, "uart-board")).await;
+        assert!(saw_921k.get(), "should probe primary 921_600 first");
+        assert!(saw_460k.get(), "should probe 460_800 before 115_200");
+    });
+}

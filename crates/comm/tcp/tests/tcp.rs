@@ -465,10 +465,18 @@ fn what_is_not_a_handshake_or_takes_too_long_holds_nobody_up() {
 fn a_dialer_never_gives_up_and_never_slows_down() {
     run(async {
         let peer = Node::start("peer", Security::On).await;
-        // Nothing listens here yet.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        drop(listener);
+        // Nothing serves here yet. Bind a local listener that immediately drops every accepted
+        // socket so the dialer fails promptly on every platform (on Windows, connecting to an
+        // unbound loopback port retries SYN for ~2 s before returning `ConnectionRefused`).
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = closed.local_addr().expect("addr");
+        let rejecter = tokio::task::spawn_local(async move {
+            while let Ok((stream, _)) = closed.accept().await {
+                drop(stream);
+            }
+        });
 
         let tries = Rc::new(RefCell::new(Vec::new()));
         let connections = Rc::new(RefCell::new(0_u32));
@@ -513,6 +521,8 @@ fn a_dialer_never_gives_up_and_never_slows_down() {
         assert_eq!(*connections.borrow(), 0);
 
         // The node appears: connected within a moment, and again each time the connection ends.
+        rejecter.abort();
+        let _ = rejecter.await;
         let mut options = peer.options.clone();
         options.security = Security::On;
         let carrier = TcpCarrier::bind(addr, options).await.expect("bind");

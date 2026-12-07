@@ -81,8 +81,12 @@ impl fmt::Debug for PortSource {
 pub struct PortsConfig {
     /// Which ports.
     pub source: PortSource,
-    /// The speed a port is opened at. A USB port of the CDC-ACM class ignores it.
+    /// The speed a port is opened at first. A USB port of the CDC-ACM class ignores it.
     pub baud: u32,
+    /// Other speeds tried in turn when the port says nothing of the wire at [`Self::baud`]
+    /// (or when the system refuses a speed), for USB-to-UART bridges running at another rate.
+    /// Total silent listening time stays bounded by [`Self::listen_for`].
+    pub fallback_bauds: Vec<u32>,
     /// How long a port may say nothing of the wire before it is left alone. Each whole frame
     /// starts it again: a device still in a session with a host that is gone says pings until
     /// it gives that host up, then hello.
@@ -97,7 +101,8 @@ impl Default for PortsConfig {
     fn default() -> Self {
         Self {
             source: PortSource::Usb,
-            baud: 115_200,
+            baud: 921_600,
+            fallback_bauds: vec![460_800, 115_200],
             listen_for: Duration::from_secs(3),
             scan_every: Duration::from_secs(1),
             retry_every: Duration::from_secs(5),
@@ -475,6 +480,8 @@ fn leave(table: &RefCell<Table>, path: &Path, why: String) {
 enum Heard {
     /// A device's hello, with its name.
     Device(DeviceName),
+    /// Timed out without a whole wire frame (the port may be silent or at another baud rate).
+    Quiet,
     /// Not a device.
     Not(String),
 }
@@ -513,22 +520,67 @@ async fn listen(
     (key, seen): (PortKey, Sessions),
     config: PortsConfig,
 ) {
-    let serial = Serial {
-        path: path.clone(),
-        baud: config.baud,
-    };
-    let port = match SerialPort::open(&serial) {
-        Ok(port) => port,
-        Err(error) => {
+    let mut bauds = Vec::with_capacity(1 + config.fallback_bauds.len());
+    bauds.push(config.baud);
+    for &baud in &config.fallback_bauds {
+        if !bauds.contains(&baud) {
+            bauds.push(baud);
+        }
+    }
+    let total_deadline = Instant::now() + config.listen_for;
+    let mut opened_any = false;
+    let mut last_open_error = None;
+    let mut last_not = None;
+    let mut found = None;
+    for (idx, &baud) in bauds.iter().enumerate() {
+        let serial = Serial {
+            path: path.clone(),
+            baud,
+        };
+        let port = match SerialPort::open(&serial) {
+            Ok(port) => {
+                opened_any = true;
+                port
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                last_open_error = Some(error);
+                continue;
+            }
+            Err(error) => {
+                return wait(&table, &path, format!("can't be opened: {error}"), &config);
+            }
+        };
+        let left_count = (bauds.len() - idx) as u32;
+        let left_time = total_deadline.saturating_duration_since(Instant::now());
+        let first_wait = if left_count <= 1 {
+            left_time
+        } else {
+            left_time / left_count
+        };
+        match hear(&port, first_wait, config.listen_for).await {
+            Heard::Device(name) => {
+                found = Some((name, port, serial));
+                break;
+            }
+            Heard::Quiet => {
+                last_not = Some("said nothing of the wire".to_owned());
+            }
+            Heard::Not(why) => {
+                last_not = Some(why);
+                break;
+            }
+        }
+    }
+    let Some((name, port, serial)) = found else {
+        if !opened_any {
+            let error = last_open_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no baud rate accepted".to_owned());
             return wait(&table, &path, format!("can't be opened: {error}"), &config);
         }
-    };
-    let name = match hear(&port, config.listen_for).await {
-        Heard::Device(name) => name,
-        Heard::Not(why) => {
-            tracing::debug!(port = %path.display(), %why, "a port left alone");
-            return leave(&table, &path, why);
-        }
+        let why = last_not.unwrap_or_else(|| "said nothing of the wire".to_owned());
+        tracing::debug!(port = %path.display(), %why, "a port left alone");
+        return leave(&table, &path, why);
     };
     let taken = table.borrow().serving(name.as_str()).map(Path::to_path_buf);
     if let Some(other) = taken {
@@ -539,7 +591,12 @@ async fn listen(
         );
         return wait(&table, &path, why, &config);
     }
-    tracing::info!(port = %path.display(), device = %name, "a device on a USB serial port");
+    tracing::info!(
+        port = %path.display(),
+        baud = serial.baud,
+        device = %name,
+        "a device on a USB serial port"
+    );
     table.borrow_mut().set(
         &path,
         PortState::Serving {
@@ -581,21 +638,23 @@ pub async fn ask(path: &Path, baud: u32, listen_for: Duration) -> Result<DeviceN
         baud,
     };
     let port = SerialPort::open(&serial).map_err(|error| format!("can't be opened: {error}"))?;
-    match hear(&port, listen_for).await {
+    match hear(&port, listen_for, listen_for).await {
         Heard::Device(name) => Ok(name),
+        Heard::Quiet => Err("said nothing of the wire".to_owned()),
         Heard::Not(why) => Err(why),
     }
 }
 
-/// Listens to `port` until a hello, or `quiet` with no whole frame.
+/// Listens to `port` until a hello, waiting `first_wait` before the first whole wire frame and
+/// `after_frame` once a whole frame confirms the port's speed.
 #[cfg(any(unix, windows))]
-async fn hear(port: &SerialPort, quiet: Duration) -> Heard {
+async fn hear(port: &SerialPort, first_wait: Duration, after_frame: Duration) -> Heard {
     let mut decoder = Box::new(StreamDecoder::<{ orion_link_serial::MAX_FRAME }>::new());
     let mut chunk = vec![0_u8; 1024];
-    let mut until = Instant::now() + quiet;
+    let mut until = Instant::now() + first_wait;
     loop {
         let len = match tokio::time::timeout_at(until, port.read(&mut chunk)).await {
-            Err(_) => return Heard::Not("said nothing of the wire".to_owned()),
+            Err(_) => return Heard::Quiet,
             Ok(Ok(0)) => return Heard::Not("closed while listened to".to_owned()),
             Ok(Ok(len)) => len,
             Ok(Err(error)) => return Heard::Not(format!("failed while listened to: {error}")),
@@ -605,7 +664,7 @@ async fn hear(port: &SerialPort, quiet: Duration) -> Heard {
             let (used, pushed) = decoder.push_slice(bytes);
             bytes = bytes.get(used.max(1)..).unwrap_or_default();
             let Ok(Some(frame)) = pushed else { continue };
-            until = Instant::now() + quiet;
+            until = Instant::now() + after_frame;
             if frame.kind() != kind::HELLO {
                 continue;
             }

@@ -1,16 +1,16 @@
-name: Next
+name: Dev
 
 on:
   push:
     branches:
-      - next
+      - dev
     paths-ignore:
       - "**.md"
       - "docs/**"
       - "LICENSE"
   pull_request:
     branches:
-      - next
+      - dev
   workflow_dispatch:
 
 concurrency:

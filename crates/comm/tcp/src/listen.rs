@@ -153,6 +153,9 @@ pub fn kept(addr: SocketAddr, interface: Option<&str>) -> io::Result<(TcpListene
         rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
         socket
     };
+    // On Windows `SO_REUSEADDR` allows binding over another listener (or fails with
+    // `WSAEACCES` against one without it), and is not needed to rebind `TIME_WAIT` ports.
+    #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
     let mut index = 0;
     #[cfg(any(target_os = "linux", target_os = "android"))]

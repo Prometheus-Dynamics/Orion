@@ -37,8 +37,10 @@ pub mod users;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -49,7 +51,7 @@ use orion_keys::SharedKeys;
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Preferred};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
@@ -253,9 +255,54 @@ struct Chan {
     running: Option<Running>,
 }
 
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Type-erased [`Door`] so `russh`'s server machinery is monomorphized once across both the
+/// in-process (`Local`) and sandboxed (`Remote`) doors.
+trait ErasedDoor: Send + Sync + 'static {
+    fn offered(&self, key: Option<[u8; 32]>) -> BoxFuture<'_, bool>;
+    fn login<'a>(&'a self, name: &'a str, key: Option<[u8; 32]>) -> BoxFuture<'a, bool>;
+    fn start(
+        &self,
+        wanted: Wanted,
+        terminal: Option<Terminal>,
+    ) -> BoxFuture<'_, std::io::Result<Started>>;
+    fn connect<'a>(
+        &'a self,
+        host: &'a str,
+        port: u32,
+    ) -> BoxFuture<'a, Result<std::net::TcpStream, String>>;
+}
+
+impl<D: Door> ErasedDoor for D {
+    fn offered(&self, key: Option<[u8; 32]>) -> BoxFuture<'_, bool> {
+        Box::pin(Door::offered(self, key))
+    }
+
+    fn login<'a>(&'a self, name: &'a str, key: Option<[u8; 32]>) -> BoxFuture<'a, bool> {
+        Box::pin(Door::login(self, name, key))
+    }
+
+    fn start(
+        &self,
+        wanted: Wanted,
+        terminal: Option<Terminal>,
+    ) -> BoxFuture<'_, std::io::Result<Started>> {
+        Box::pin(Door::start(self, wanted, terminal))
+    }
+
+    fn connect<'a>(
+        &'a self,
+        host: &'a str,
+        port: u32,
+    ) -> BoxFuture<'a, Result<std::net::TcpStream, String>> {
+        Box::pin(Door::connect(self, host, port))
+    }
+}
+
 /// One client's connection: the side that reads what the client sends.
-struct Client<D: Door> {
-    door: D,
+struct Client {
+    door: Arc<dyn ErasedDoor>,
     channels: HashMap<ChannelId, Chan>,
     /// Set when it has logged in.
     logged_in: Arc<AtomicBool>,
@@ -266,7 +313,7 @@ fn ed25519(key: &PublicKey) -> Option<[u8; 32]> {
     key.key_data().ed25519().map(|key| key.0)
 }
 
-impl<D: Door> Client<D> {
+impl Client {
     async fn login(&mut self, name: &str, key: Option<[u8; 32]>) -> Auth {
         if self.door.login(name, key).await {
             self.logged_in.store(true, Ordering::Release);
@@ -307,7 +354,7 @@ impl<D: Door> Client<D> {
     }
 }
 
-impl<D: Door> Handler for Client<D> {
+impl Handler for Client {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
@@ -562,63 +609,76 @@ pub fn protocol(host_key: PrivateKey) -> Arc<russh::server::Config> {
 /// `door` for whatever needs the board's rights. A client that has not logged in within
 /// `login` is dropped. `logged_in` is called when it has.
 pub async fn serve<D: Door>(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    stream: TcpStream,
     door: D,
     protocol: Arc<russh::server::Config>,
     login: Duration,
     logged_in: impl FnOnce() + Send + 'static,
 ) {
-    let flag = Arc::new(AtomicBool::new(false));
-    let client = Client {
-        door,
-        channels: HashMap::new(),
-        logged_in: flag.clone(),
-    };
-    let deadline = tokio::time::Instant::now() + login;
-    // Until the client has said which SSH it speaks there is no session to end: the
-    // connection is dropped.
-    let greeted = tokio::time::timeout_at(
-        deadline,
-        russh::server::run_stream(protocol, stream, client),
-    )
-    .await;
-    let running = match greeted {
-        Ok(Ok(running)) => running,
-        Ok(Err(error)) => {
-            debug!("ssh: {error}");
-            return;
-        }
-        Err(_) => {
-            debug!("ssh: a client said nothing in time");
-            return;
-        }
-    };
-    let handle = running.handle();
-    tokio::pin!(running);
-    // Told the moment it logs in, or dropped when its time is up.
-    let mut logged_in = Some(logged_in);
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
-    let ended = loop {
-        tokio::select! {
-            ended = &mut running => break ended,
-            _ = tick.tick(), if logged_in.is_some() => {
-                if flag.load(Ordering::Acquire) {
-                    if let Some(tell) = logged_in.take() {
-                        tell();
+    serve_erased(stream, Arc::new(door), protocol, login, Box::new(logged_in)).await;
+}
+
+#[inline(never)]
+fn serve_erased(
+    stream: TcpStream,
+    door: Arc<dyn ErasedDoor>,
+    protocol: Arc<russh::server::Config>,
+    login: Duration,
+    logged_in: Box<dyn FnOnce() + Send>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let flag = Arc::new(AtomicBool::new(false));
+        let client = Client {
+            door,
+            channels: HashMap::new(),
+            logged_in: flag.clone(),
+        };
+        let deadline = tokio::time::Instant::now() + login;
+        // Until the client has said which SSH it speaks there is no session to end: the
+        // connection is dropped.
+        let greeted = tokio::time::timeout_at(
+            deadline,
+            russh::server::run_stream(protocol, stream, client),
+        )
+        .await;
+        let running = match greeted {
+            Ok(Ok(running)) => running,
+            Ok(Err(error)) => {
+                debug!("ssh: {error}");
+                return;
+            }
+            Err(_) => {
+                debug!("ssh: a client said nothing in time");
+                return;
+            }
+        };
+        let handle = running.handle();
+        tokio::pin!(running);
+        // Told the moment it logs in, or dropped when its time is up.
+        let mut logged_in = Some(logged_in);
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let ended = loop {
+            tokio::select! {
+                ended = &mut running => break ended,
+                _ = tick.tick(), if logged_in.is_some() => {
+                    if flag.load(Ordering::Acquire) {
+                        if let Some(tell) = logged_in.take() {
+                            tell();
+                        }
+                    } else if tokio::time::Instant::now() >= deadline {
+                        debug!("ssh: a client did not log in in time");
+                        let _ = handle
+                            .disconnect(russh::Disconnect::ByApplication, "no login in time".into(), String::new())
+                            .await;
+                        break running.await;
                     }
-                } else if tokio::time::Instant::now() >= deadline {
-                    debug!("ssh: a client did not log in in time");
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "no login in time".into(), String::new())
-                        .await;
-                    break running.await;
                 }
             }
+        };
+        if let Err(error) = ended {
+            debug!("ssh: {error}");
         }
-    };
-    if let Err(error) = ended {
-        debug!("ssh: {error}");
-    }
+    })
 }
 
 /// The SSH server. Dropping it stops taking connections.
