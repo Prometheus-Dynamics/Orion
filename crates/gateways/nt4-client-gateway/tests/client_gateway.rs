@@ -740,3 +740,50 @@ fn client_gateway_reconfigures_server_and_mappings_live_and_persists() {
         assert!(!dir.path().join("state/nt4.conf").exists());
     });
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn string_arrays_flow_both_ways_through_the_client_gateway() {
+    let srv = server(0).await;
+    let (host, port) = (srv.handle(), srv.local_addr().port());
+    let dir = Scratch::new("nt4-cgw-strarr");
+    let cfg = format!(
+        "nt4.server = 127.0.0.1:{port}\nnt4.name = coproc\nnt4.period_ms = 10\n\
+         nt4.max_payload = 512\n\
+         nt4.publish = cam.front:streams=string[]@/CameraPublisher/front/streams\n\
+         nt4.accept = panel.list:items=string[]@/Panel/items\n"
+    );
+    let board = LiveBoard::start(dir.path(), &cfg);
+    let orion = Orion::connect(&Address::Local(board.socket.clone()), "ctl").expect("connect");
+    let mut cam = orion
+        .declare(&TopicDecl {
+            name: "cam.front",
+            fields: &fields![streams: Text],
+            history: 2,
+            expiry_ms: 0,
+            max_payload: 512,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare cam");
+    let url = "mjpg:http://10.0.0.2:1181/?action=stream";
+    let payload = format!(r#"["{url}"]"#);
+    cam.publish(FieldId(0), SampleTime::now(), payload.as_bytes())
+        .expect("pub streams");
+    let nt_path = "/CameraPublisher/front/streams";
+    wait_nt4_value(&host, nt_path, Value::StringArray(vec![url.into()])).await;
+    assert_eq!(host.topic(nt_path).expect("topic").type_name, "string[]");
+
+    host.publish("/Panel/items", "string[]", Properties::new())
+        .expect("pub items");
+    let want = Value::StringArray(vec!["one".into(), "two".into()]);
+    host.set_value("/Panel/items", want).expect("set items");
+    let mut sub = orion.subscribe("panel.list").expect("sub panel.list");
+    let started = Instant::now();
+    while !sub
+        .latest(FieldId(0))
+        .is_some_and(|s| s.payload == br#"["one","two"]"#)
+    {
+        assert!(started.elapsed() < WAIT, "string[] did not reach Orion");
+        orion.pump(Duration::from_millis(5)).expect("pump");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

@@ -470,7 +470,7 @@ fn a_mapping_that_does_not_hold_together_is_refused() {
             "nt4.publish = a.b:c=double@/A\nnt4.accept = x.y:z=double@/A",
             "mapped twice",
         ),
-        ("nt4.accept = x.y:z=string[]@/A", "no type here"),
+        ("nt4.accept = x.y:z=boolean[]@/A", "no type here"),
         (
             "nt4.accept = x.y:z=double@/A, x.y:z=double@/B",
             "written by two",
@@ -609,4 +609,85 @@ fn server_gateway_mapping_reconfigures_and_resets_live() {
     assert!(!reset.overridden);
     assert_eq!(reset.publish.len(), 6);
     assert_eq!(reset.accept.len(), 2);
+}
+
+#[test]
+fn string_arrays_flow_both_ways_and_late_subscribers_see_the_latest() {
+    let board = Board::start("strarr");
+    let orion = Orion::connect(&Address::Local(board.socket.clone()), "ctl").expect("connect");
+    let mut pub_cam = orion
+        .declare(&TopicDecl {
+            name: "cam.front",
+            fields: &fields![streams: Text],
+            history: 2,
+            expiry_ms: 0,
+            max_payload: 512,
+            on_subscribe: Default::default(),
+        })
+        .expect("declare cam");
+    orion
+        .set_nt4_config(&orion::node::Nt4ConfigUpdate {
+            period_ms: Some(10),
+            max_payload: Some(512),
+            publish: &["cam.front:streams=string[]@/CameraPublisher/front/streams"],
+            accept: &["panel.list:items=string[]@/Panel/items"],
+            ..Default::default()
+        })
+        .expect("reconfigure string[]");
+    let urls = br#"["mjpg:http://10.0.0.2:1181/?action=stream","mjpg:http://10.0.0.2:1182/?action=stream"]"#;
+    pub_cam
+        .publish(FieldId(0), SampleTime::now(), urls)
+        .expect("publish streams");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        // Wait briefly so the gateway publishes before the late dashboard client connects.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let late = connect(board.nt4, "dashboard").await;
+        let mut sub = late
+            .handle()
+            .subscribe(
+                &["/CameraPublisher/"],
+                SubscribeOptions {
+                    prefix: true,
+                    ..Default::default()
+                },
+            )
+            .expect("subscribe");
+        let expected = Value::StringArray(vec![
+            "mjpg:http://10.0.0.2:1181/?action=stream".into(),
+            "mjpg:http://10.0.0.2:1182/?action=stream".into(),
+        ]);
+        until(&mut sub, |event| {
+            (value_of(event, "/CameraPublisher/front/streams") == Some(&expected)).then_some(())
+        })
+        .await;
+
+        // NT4 string[] -> Orion Text field (JSON string array).
+        let items = late
+            .handle()
+            .publish("/Panel/items", "string[]")
+            .expect("pub items");
+        items
+            .set(Value::StringArray(vec!["alpha".into(), "b\"c".into()]))
+            .expect("set items");
+        let mut orion_sub = orion.subscribe("panel.list").expect("sub panel.list");
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for string[] NT4->Orion"
+            );
+            orion.pump(Duration::from_millis(5)).expect("pump");
+            if let Some(sample) = orion_sub.latest(FieldId(0))
+                && sample.payload == br#"["alpha","b\"c"]"#
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
 }

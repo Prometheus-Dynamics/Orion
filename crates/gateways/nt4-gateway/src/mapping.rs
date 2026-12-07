@@ -65,7 +65,7 @@ impl FromStr for Entry {
 }
 
 /// The type a field has here when its values come from an NT4 topic of type `nt_type`.
-/// `None` for the two NT4 types that have no like here: `boolean[]` and `string[]`.
+/// `None` for the one NT4 type that has no like here: `boolean[]`.
 #[must_use]
 pub fn field_type(nt_type: &str) -> Option<FieldType> {
     use orion_nt4::value as nt;
@@ -73,7 +73,7 @@ pub fn field_type(nt_type: &str) -> Option<FieldType> {
         nt::BOOLEAN => FieldType::Bool,
         nt::INT => FieldType::Int,
         nt::DOUBLE | nt::FLOAT => FieldType::Float,
-        nt::STRING => FieldType::Text,
+        nt::STRING | nt::STRING_ARRAY => FieldType::Text,
         nt::RAW => FieldType::Bytes,
         nt::DOUBLE_ARRAY | nt::FLOAT_ARRAY => FieldType::FloatArray,
         nt::INT_ARRAY => FieldType::IntArray,
