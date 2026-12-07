@@ -267,6 +267,7 @@ trait ErasedDoor: Send + Sync + 'static {
         wanted: Wanted,
         terminal: Option<Terminal>,
     ) -> BoxFuture<'_, std::io::Result<Started>>;
+    #[cfg(feature = "forward")]
     fn connect<'a>(
         &'a self,
         host: &'a str,
@@ -291,6 +292,7 @@ impl<D: Door> ErasedDoor for D {
         Box::pin(Door::start(self, wanted, terminal))
     }
 
+    #[cfg(feature = "forward")]
     fn connect<'a>(
         &'a self,
         host: &'a str,

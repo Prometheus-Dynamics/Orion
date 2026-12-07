@@ -2,7 +2,7 @@
 //! throttled one beside a fast one costs the fast one nothing, and after a loss a subscriber
 //! is sent nothing that depends on what it lost.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -278,15 +278,20 @@ fn a_throttled_reader_beside_a_fast_one_costs_the_fast_one_nothing() {
                 collecting.borrow_mut().push(got);
             }
         });
-        // The throttled one takes one sample every two milliseconds: about a quarter of
-        // what is published.
+        // The throttled one takes one sample every two milliseconds while the fast burst runs,
+        // then drains at full speed so post-loss recovery is checked on state rather than a fixed
+        // wall-clock sleep.
+        let throttled = Rc::new(Cell::new(true));
+        let slow_throttled = throttled.clone();
         let slow_got = Rc::new(RefCell::new(Vec::<Got>::new()));
         let collecting = slow_got.clone();
         let slow_task = tokio::task::spawn_local(async move {
             loop {
                 let got = slow.sample(slow_handle).await;
                 collecting.borrow_mut().push(got);
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                if slow_throttled.get() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
             }
         });
 
@@ -300,9 +305,9 @@ fn a_throttled_reader_beside_a_fast_one_costs_the_fast_one_nothing() {
         }
 
         // The fast one got everything, in order, while the other was falling behind.
-        let fast_got = fast_got.borrow().clone();
-        assert_eq!(fast_got.len(), SAMPLES as usize * 2);
-        for (index, got) in fast_got.iter().enumerate() {
+        let fast_got_snapshot = fast_got.borrow().clone();
+        assert_eq!(fast_got_snapshot.len(), SAMPLES as usize * 2);
+        for (index, got) in fast_got_snapshot.iter().enumerate() {
             let number = (index / 2) as u32;
             let expected = if index % 2 == 0 {
                 (0, number, number.is_multiple_of(10))
@@ -312,13 +317,33 @@ fn a_throttled_reader_beside_a_fast_one_costs_the_fast_one_nothing() {
             assert_eq!(*got, expected);
         }
 
-        // The throttled one got some, in order, and was not closed for being slow.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let slow_got = slow_got.borrow().clone();
+        // The throttled one fell behind and dropped samples during the burst. Now let it drain
+        // its pre-drop prefix while continuing consecutive samples until both fields deliver
+        // past the burst (every gap is a real drop by Outbound, never a skipped sequence number).
         let counters = outbound.counters();
         assert!(counters.dropped > 0, "{counters:?}");
+        throttled.set(false);
+        let mut published = SAMPLES;
+        while !slow_got
+            .borrow()
+            .iter()
+            .any(|(field, number, _)| *field == 0 && *number >= SAMPLES)
+            || !slow_got
+                .borrow()
+                .iter()
+                .any(|(field, number, _)| *field == 1 && *number >= SAMPLES)
+        {
+            publisher.publish(handle, 0, published).await;
+            publisher.publish(handle, 1, published).await;
+            published += 1;
+            while fast_got.borrow().len() < published as usize * 2 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let slow_got = slow_got.borrow().clone();
         assert!(
-            slow_got.len() > 20 && slow_got.len() < SAMPLES as usize * 2,
+            slow_got.len() > 20 && slow_got.len() < published as usize * 2,
             "{} samples",
             slow_got.len()
         );
