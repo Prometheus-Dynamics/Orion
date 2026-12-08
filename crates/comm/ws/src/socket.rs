@@ -40,18 +40,47 @@ struct Writer {
     out: Vec<u8>,
 }
 
-const SERVER_TX_BUF: usize = 32 * 1024;
+const SERVER_TX_BUF: usize = 64 * 1024;
+/// Upper bound before shrinking steady-state frame buffers so streaming video frames (e.g.
+/// 100-300 KiB) reuse their allocation without reallocating on every frame.
+const MAX_KEPT_BUF: usize = 512 * 1024;
+const SHRINK_TARGET: usize = 256 * 1024;
+
+/// Writes header + payload with `write_vectored` so large unmasked server frames skip copying
+/// into `Writer::out` and avoid heap reallocation churn.
+async fn write_all_pair(
+    stream: &mut OwnedWriteHalf,
+    head: &[u8],
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut bufs = [io::IoSlice::new(head), io::IoSlice::new(payload)];
+    let mut active = &mut bufs[..];
+    io::IoSlice::advance_slices(&mut active, 0);
+    while !active.is_empty() {
+        let n = stream.write_vectored(active).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        io::IoSlice::advance_slices(&mut active, n);
+    }
+    Ok(())
+}
 
 fn unmask(bytes: &mut [u8], mask: [u8; 4], offset: usize) {
     let shift = offset & 3;
-    let mut rotated = [0_u8; 4];
+    let mut rotated = [0_u8; 8];
     for i in 0..4 {
-        rotated[i] = mask[(i + shift) & 3];
+        let b = mask[(i + shift) & 3];
+        rotated[i] = b;
+        rotated[i + 4] = b;
     }
-    let word = u32::from_ne_bytes(rotated);
-    let (chunks, tail) = bytes.as_chunks_mut::<4>();
+    let word = u64::from_ne_bytes(rotated);
+    let (chunks, tail) = bytes.as_chunks_mut::<8>();
     for chunk in chunks {
-        let v = u32::from_ne_bytes(*chunk) ^ word;
+        let v = u64::from_ne_bytes(*chunk) ^ word;
         *chunk = v.to_ne_bytes();
     }
     for (i, byte) in tail.iter_mut().enumerate() {
@@ -85,10 +114,13 @@ impl Writer {
             }
         };
         if !self.masks {
+            // Zero-copy fast path for large single unmasked server frames when no burst is queued.
+            if !more && self.out.is_empty() && payload.len() >= 4096 {
+                return write_all_pair(&mut self.stream, &head[..len], payload).await;
+            }
             // Coalesce WebSocket header + payload (and back-to-back `more` bursts up to
-            // `SERVER_TX_BUF`) into one TCP write so `TCP_NODELAY` never emits 2–4 byte header
-            // segments. Flush before appending if adding this frame would overshoot the cap,
-            // and trim back to `SERVER_TX_BUF` rather than freeing to zero on every large frame.
+            // `SERVER_TX_BUF`) into one TCP write so `TCP_NODELAY` never emits 2-4 byte header
+            // segments. Flush before appending if adding this frame would overshoot the cap.
             let need = len + payload.len();
             if !self.out.is_empty() && self.out.len() + need > SERVER_TX_BUF {
                 let flushed = self.stream.write_all(&self.out).await;
@@ -102,8 +134,8 @@ impl Writer {
             }
             let sent = self.stream.write_all(&self.out).await;
             self.out.clear();
-            if self.out.capacity() > 128 * 1024 {
-                self.out.shrink_to(64 * 1024);
+            if self.out.capacity() > MAX_KEPT_BUF {
+                self.out.shrink_to(SHRINK_TARGET);
             }
             return sent;
         }
@@ -115,14 +147,14 @@ impl Writer {
         head[len..len + 4].copy_from_slice(&mask);
         len += 4;
         self.out.clear();
+        self.out.reserve(len + payload.len());
         self.out.extend_from_slice(&head[..len]);
         let start = self.out.len();
         self.out.extend_from_slice(payload);
         unmask(&mut self.out[start..], mask, 0);
         let sent = self.stream.write_all(&self.out).await;
-        // One large message is not a reason to hold that much for good.
-        if self.out.capacity() > 64 * 1024 {
-            self.out = Vec::new();
+        if self.out.capacity() > MAX_KEPT_BUF {
+            self.out.shrink_to(SHRINK_TARGET);
         }
         sent
     }
@@ -363,11 +395,10 @@ impl WsRead {
             match (opcode, self.step.kind) {
                 (TEXT | BINARY, None) => {
                     self.step.kind = Some(opcode);
-                    // One long message is not a reason to hold that much for good.
-                    if self.step.message.capacity() > 64 * 1024 {
-                        self.step.message = Vec::new();
-                    }
                     self.step.message.clear();
+                    if self.step.message.capacity() > MAX_KEPT_BUF {
+                        self.step.message.shrink_to(SHRINK_TARGET);
+                    }
                 }
                 (CONTINUATION, Some(_)) => {}
                 _ => return Err(broken("frames out of order")),
@@ -381,6 +412,7 @@ impl WsRead {
             {
                 return Err(broken("a message longer than is taken"));
             }
+            self.step.message.reserve(len);
         }
         Ok(Some(Frame {
             opcode,

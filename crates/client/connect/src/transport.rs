@@ -172,14 +172,9 @@ impl Io {
         match self {
             #[cfg(target_os = "linux")]
             Self::Fd(file) => write_all_vectored(&*file, slices),
-            Self::Piped { write, .. } => {
-                for slice in slices {
-                    if !slice.is_empty() {
-                        write.write_all(slice).map_err(|_| ClientError::Lost)?;
-                    }
-                }
-                Ok(())
-            }
+            Self::Piped { write, .. } => write
+                .write_vectored_all(slices)
+                .map_err(|_| ClientError::Lost),
         }
     }
 
@@ -495,7 +490,7 @@ impl Transport {
             io,
             seals,
             node_key,
-            partial: Vec::with_capacity(4096),
+            partial: Vec::with_capacity(16 * 1024),
             partial_at: 0,
         })
     }
@@ -681,14 +676,22 @@ impl Transport {
                         partial.truncate(rem);
                         *partial_at = 0;
                     }
-                    // Room for the largest frame and one read, made once: after that the
+                    // Room for the largest frame and a bulk read, made once: after that the
                     // buffer never grows.
-                    let room = 4 + buf.len() + tag + 4096;
+                    const NET_READ_CHUNK: usize = 32 * 1024;
+                    let room = 4 + buf.len() + tag + NET_READ_CHUNK;
                     if partial.capacity() < room {
                         partial.reserve_exact(room - partial.len());
                     }
                     let start = partial.len();
-                    partial.resize((start + 4096).min(partial.capacity()), 0);
+                    let want = partial.split_first_chunk::<4>().map_or(
+                        NET_READ_CHUNK,
+                        |(prefix, rest)| {
+                            let need = (u32::from_le_bytes(*prefix) as usize).saturating_add(tag);
+                            need.saturating_sub(rest.len()).max(NET_READ_CHUNK)
+                        },
+                    );
+                    partial.resize((start + want).min(partial.capacity()), 0);
                     let read = io.read(&mut partial[start..]);
                     partial.truncate(start + *read.as_ref().unwrap_or(&0));
                     match read {

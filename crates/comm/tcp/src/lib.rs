@@ -58,10 +58,10 @@ const NETWORK_ROLES: Roles = Roles::CLIENT.and(Roles::PEER);
 /// Connections that have finished their handshake and wait to be accepted.
 const READY: usize = 16;
 /// Read buffer per connection so bursts of length-prefixed frames drain in bulk syscalls.
-const RX_BUF: usize = 32 * 1024;
+const RX_BUF: usize = 64 * 1024;
 /// Write coalescing buffer per connection so bursts queued in a session's outbox flush in a
 /// single TCP/USB-NCM write while single frames flush immediately on `FrameWrite::flush`.
-const TX_BUF: usize = 32 * 1024;
+const TX_BUF: usize = 64 * 1024;
 
 /// What both ends of the carrier need to know.
 #[derive(Clone, Debug)]
@@ -128,27 +128,25 @@ impl FrameRead for TcpRead {
     }
 }
 
-/// Writes two slices with `write_vectored`, looping on partial writes so single-frame sends
-/// avoid copying the payload into `TcpWrite::buf`.
-async fn write_all_pair(stream: &mut OwnedWriteHalf, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
-    while !a.is_empty() {
-        let bufs = [io::IoSlice::new(a), io::IoSlice::new(b)];
-        let n = stream.write_vectored(&bufs).await?;
+/// Writes up to three slices with `write_vectored`, looping on partial writes so single-frame
+/// sends (plain or signed) avoid copying large payloads into `TcpWrite::buf`.
+async fn write_all_vectored(stream: &mut OwnedWriteHalf, slices: &[&[u8]]) -> io::Result<()> {
+    let mut bufs = [io::IoSlice::new(&[]); 3];
+    let count = slices.len();
+    for (slot, slice) in bufs.iter_mut().zip(slices.iter()) {
+        *slot = io::IoSlice::new(slice);
+    }
+    let mut active = &mut bufs[..count];
+    io::IoSlice::advance_slices(&mut active, 0);
+    while !active.is_empty() {
+        let n = stream.write_vectored(active).await?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "failed to write whole buffer",
             ));
         }
-        if n < a.len() {
-            a = &a[n..];
-        } else {
-            b = &b[n - a.len()..];
-            a = &[];
-        }
-    }
-    if !b.is_empty() {
-        stream.write_all(b).await?;
+        io::IoSlice::advance_slices(&mut active, n);
     }
     Ok(())
 }
@@ -166,9 +164,13 @@ impl FrameWrite for TcpWrite {
             ));
         }
         let prefix = (frame.len() as u32).to_le_bytes();
-        // Zero-copy fast path for large single plain frames when no burst is already buffered.
-        if !more && self.buf.is_empty() && self.seal.is_none() && frame.len() >= 4096 {
-            return write_all_pair(&mut self.stream, &prefix, frame).await;
+        // Zero-copy fast path for large single frames (plain or signed) when no burst is buffered.
+        if !more && self.buf.is_empty() && frame.len() >= 4096 {
+            if let Some(seal) = &mut self.seal {
+                let tag = seal.seal(frame);
+                return write_all_vectored(&mut self.stream, &[&prefix, frame, &tag]).await;
+            }
+            return write_all_vectored(&mut self.stream, &[&prefix, frame]).await;
         }
         let total = 4 + frame.len() + if self.seal.is_some() { TAG_LEN } else { 0 };
         if !self.buf.is_empty() && self.buf.len() + total > TX_BUF {
@@ -184,8 +186,8 @@ impl FrameWrite for TcpWrite {
         if !more || self.buf.len() >= TX_BUF {
             self.stream.write_all(&self.buf).await?;
             self.buf.clear();
-            if self.buf.capacity() > 128 * 1024 {
-                self.buf.shrink_to(64 * 1024);
+            if self.buf.capacity() > 256 * 1024 {
+                self.buf.shrink_to(TX_BUF);
             }
         }
         Ok(())

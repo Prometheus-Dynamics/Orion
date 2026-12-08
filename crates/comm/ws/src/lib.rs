@@ -317,7 +317,7 @@ async fn upgrade(
         sock.set_send_buffer_size(options.send_buffer)?;
     }
     let (read, mut write) = stream.into_split();
-    let mut read = BufReader::new(read);
+    let mut read = BufReader::with_capacity(64 * 1024, read);
     let Ok(request) = read_request(&mut read).await else {
         refuse(write, "400 Bad Request").await?;
         return Ok(None);
@@ -392,7 +392,7 @@ pub async fn connect_on(
     stream.set_nodelay(true)?;
     let addr = stream.peer_addr()?;
     let (read, mut write) = stream.into_split();
-    let mut read = BufReader::new(read);
+    let mut read = BufReader::with_capacity(64 * 1024, read);
     // The key only has to be sixteen bytes in base64. Nothing is kept secret by it.
     let key = sha1::base64(&sha1::sha1(addr.to_string().as_bytes())[..16]);
     let origin = origin.map_or(String::new(), |origin| format!("Origin: {origin}\r\n"));

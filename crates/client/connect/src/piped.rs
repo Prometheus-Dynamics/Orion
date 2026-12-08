@@ -37,6 +37,20 @@ pub trait LinkWrite: Send + 'static {
     ///
     /// When the link is gone.
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Writes all `slices` in order, coalescing via `writev` where the transport supports it.
+    ///
+    /// # Errors
+    ///
+    /// When the link is gone.
+    fn write_vectored_all(&mut self, slices: &mut [io::IoSlice<'_>]) -> io::Result<()> {
+        for slice in slices {
+            if !slice.is_empty() {
+                self.write_all(slice)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the reading thread passes on.
@@ -73,7 +87,7 @@ impl Piped {
         std::thread::Builder::new()
             .name("orion-link-read".into())
             .spawn(move || {
-                let mut chunk = vec![0_u8; 4096];
+                let mut chunk = vec![0_u8; 16 * 1024];
                 loop {
                     let read = match read.read(&mut chunk) {
                         Ok(0) => continue,
@@ -212,6 +226,24 @@ pub(crate) struct TcpWrite(pub(crate) std::net::TcpStream);
 impl LinkWrite for TcpWrite {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         io::Write::write_all(&mut self.0, bytes)
+    }
+
+    fn write_vectored_all(&mut self, mut slices: &mut [io::IoSlice<'_>]) -> io::Result<()> {
+        io::IoSlice::advance_slices(&mut slices, 0);
+        while !slices.is_empty() {
+            match io::Write::write_vectored(&mut self.0, slices) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(wrote) => io::IoSlice::advance_slices(&mut slices, wrote),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }
 

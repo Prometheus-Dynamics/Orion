@@ -2068,12 +2068,18 @@ dependencies = [
 name = "orion-ring-bench"
 version = "1.0.1-dev"
 dependencies = [
+ "orion-keys",
  "orion-measure",
+ "orion-server",
+ "orion-tcp",
+ "orion-types",
+ "orion-ws",
  "shm-ring",
  "shm-ring-buffers",
  "shm-ring-doorbell",
  "shm-ring-holds",
  "shm-ring-time",
+ "tokio",
 ]
 
 [[package]]
