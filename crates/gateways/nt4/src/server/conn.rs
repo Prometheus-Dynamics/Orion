@@ -1,13 +1,46 @@
 //! Accepting WebSocket clients and running one connection: JSON control messages and MessagePack
 //! frames in, queued messages out.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use orion_ws::{Heard, WsOptions, WsSocket};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
+
+/// Maximum binary payload bytes coalesced into a single batched NT4 WebSocket frame.
+const MAX_BATCH_BYTES: usize = 64 * 1024;
+/// Maximum queued binary frames coalesced into one WebSocket write.
+const MAX_BATCH_FRAMES: usize = 128;
+
+/// Awaits `fut` with a lazily-armed `timeout_sleep`: when `fut` completes on its first poll
+/// (the steady-state non-blocking socket write case), no Tokio timer-wheel entry is touched.
+async fn with_lazy_timeout<T>(
+    fut: impl Future<Output = T>,
+    sleep: &mut Pin<&mut Sleep>,
+    limit: Duration,
+) -> std::result::Result<T, ()> {
+    tokio::pin!(fut);
+    let mut armed = false;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(out));
+        }
+        if !armed {
+            sleep.as_mut().reset(Instant::now() + limit);
+            armed = true;
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(()));
+        }
+        Poll::Pending
+    })
+    .await
+}
 
 use super::state::{Outgoing, State, Sub};
 use crate::codec::{Frame, for_each_frame};
@@ -107,9 +140,11 @@ pub(super) async fn serve(
     let client = lock(&state).add_client(name, tx);
     let mut deadline = Instant::now() + liveness.timeout;
     let idle = tokio::time::sleep_until(deadline);
-    tokio::pin!(idle);
+    let write_sleep = tokio::time::sleep(liveness.timeout);
+    tokio::pin!(idle, write_sleep);
     let mut ping = tokio::time::interval(liveness.ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut batch_buf: Vec<u8> = Vec::new();
     loop {
         tokio::select! {
             incoming = read.next(MAX_MESSAGE) => match incoming {
@@ -129,7 +164,7 @@ pub(super) async fn serve(
             },
             _ = ping.tick() => {
                 if !matches!(
-                    tokio::time::timeout(liveness.timeout, write.ping()).await,
+                    with_lazy_timeout(write.ping(), &mut write_sleep, liveness.timeout).await,
                     Ok(Ok(()))
                 ) {
                     break;
@@ -145,10 +180,47 @@ pub(super) async fn serve(
             outgoing = rx.recv() => {
                 let sent = match outgoing {
                     Some(Outgoing::Text(text)) => {
-                        tokio::time::timeout(liveness.timeout, write.send_text(&text)).await
+                        with_lazy_timeout(write.send_text(&text), &mut write_sleep, liveness.timeout).await
                     }
-                    Some(Outgoing::Binary(bytes)) => {
-                        tokio::time::timeout(liveness.timeout, write.send_binary(&bytes)).await
+                    Some(Outgoing::Binary(first)) => {
+                        // Coalesce consecutive already-queued NT4 binary updates into one batched
+                        // MessagePack WebSocket frame (avoiding N separate WS writes per tick).
+                        batch_buf.clear();
+                        let mut ctx = (first.len(), &mut batch_buf);
+                        rx.drain_matching(
+                            MAX_BATCH_FRAMES - 1,
+                            &mut ctx,
+                            |(total, _), item| match item {
+                                Outgoing::Binary(b) => *total + b.len() <= MAX_BATCH_BYTES,
+                                Outgoing::Text(_) => false,
+                            },
+                            |(total, buf), item| {
+                                if let Outgoing::Binary(next) = item {
+                                    if buf.is_empty() {
+                                        buf.reserve(first.len() + next.len() + 256);
+                                        buf.extend_from_slice(&first);
+                                    }
+                                    buf.extend_from_slice(&next);
+                                    *total += next.len();
+                                }
+                            },
+                        );
+                        let payload: &[u8] = if batch_buf.is_empty() {
+                            &first
+                        } else {
+                            &batch_buf
+                        };
+                        let res = with_lazy_timeout(
+                            write.send_binary(payload),
+                            &mut write_sleep,
+                            liveness.timeout,
+                        )
+                        .await;
+                        if batch_buf.capacity() > MAX_BATCH_BYTES {
+                            batch_buf.clear();
+                            batch_buf.shrink_to(16 * 1024);
+                        }
+                        res
                     }
                     None => break,
                 };

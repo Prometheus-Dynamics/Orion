@@ -231,6 +231,44 @@ where
             self.shared.ready.notified().await;
         }
     }
+
+    /// Pops up to `max` additional already-queued items matching `pred` under a single mutex
+    /// acquisition, stopping at the first item that does not match `pred` (leaving it at the
+    /// head of the queue). Used to coalesce consecutive binary telemetry frames into one
+    /// WebSocket message.
+    #[cfg(any(feature = "server", feature = "client"))]
+    pub(crate) fn drain_matching<C>(
+        &mut self,
+        max: usize,
+        ctx: &mut C,
+        mut pred: impl FnMut(&C, &T) -> bool,
+        mut take: impl FnMut(&mut C, T),
+    ) {
+        if max == 0 {
+            return;
+        }
+        let mut inner = self.shared.lock();
+        if inner.aborted {
+            return;
+        }
+        for _ in 0..max {
+            let matches = inner.queue.front().is_some_and(|e| pred(ctx, &e.item));
+            if !matches {
+                break;
+            }
+            if let Some(entry) = inner.queue.pop_front() {
+                match &entry.key {
+                    Some(k) => {
+                        if inner.pending.get(k) == Some(&entry.seq) {
+                            inner.pending.remove(k);
+                        }
+                    }
+                    None => inner.control -= 1,
+                }
+                take(ctx, entry.item);
+            }
+        }
+    }
 }
 
 impl<K, T> Drop for Receiver<K, T>

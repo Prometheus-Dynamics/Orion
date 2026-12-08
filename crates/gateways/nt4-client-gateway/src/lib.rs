@@ -244,8 +244,9 @@ fn spawn_live(
         let mut interval = tokio::time::interval(task_period.get());
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let poll_out = task_mapped.borrow().has_outgoing();
             tokio::select! {
-                _ = interval.tick() => {
+                _ = interval.tick(), if poll_out => {
                     task_mapped.borrow_mut().turn(&mut *task_far.borrow_mut());
                 }
                 _ = task_wake.notified() => {

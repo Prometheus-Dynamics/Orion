@@ -14,7 +14,7 @@ use crate::mailbox::{self, CONTROL_CAPACITY, PushError};
 use super::clock::{ClockFilter, Sample};
 use super::subscription::{TopicEvent, TopicInfo};
 use super::{ClientConfig, ClientEvent, Command, Shared};
-use crate::codec::{Frame, encode_frame, encode_frames, for_each_frame};
+use crate::codec::{Frame, encode_frame, encode_frame_into, encode_frames, for_each_frame};
 use crate::error::{Error, Result};
 use crate::message::{
     AnnounceParams, Control, PublishParams, SetPropertiesParams, SubscribeOptions, SubscribeParams,
@@ -193,7 +193,11 @@ async fn serve(
 
     let mut next_ping = Instant::now();
     // Anything from the server proves the link; it answers every ping.
-    let mut heard = Instant::now();
+    let mut deadline = Instant::now() + config.liveness_timeout;
+    let idle = sleep_until(deadline);
+    let ping_sleep = sleep_until(next_ping);
+    tokio::pin!(idle, ping_sleep);
+    let mut batch_buf: Vec<u8> = Vec::new();
     loop {
         tokio::select! {
             incoming = read.next(MAX_MESSAGE) => {
@@ -202,7 +206,8 @@ async fn serve(
                     Ok(None) => return Outcome::Lost("closed by server".into()),
                     Err(e) => return Outcome::Lost(e.to_string()),
                 };
-                heard = Instant::now();
+                // Lazy deadline advance: avoid timer-wheel churn on every incoming frame.
+                deadline = Instant::now() + config.liveness_timeout;
                 match heard_what {
                     Heard::Text => match std::str::from_utf8(read.message()) {
                         Ok(text) => on_text(text, state, &mut link, events),
@@ -234,25 +239,66 @@ async fn serve(
             }
             command = commands.recv() => {
                 let Some(command) = command else { return Outcome::Shutdown };
-                match apply(state, command, link.clock.offset_us()) {
-                    Ok(Some(message)) => {
-                        if let Err(e) = send(&mut socket, message).await {
+                let offset = link.clock.offset_us();
+                if matches!(command, Command::Set { .. }) {
+                    // Coalesce consecutive queued `Command::Set` values into one batched
+                    // MessagePack WebSocket binary frame using `batch_buf` (zero per-value alloc).
+                    batch_buf.clear();
+                    let encode_set = |(state, batch_buf): &mut (&mut State, &mut Vec<u8>), cmd: Command| {
+                        if let Command::Set { pubuid, timestamp_us, value } = cmd
+                            && let Some(publication) = state.pubs.get_mut(&pubuid)
+                        {
+                            if let Some(off) = offset {
+                                let stamp = timestamp_us.unwrap_or_else(|| now_micros() + off);
+                                if let Err(e) = encode_frame_into(batch_buf, pubuid as i32, stamp, &value) {
+                                    let _ = events.send(ClientEvent::ProtocolWarning(e.to_string()));
+                                }
+                            }
+                            publication.last = Some(value);
+                        }
+                    };
+                    let mut ctx = (&mut *state, &mut batch_buf);
+                    encode_set(&mut ctx, command);
+                    commands.drain_matching(
+                        127,
+                        &mut ctx,
+                        |(_, buf), c| matches!(c, Command::Set { .. }) && buf.len() < 64 * 1024,
+                        encode_set,
+                    );
+                    if !batch_buf.is_empty() {
+                        if let Err(e) = socket.send_binary(&batch_buf).await {
                             return Outcome::Lost(e.to_string());
                         }
+                        if batch_buf.capacity() > 64 * 1024 {
+                            batch_buf.clear();
+                            batch_buf.shrink_to(16 * 1024);
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = events.send(ClientEvent::ProtocolWarning(e.to_string()));
+                } else {
+                    match apply(state, command, offset) {
+                        Ok(Some(message)) => {
+                            if let Err(e) = send(&mut socket, message).await {
+                                return Outcome::Lost(e.to_string());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = events.send(ClientEvent::ProtocolWarning(e.to_string()));
+                        }
                     }
                 }
             }
-            () = sleep_until(heard + config.liveness_timeout) => {
-                return Outcome::Lost(format!(
-                    "nothing from the server for {} ms",
-                    config.liveness_timeout.as_millis()
-                ));
+            () = &mut idle => {
+                if Instant::now() < deadline {
+                    idle.as_mut().reset(deadline);
+                } else {
+                    return Outcome::Lost(format!(
+                        "nothing from the server for {} ms",
+                        config.liveness_timeout.as_millis()
+                    ));
+                }
             }
-            () = sleep_until(next_ping) => {
+            () = &mut ping_sleep => {
                 let t = now_micros();
                 // A ping is `[-1, 0, int, client_time]`; the server echoes the client time back.
                 match encode_frame(-1, 0, &Value::Int(t)) {
@@ -268,6 +314,7 @@ async fn serve(
                 link.pings_sent += 1;
                 next_ping = Instant::now()
                     + if link.pings_sent < BURST_PINGS { BURST_INTERVAL } else { PING_INTERVAL };
+                ping_sleep.as_mut().reset(next_ping);
             }
         }
     }
@@ -347,10 +394,19 @@ fn apply(state: &mut State, command: Command, offset_us: Option<i64>) -> Result<
             value,
         } => match state.pubs.get_mut(&pubuid) {
             Some(publication) => {
-                let stamp = offset_us.map(|offset| timestamp_us.unwrap_or(now_micros() + offset));
-                let bytes = encode_frame(pubuid as i32, stamp.unwrap_or(0), &value)?;
+                let out = match offset_us {
+                    Some(offset) => {
+                        let stamp = timestamp_us.unwrap_or_else(|| now_micros() + offset);
+                        Some(Outbound::Binary(encode_frame(
+                            pubuid as i32,
+                            stamp,
+                            &value,
+                        )?))
+                    }
+                    None => None,
+                };
                 publication.last = Some(value);
-                stamp.map(|_| Outbound::Binary(bytes))
+                out
             }
             None => None,
         },

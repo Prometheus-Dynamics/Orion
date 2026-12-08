@@ -7,7 +7,7 @@
 //! the latest value per topic. Frames and text are shared (`Arc<[u8]>` / `Arc<str>`), so fan-out to
 //! N clients is N reference-count bumps.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -62,14 +62,20 @@ pub(super) struct Sub {
     pub options: SubscribeOptions,
 }
 
+/// Cached per-announced-topic value-interest flags on [`ClientEntry::announced`], avoiding
+/// O(subscriptions) string prefix matching on every `store_value` fanout.
+const WANTS_NON_OWNER: u8 = 1 << 0;
+const WANTS_OWNER: u8 = 1 << 1;
+
 pub(super) struct ClientEntry {
     pub name: String,
     pub tx: Outbox,
     pub subs: BTreeMap<u32, Sub>,
     /// Publisher uid -> topic name.
     pub pubs: HashMap<u32, Arc<str>>,
-    /// Topic ids this client has been sent an announce for and not an unannounce.
-    pub announced: HashSet<i32>,
+    /// Topic ids this client has been sent an announce for and not an unannounce, mapped to
+    /// cached `WANTS_*` value-interest bitflags.
+    pub announced: HashMap<i32, u8>,
 }
 
 pub(super) struct State {
@@ -190,7 +196,7 @@ impl State {
                 tx,
                 subs: BTreeMap::new(),
                 pubs: HashMap::new(),
-                announced: HashSet::new(),
+                announced: HashMap::new(),
             },
         );
         self.emit(|| ServerEvent::ClientConnected { id, name });
@@ -392,19 +398,23 @@ impl State {
                 .ok_or_else(|| Error::UnknownTopic(name.into()))?;
             (topic.id, topic.owner, flag(&topic.properties, "persistent"))
         };
-        // The recipients, in a buffer kept between values. Check before MessagePack encoding
-        // so unsubscribed topics pay zero encode CPU and zero `Arc<[u8]>` allocation.
+        // The recipients, in a buffer kept between values. Check cached per-topic interest flags
+        // before MessagePack encoding so unsubscribed topics pay zero encode CPU and zero
+        // `Arc<[u8]>` allocation, and subscribed fanout pays O(1) per client with zero string match.
         let mut targets = std::mem::take(&mut self.fanout);
         targets.clear();
-        targets.extend(
-            self.clients
-                .iter()
-                .filter(|(cid, client)| {
-                    let is_owner = matches!(owner, Owner::Client { id: o, .. } if o == **cid);
-                    client.announced.contains(&id) && wants_values(client, name, is_owner)
-                })
-                .map(|(cid, _)| *cid),
-        );
+        for (&cid, client) in &self.clients {
+            if let Some(&mask) = client.announced.get(&id) {
+                let need = if matches!(owner, Owner::Client { id: o, .. } if o == cid) {
+                    WANTS_OWNER
+                } else {
+                    WANTS_NON_OWNER
+                };
+                if mask & need != 0 {
+                    targets.push(cid);
+                }
+            }
+        }
         if !targets.is_empty() {
             let frame = encode_frame_shared(id, timestamp_us, &value)?;
             for &cid in &targets {
@@ -463,6 +473,20 @@ impl State {
         let Some(entry) = self.clients.get_mut(&client) else {
             return;
         };
+        if !sub.options.topics_only {
+            let bits = if sub.options.all {
+                WANTS_NON_OWNER | WANTS_OWNER
+            } else {
+                WANTS_NON_OWNER
+            };
+            for (&id, mask) in &mut entry.announced {
+                if let Some(name) = self.names.get(&id)
+                    && matches(&sub, name)
+                {
+                    *mask |= bits;
+                }
+            }
+        }
         entry.subs.insert(subuid, sub.clone());
         let names: Vec<String> = self
             .topics
@@ -479,6 +503,12 @@ impl State {
     pub fn unsubscribe(&mut self, client: u64, subuid: u32) {
         if let Some(entry) = self.clients.get_mut(&client) {
             entry.subs.remove(&subuid);
+            for (&id, mask) in &mut entry.announced {
+                *mask = self
+                    .names
+                    .get(&id)
+                    .map_or(0, |name| value_mask(&entry.subs, name));
+            }
         }
     }
 
@@ -492,7 +522,7 @@ impl State {
     fn announced_clients(&self, id: i32) -> Vec<u64> {
         self.clients
             .iter()
-            .filter(|(_, c)| c.announced.contains(&id))
+            .filter(|(_, c)| c.announced.contains_key(&id))
             .map(|(cid, _)| *cid)
             .collect()
     }
@@ -512,7 +542,8 @@ impl State {
         let Some(entry) = self.clients.get_mut(&client) else {
             return;
         };
-        if entry.announced.contains(&topic.id) || !entry.subs.values().any(|s| matches(s, name)) {
+        if entry.announced.contains_key(&topic.id) || !entry.subs.values().any(|s| matches(s, name))
+        {
             return;
         }
         let pubuid = match topic.owner {
@@ -526,7 +557,8 @@ impl State {
             pubuid,
             properties: topic.properties.clone(),
         });
-        entry.announced.insert(topic.id);
+        let mask = value_mask(&entry.subs, name);
+        entry.announced.insert(topic.id, mask);
         if let Ok(text) = json(&message) {
             self.queue(client, Outgoing::Text(Arc::<str>::from(text)), None);
         }
@@ -547,7 +579,7 @@ impl State {
             .clients
             .iter_mut()
             .filter_map(|(cid, entry)| {
-                entry.announced.remove(&id).then(|| {
+                entry.announced.remove(&id).map(|_| {
                     entry.tx.purge(&id);
                     *cid
                 })
@@ -569,8 +601,16 @@ impl State {
         let Some(entry) = self.clients.get(&client) else {
             return;
         };
-        let is_owner = matches!(topic.owner, Owner::Client { id, .. } if id == client);
-        if !entry.announced.contains(&topic.id) || !wants_values(entry, name, is_owner) {
+        let need = if matches!(topic.owner, Owner::Client { id, .. } if id == client) {
+            WANTS_OWNER
+        } else {
+            WANTS_NON_OWNER
+        };
+        if !entry
+            .announced
+            .get(&topic.id)
+            .is_some_and(|&mask| mask & need != 0)
+        {
             return;
         }
         let id = topic.id;
@@ -654,11 +694,19 @@ impl State {
     }
 }
 
-/// Whether a client wants value updates for `name`. The owner of a topic gets its own values back
-/// only with `all`. `topicsonly` subscriptions get announces but no values.
-fn wants_values(client: &ClientEntry, name: &str, is_owner: bool) -> bool {
-    client
-        .subs
-        .values()
-        .any(|s| !s.options.topics_only && (!is_owner || s.options.all) && matches(s, name))
+/// Computes cached `WANTS_*` value-interest bitflags for `name` across a client's subscriptions.
+/// The owner of a topic gets its own values back only with `all`; `topicsonly` subscriptions get
+/// announces but no values.
+fn value_mask(subs: &BTreeMap<u32, Sub>, name: &str) -> u8 {
+    let mut mask = 0;
+    for sub in subs.values() {
+        if !sub.options.topics_only && matches(sub, name) {
+            mask |= WANTS_NON_OWNER;
+            if sub.options.all {
+                mask |= WANTS_OWNER;
+                break;
+            }
+        }
+    }
+    mask
 }

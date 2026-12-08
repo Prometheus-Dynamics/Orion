@@ -25,6 +25,8 @@ orion-keys = { path = "../../comm/keys" }
 orion-measure = { path = "../../core/measure", features = ["alloc-counter", "sched"] }
 orion-msg-session = { path = "../../core/msg-session" }
 orion-msg-topics = { path = "../../core/msg-topics" }
+orion-nt4 = { path = "../../gateways/nt4", features = ["client", "server"] }
+orion-nt4-gateway = { path = "../../gateways/nt4-gateway" }
 orion-outbound = { path = "../../comm/outbound" }
 orion-scratch = { path = "../scratch" }
 orion-server = { path = "../../comm/server" }

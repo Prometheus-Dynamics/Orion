@@ -21,6 +21,12 @@ use orion_values::Value;
 #[must_use]
 pub fn to_nt4(ty: FieldType, payload: &[u8], nt_type: &str) -> Option<Nt> {
     let id = orion_nt4::type_id_for_name(nt_type)?;
+    to_nt4_id(ty, payload, id)
+}
+
+/// As [`to_nt4`], using a pre-resolved NT4 binary type id to avoid per-sample string matching.
+#[must_use]
+pub fn to_nt4_id(ty: FieldType, payload: &[u8], id: u8) -> Option<Nt> {
     Some(match (Value::read(ty, payload).ok()?, id) {
         (Value::Bool(value), nt::BOOLEAN) => Nt::Boolean(value),
         (Value::Int(value), nt::INT) => Nt::Int(value),
@@ -70,14 +76,19 @@ pub fn from_nt4(value: &Nt, ty: FieldType, out: &mut Vec<u8>) -> Option<()> {
         (Nt::StringArray(values), FieldType::Text) => write_string_array(values, out),
         (Nt::Raw(value), FieldType::Bytes) => out.extend_from_slice(value),
         (Nt::DoubleArray(values), FieldType::FloatArray) => {
+            out.reserve(values.len() * 8);
             values
                 .iter()
                 .for_each(|value| out.extend_from_slice(&value.to_le_bytes()));
         }
-        (Nt::FloatArray(values), FieldType::FloatArray) => values
-            .iter()
-            .for_each(|value| out.extend_from_slice(&f64::from(*value).to_le_bytes())),
+        (Nt::FloatArray(values), FieldType::FloatArray) => {
+            out.reserve(values.len() * 8);
+            values
+                .iter()
+                .for_each(|value| out.extend_from_slice(&f64::from(*value).to_le_bytes()));
+        }
         (Nt::IntArray(values), FieldType::IntArray) => {
+            out.reserve(values.len() * 8);
             values
                 .iter()
                 .for_each(|value| out.extend_from_slice(&value.to_le_bytes()));

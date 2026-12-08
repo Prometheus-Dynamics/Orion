@@ -33,8 +33,8 @@ fn with_frame<T>(
         buf.clear();
         encode_frame_into(&mut buf, id, timestamp_us, value)?;
         let out = f(&buf);
-        // A large value's scratch is not kept around.
-        if buf.capacity() > 4096 {
+        // Keep scratch warm up to 64 KiB so normal binary telemetry frames never reallocate.
+        if buf.capacity() > 64 * 1024 {
             *buf = Vec::new();
         }
         Ok(out)
@@ -67,11 +67,29 @@ pub fn encode_frame_into(
     timestamp_us: i64,
     value: &Value,
 ) -> Result<()> {
+    buf.reserve(value_encoded_bound(value) + 20);
     mp::array_len(buf, 4);
     mp::int(buf, i64::from(id));
     mp::int(buf, timestamp_us);
     mp::int(buf, i64::from(value.type_id()));
     write_value(buf, value)
+}
+
+/// Conservative upper bound on the encoded byte length of `value` so `encode_frame_into`
+/// reserves once instead of reallocating mid-array.
+fn value_encoded_bound(value: &Value) -> usize {
+    match value {
+        Value::Boolean(_) => 1,
+        Value::Float(_) => 5,
+        Value::Double(_) | Value::Int(_) => 9,
+        Value::String(v) => 5 + v.len(),
+        Value::Raw(v) => 5 + v.len(),
+        Value::BooleanArray(items) => 5 + items.len(),
+        Value::FloatArray(items) => 5 + items.len() * 5,
+        Value::DoubleArray(items) => 5 + items.len() * 9,
+        Value::IntArray(items) => 5 + items.len() * 9,
+        Value::StringArray(items) => 5 + items.iter().map(|s| 5 + s.len()).sum::<usize>(),
+    }
 }
 
 /// Encodes several messages as one batched binary frame, to save WebSocket messages.

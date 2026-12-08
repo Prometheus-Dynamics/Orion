@@ -375,7 +375,9 @@ pub async fn run(
     let mut follow = Instant::now();
     let mut told: Option<String> = None;
     let mut said = 0;
-    tokio::pin!(stop);
+    let mut armed_due = follow;
+    let due_sleep = sleep_until(armed_due);
+    tokio::pin!(stop, due_sleep);
     loop {
         if Instant::now() >= follow {
             follow = Instant::now() + FOLLOW;
@@ -399,9 +401,13 @@ pub async fn run(
             let now = Instant::now().into_std();
             due = due.min(Instant::from_std(boards.0.borrow().due(now)));
         }
+        if due != armed_due {
+            due_sleep.as_mut().reset(due);
+            armed_due = due;
+        }
         tokio::select! {
             () = &mut stop => break,
-            () = sleep_until(due) => {}
+            () = &mut due_sleep => {}
             () = named.2.wake.notified() => {
                 let asked = named.2.asked.borrow_mut().take();
                 if let Some((name, keep)) = asked {
@@ -433,7 +439,6 @@ pub async fn run(
                 }
             }
         }
-        let before = named.get();
         for send in responder.poll(Instant::now().into_std()) {
             deliver(&open, &send).await;
         }
@@ -444,17 +449,21 @@ pub async fn run(
             }
             boards.tell(&mut said);
         }
-        let now = responder.up().then(|| responder.name().to_owned());
-        tell_aliases(&named, responder.aliases(), now.as_deref());
-        if now != before {
-            match &now {
-                Some(name) if *name != wanted => {
+        let now_name = responder.up().then(|| responder.name());
+        let aliases = responder.aliases();
+        if *named.1.borrow() != aliases {
+            tell_aliases(&named, aliases, now_name);
+        }
+        let name_changed = named.0.borrow().as_deref() != now_name;
+        if name_changed {
+            match now_name {
+                Some(name) if name != wanted => {
                     warn!("mDNS: {wanted}.local is taken here; announcing as {name}.local");
                 }
                 Some(name) => info!("mDNS: announcing {name}.local"),
                 None => {}
             }
-            *named.0.borrow_mut() = now;
+            *named.0.borrow_mut() = now_name.map(str::to_owned);
         }
     }
     for send in responder.goodbye() {
@@ -469,20 +478,21 @@ async fn deliver(open: &[Open], send: &Send) {
     let bytes = send.message.write();
     // To the group: through each family's socket there is, to that family's group. To one
     // address: through the socket of its family, in the scope of this interface.
-    let to: Vec<(Option<&Socket>, SocketAddr)> = match send.to {
-        None => vec![
-            (on.v4.as_ref(), socket::group()),
-            (on.v6.as_ref(), socket::group_v6(on.index)),
+    let targets: [Option<(&Socket, SocketAddr)>; 2] = match send.to {
+        None => [
+            on.v4.as_ref().map(|s| (s, socket::group())),
+            on.v6.as_ref().map(|s| (s, socket::group_v6(on.index))),
         ],
-        Some(to @ SocketAddr::V4(_)) => vec![(on.v4.as_ref(), to)],
-        Some(to @ SocketAddr::V6(_)) => vec![(on.v6.as_ref(), socket::scoped(to, on.index))],
+        Some(to @ SocketAddr::V4(_)) => [on.v4.as_ref().map(|s| (s, to)), None],
+        Some(to @ SocketAddr::V6(_)) => [
+            on.v6.as_ref().map(|s| (s, socket::scoped(to, on.index))),
+            None,
+        ],
     };
-    for (through, to) in to {
-        if let Some(through) = through {
-            // Not sent (the interface going, a full queue): it is asked again, or announced
-            // again.
-            let _ = through.socket.send_to(&bytes, to).await;
-        }
+    for (through, to) in targets.into_iter().flatten() {
+        // Not sent (the interface going, a full queue): it is asked again, or announced
+        // again.
+        let _ = through.socket.send_to(&bytes, to).await;
     }
 }
 

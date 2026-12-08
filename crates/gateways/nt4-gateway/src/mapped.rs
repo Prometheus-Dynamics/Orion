@@ -3,6 +3,7 @@
 //! a value is set on the NT4 side, which is [`Far`].
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,8 @@ pub struct Counters {
 /// One field that goes to NT4.
 struct Out {
     entry: Entry,
+    /// Pre-resolved NT4 binary type id for `entry.nt_type`, avoiding per-sample string matching.
+    nt_type_id: Option<u8>,
     /// The topic, once it has been seen, and its epoch then.
     topic: Option<(TopicId, u64)>,
     reader: Option<Reader>,
@@ -70,8 +73,10 @@ struct Out {
 
 impl Out {
     fn new(entry: Entry) -> Self {
+        let nt_type_id = orion_nt4::type_id_for_name(&entry.nt_type);
         Self {
             entry,
+            nt_type_id,
             topic: None,
             reader: None,
             field: None,
@@ -85,6 +90,13 @@ impl Out {
 
     /// Finds the topic and, if it is not the one last read, starts reading it.
     fn attach(&mut self, topics: &Topics) {
+        if let Some((id, epoch)) = self.topic
+            && let Some(topic) = topics.get(id)
+            && topic.epoch == epoch
+            && topic.node.is_none()
+        {
+            return;
+        }
         let known = self
             .topic
             .and_then(|(id, _)| topics.get(id))
@@ -99,9 +111,6 @@ impl Out {
                 }
             },
         };
-        if self.topic == Some((topic.id, topic.epoch)) {
-            return;
-        }
         self.topic = Some((topic.id, topic.epoch));
         (self.reader, self.field) = (None, None);
         let (Some(ring), Ok(declared)) = (&topic.ring, Declare::decode(&topic.declare)) else {
@@ -150,8 +159,9 @@ impl Out {
             if head != 0 && head != self.seen {
                 self.seen = head;
                 self.seen_at = now;
-                let value = reader.latest(field).and_then(|sample| {
-                    let value = convert::to_nt4(ty, sample.payload, &self.entry.nt_type)?;
+                let value = self.nt_type_id.and_then(|nt_id| {
+                    let sample = reader.latest(field)?;
+                    let value = convert::to_nt4_id(ty, sample.payload, nt_id)?;
                     Some((value, sample.time.as_nanos()))
                 });
                 match value {
@@ -224,6 +234,8 @@ pub struct Mapped {
     topics: Rc<RefCell<Topics>>,
     out: Vec<Out>,
     accept: Vec<In>,
+    /// O(1) lookup from NT4 topic name to index in `accept`.
+    accept_by_name: HashMap<String, usize>,
     publishers: Vec<Declared>,
     payload: Vec<u8>,
     max_payload: usize,
@@ -253,6 +265,7 @@ impl Mapped {
             topics: topics.clone(),
             out: Vec::new(),
             accept: Vec::new(),
+            accept_by_name: HashMap::new(),
             publishers: Vec::new(),
             payload: Vec::new(),
             max_payload: 1024,
@@ -410,6 +423,11 @@ impl Mapped {
             publishers.push(declared);
         }
         self.out = publish.into_iter().map(Out::new).collect();
+        self.accept_by_name.clear();
+        self.accept_by_name.reserve(accept.len());
+        for (idx, item) in accept.iter().enumerate() {
+            self.accept_by_name.insert(item.entry.nt_name.clone(), idx);
+        }
         self.accept = accept;
         self.publishers = publishers;
         self.max_payload = max_payload as usize;
@@ -452,13 +470,10 @@ impl Mapped {
 
     /// Publishes here what was written to the NT4 topic `name`, if `name` is accepted.
     pub fn take(&mut self, name: &str, value: &orion_nt4::Value) {
-        let Some(accepted) = self
-            .accept
-            .iter_mut()
-            .find(|accepted| accepted.entry.nt_name == name)
-        else {
+        let Some(&idx) = self.accept_by_name.get(name) else {
             return;
         };
+        let accepted = &mut self.accept[idx];
         let fits = convert::from_nt4(value, accepted.ty, &mut self.payload).is_some()
             && self.payload.len() <= self.max_payload;
         let published = fits
