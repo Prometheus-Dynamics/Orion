@@ -541,9 +541,9 @@ impl Comm {
                     return;
                 }
                 Popped::Empty => {
-                    if frame.capacity() > 128 * 1024 {
+                    if frame.capacity() > 256 * 1024 {
                         frame.clear();
-                        frame.shrink_to(64 * 1024);
+                        frame.shrink_to(128 * 1024);
                     }
                     wake.notified().await;
                 }

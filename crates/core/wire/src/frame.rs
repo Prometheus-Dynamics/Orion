@@ -232,6 +232,17 @@ pub fn crc32c_frame(header: FrameHeader, payload: &[u8]) -> u32 {
     crc.finish()
 }
 
+/// Computes the CRC-32C trailer for a frame whose payload is split across `prefix` and `tail`
+/// without requiring them to be contiguous in memory.
+#[must_use]
+pub fn crc32c_frame_parts(header: FrameHeader, prefix: &[u8], tail: &[u8]) -> u32 {
+    let mut crc = Crc32c::new();
+    crc.update(&header.to_bytes());
+    crc.update(prefix);
+    crc.update(tail);
+    crc.finish()
+}
+
 /// Copies `src` into the start of `dst`, up to the shorter length. On `std` builds this uses
 /// `copy_from_slice` so `opt-level = "z"` still lowers to `memcpy`; on `no_std` firmware it
 /// avoids length-assertion formatting paths.

@@ -207,6 +207,12 @@ pub(crate) enum Popped {
     Closed,
 }
 
+enum Payload<'a> {
+    Slice(&'a [u8]),
+    Parts(&'a [u8], &'a [u8]),
+    Scratch,
+}
+
 /// Every session. A service reaches other sessions through this.
 #[derive(Debug)]
 pub struct Sessions {
@@ -414,10 +420,10 @@ impl Sessions {
         if delivery != Delivery::Must
             && entry.outbox.pending() + frame::FRAME_OVERHEAD > self.limits.outbox_bytes as usize
         {
-            return self.finish_send(session, kind, Some(&[]), 0, fds, delivery);
+            return self.finish_send(session, kind, Payload::Slice(&[]), 0, fds, delivery);
         }
         let payload_len = encode(frame::payload_area(&mut self.scratch))?;
-        self.finish_send(session, kind, None, payload_len, fds, delivery)
+        self.finish_send(session, kind, Payload::Scratch, payload_len, fds, delivery)
     }
 
     /// Sends a frame of `kind` whose payload is already encoded: a body passed on as it came.
@@ -433,14 +439,49 @@ impl Sessions {
         fds: impl IntoIterator<Item = OwnedFd>,
         delivery: Delivery,
     ) -> Result<(), Error> {
-        self.finish_send(session, kind, Some(payload), payload.len(), fds, delivery)
+        self.finish_send(
+            session,
+            kind,
+            Payload::Slice(payload),
+            payload.len(),
+            fds,
+            delivery,
+        )
+    }
+
+    /// Sends a frame of `kind` whose encoded body is `prefix` followed by `tail`, framing
+    /// directly into the session's outbox without an intermediate scratch copy.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sessions::send_with_fds`].
+    pub fn send_frame_parts(
+        &mut self,
+        session: SessionId,
+        kind: u8,
+        prefix: &[u8],
+        tail: &[u8],
+        fds: impl IntoIterator<Item = OwnedFd>,
+        delivery: Delivery,
+    ) -> Result<(), Error> {
+        let Some(payload_len) = prefix.len().checked_add(tail.len()) else {
+            return Err(Error::BufferTooSmall);
+        };
+        self.finish_send(
+            session,
+            kind,
+            Payload::Parts(prefix, tail),
+            payload_len,
+            fds,
+            delivery,
+        )
     }
 
     fn finish_send(
         &mut self,
         session: SessionId,
         kind: u8,
-        payload: Option<&[u8]>,
+        payload: Payload<'_>,
         payload_len: usize,
         fds: impl IntoIterator<Item = OwnedFd>,
         delivery: Delivery,
@@ -491,13 +532,19 @@ impl Sessions {
         let header = FrameHeader::new(kind, entry.out_seq);
         let was_empty = entry.outbox.is_empty();
         match payload {
-            Some(bytes) => {
+            Payload::Slice(bytes) => {
                 entry
                     .outbox
                     .push_frame(header, bytes, fds, limit)
                     .map_err(|()| Error::BufferTooSmall)?;
             }
-            None => {
+            Payload::Parts(prefix, tail) => {
+                entry
+                    .outbox
+                    .push_frame_parts(header, prefix, tail, fds, limit)
+                    .map_err(|()| Error::BufferTooSmall)?;
+            }
+            Payload::Scratch => {
                 let encoded = frame::encode_in_place(header, payload_len, &mut self.scratch)
                     .map_err(|_| Error::BufferTooSmall)?;
                 let _ = entry.outbox.push(&self.scratch[..encoded], fds, limit);

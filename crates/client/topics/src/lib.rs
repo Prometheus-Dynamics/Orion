@@ -29,7 +29,7 @@ mod shared;
 mod state;
 mod under;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -476,10 +476,13 @@ impl Topics {
             self.state.borrow_mut().drop_subscriber(index);
             return Err(error.into());
         }
+        let arrived_gen = Rc::clone(&self.state.borrow().arrived_gen);
         Ok(Subscriber {
             client: self.client.clone(),
             state: self.state.clone(),
             index,
+            arrived_gen,
+            seen_gen: u64::MAX,
             reader: None,
             backfill: None,
             held: Held::default(),
@@ -492,6 +495,8 @@ pub struct Subscriber {
     client: Client,
     state: Rc<RefCell<State>>,
     index: usize,
+    arrived_gen: Rc<Cell<u64>>,
+    seen_gen: u64,
     reader: Option<RingReader>,
     /// On the board, after a ring that was moved back for history: what to pass over first.
     backfill: Option<orion_backfill::Backfill>,
@@ -508,7 +513,13 @@ impl fmt::Debug for Subscriber {
 impl Subscriber {
     /// Takes the ring the comm core sent, if it sent one: the first, or another after the
     /// topic was declared differently.
+    #[inline]
     fn refresh(&mut self) {
+        let current = self.arrived_gen.get();
+        if current == self.seen_gen {
+            return;
+        }
+        self.seen_gen = current;
         let mut state = self.state.borrow_mut();
         let subscriber = state.subscriber_mut(self.index);
         if let Some(reader) = subscriber.arrived.take() {

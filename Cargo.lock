@@ -2073,6 +2073,7 @@ dependencies = [
  "orion-measure",
  "orion-msg-session",
  "orion-msg-topics",
+ "orion-outbound",
  "orion-server",
  "orion-tcp",
  "orion-types",

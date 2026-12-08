@@ -8,10 +8,10 @@ use orion_wire::{FrameHeader, frame};
 use crate::fd::OwnedFd;
 
 /// Post-burst capacity ceiling: once an outbox drains completely, trim any multi-frame
-/// backpressure spike above `SHRINK_ABOVE` back to `SHRINK_TO` (1× default `max_frame`) so
-/// single large frames up to 64 KiB never thrash while bursts cannot pin MiBs of RSS.
-const SHRINK_ABOVE: usize = 128 * 1024;
-const SHRINK_TO: usize = 64 * 1024;
+/// backpressure spike above `SHRINK_ABOVE` back to `SHRINK_TO` so steady 64 KiB+ frames and
+/// momentary 2-frame overlaps never thrash while bursts cannot pin MiBs of RSS.
+const SHRINK_ABOVE: usize = 256 * 1024;
+const SHRINK_TO: usize = 128 * 1024;
 
 /// Frames queued for one session, oldest first.
 #[derive(Debug, Default)]
@@ -47,6 +47,18 @@ impl Outbox {
         }
     }
 
+    /// Ensures `self.bytes` has room for `additional` bytes, rounding growth up to a small
+    /// alignment boundary (256 B for control frames, 4 KiB for streaming frames) so minor
+    /// varint/payload-size fluctuations never trigger mid-stream reallocations.
+    fn reserve_for(&mut self, additional: usize) {
+        let needed = self.bytes.len().saturating_add(additional);
+        if self.bytes.capacity() < needed {
+            let mask = if needed > 4096 { 4095 } else { 255 };
+            let rounded = needed.saturating_add(mask) & !mask;
+            self.bytes.reserve(rounded - self.bytes.len());
+        }
+    }
+
     /// Queues `frame`, unless that would put more than `limit` bytes in the outbox.
     pub(crate) fn push(
         &mut self,
@@ -58,6 +70,7 @@ impl Outbox {
             return false;
         }
         self.prepare_tail(limit);
+        self.reserve_for(frame.len());
         self.bytes.extend_from_slice(frame);
         let before = self.fds.len();
         self.fds.extend(fds);
@@ -84,9 +97,43 @@ impl Outbox {
         }
         self.prepare_tail(limit);
         let crc = frame::crc32c_frame(header, payload);
-        self.bytes.reserve(len);
+        self.reserve_for(len);
         self.bytes.extend_from_slice(&header.to_bytes());
         self.bytes.extend_from_slice(payload);
+        self.bytes.extend_from_slice(&crc.to_le_bytes());
+        let before = self.fds.len();
+        self.fds.extend(fds);
+        self.frames
+            .push_back((len as u32, (self.fds.len() - before) as u8));
+        Ok(true)
+    }
+
+    /// Encodes `header` + `prefix` + `tail` directly at the tail of `self.bytes` without an
+    /// intermediate scratch copy or zero-fill `memset`. Returns `Ok(true)` if queued, `Ok(false)`
+    /// if `limit` would be exceeded, or `Err(())` if encoding failed.
+    pub(crate) fn push_frame_parts(
+        &mut self,
+        header: FrameHeader,
+        prefix: &[u8],
+        tail: &[u8],
+        fds: impl IntoIterator<Item = OwnedFd>,
+        limit: usize,
+    ) -> Result<bool, ()> {
+        let Some(payload_len) = prefix.len().checked_add(tail.len()) else {
+            return Err(());
+        };
+        let Some(len) = payload_len.checked_add(frame::FRAME_OVERHEAD) else {
+            return Err(());
+        };
+        if self.pending() + len > limit {
+            return Ok(false);
+        }
+        self.prepare_tail(limit);
+        let crc = frame::crc32c_frame_parts(header, prefix, tail);
+        self.reserve_for(len);
+        self.bytes.extend_from_slice(&header.to_bytes());
+        self.bytes.extend_from_slice(prefix);
+        self.bytes.extend_from_slice(tail);
         self.bytes.extend_from_slice(&crc.to_le_bytes());
         let before = self.fds.len();
         self.fds.extend(fds);
@@ -187,8 +234,8 @@ mod tests {
     fn push_frame_encodes_directly_and_trims_post_burst_capacity() {
         let mut outbox = Outbox::default();
         let payload = vec![0xAB_u8; 40_000];
-        let limit = 256 * 1024;
-        for seq in 0..5_u16 {
+        let limit = 512 * 1024;
+        for seq in 0..8_u16 {
             assert_eq!(
                 outbox.push_frame(FrameHeader::new(42, seq), &payload, [], limit),
                 Ok(true)
@@ -196,7 +243,7 @@ mod tests {
         }
         assert!(outbox.bytes.capacity() > SHRINK_ABOVE);
         let (mut frame, mut fds) = (Vec::new(), Vec::new());
-        for seq in 0..5_u16 {
+        for seq in 0..8_u16 {
             assert!(outbox.pop(&mut frame, &mut fds));
             let view = frame::decode(&frame).expect("valid encoded frame");
             assert_eq!(view.kind(), 42);

@@ -1,6 +1,8 @@
 //! What the comm core has told this program about its topics.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use orion_connect::{ClientError, Cx, Handler, Incoming, OwnedFd};
 use orion_msg_topics::{
@@ -156,6 +158,9 @@ pub(crate) struct State {
     /// What this program sleeps on: one doorbell for every topic it subscribes to.
     #[cfg(target_os = "linux")]
     pub(crate) doorbell: Option<Doorbell>,
+    /// Monotonic counter bumped whenever any subscriber receives a new `arrived` ring reader,
+    /// allowing `Subscriber::refresh()` to skip `RefCell::borrow_mut` on the hot `next()`/`pending()` path.
+    pub(crate) arrived_gen: Rc<Cell<u64>>,
 }
 
 impl State {
@@ -425,6 +430,7 @@ impl State {
                         );
                     }
                     subscriber.arrived = Some(reader);
+                    self.arrived_gen.set(self.arrived_gen.get().wrapping_add(1));
                 }
             }
             self.rebuild_mirror_index();
@@ -456,6 +462,7 @@ impl State {
             let (mirror, reader) = Mirror::create(&spec)
                 .map_err(|error| from_ring("a subscriber's ring of its own", level, error))?;
             subscriber.arrived = Some(reader);
+            self.arrived_gen.set(self.arrived_gen.get().wrapping_add(1));
             subscriber.mirror = Some(mirror);
         }
         self.rebuild_mirror_index();

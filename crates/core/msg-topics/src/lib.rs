@@ -251,6 +251,29 @@ body! {
     }
 }
 
+impl Sample<'_> {
+    /// Encodes the wire prefix of a [`Sample`] (`handle`, `field`, `time`, `flags`, and the
+    /// `payload` byte-length varint) into `out` without copying the payload bytes themselves.
+    ///
+    /// Concatenating `&out[..n]` and `payload` produces the exact bytes of
+    /// `orion_wire::body::encode_fields(&Sample { .. }, ..)`.
+    ///
+    /// # Errors
+    ///
+    /// [`orion_types::Error::BufferTooSmall`] if `out` cannot hold the prefix (32 bytes is always
+    /// sufficient).
+    pub fn encode_prefix(
+        handle: u32,
+        field: u16,
+        time: SampleTime,
+        flags: SampleFlags,
+        payload_len: usize,
+        out: &mut [u8],
+    ) -> Result<usize, orion_types::Error> {
+        orion_wire::body::encode_fields(&(handle, field, time, flags, payload_len), out)
+    }
+}
+
 body! {
     /// Several samples in one frame.
     pub struct SampleBatch<'a> = kind::TOPIC_SAMPLE_BATCH {
@@ -347,5 +370,47 @@ body! {
         pub max_hold_ms: u32,
         /// Whether the subscriber is there.
         pub present: bool,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_encode_prefix_matches_encode_fields() {
+        extern crate alloc;
+        use alloc::vec;
+        for (handle, field, nanos, flags, len) in [
+            (0_u32, 0_u16, 0_u64, SampleFlags::NONE, 0_usize),
+            (1, 3, 42, SampleFlags::OTHERS_DEPEND, 1),
+            (127, 128, 1_000_000_000, SampleFlags::HISTORY, 127),
+            (u32::MAX, u16::MAX, u64::MAX, SampleFlags(7), 16_384),
+            (7, 0, 99, SampleFlags::NONE, 65_536),
+        ] {
+            let payload = vec![0x5A_u8; len];
+            let sample = Sample {
+                handle,
+                field,
+                time: SampleTime::from_nanos(nanos),
+                flags,
+                payload: Bytes(&payload),
+            };
+            let mut full = vec![0_u8; len + 64];
+            let full_len = orion_wire::body::encode_fields(&sample, &mut full).expect("full");
+            let mut prefix = [0_u8; 32];
+            let prefix_len = Sample::encode_prefix(
+                handle,
+                field,
+                SampleTime::from_nanos(nanos),
+                flags,
+                len,
+                &mut prefix,
+            )
+            .expect("prefix");
+            assert_eq!(prefix_len + len, full_len);
+            assert_eq!(&prefix[..prefix_len], &full[..prefix_len]);
+            assert_eq!(&payload[..], &full[prefix_len..full_len]);
+        }
     }
 }

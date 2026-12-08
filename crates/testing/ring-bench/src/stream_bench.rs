@@ -6,19 +6,20 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use orion_broker::{BrokerConfig, Topics};
+use orion_broker::{Broker, BrokerConfig, LocalPublisher, Topics};
 use orion_keys::{Keys, KeysConfig, SharedKeys};
 use orion_measure::{CountingAlloc, thread_counts};
-use orion_msg_topics::{Sample, SampleFlags};
+use orion_msg_topics::{FieldType, Opened, Sample, SampleFlags, Subscribe};
+use orion_outbound::{Outbound, OutboundLimits};
 use orion_server::{
-    Carrier, Comm, Connection, Delivery, FdSet, FrameRead, FrameWrite, Limits, Principal, Roles,
-    Security, mem,
+    Admits, Carrier, Comm, Connection, Delivery, FdSet, FrameRead, FrameWrite, Limits, Policy,
+    Principal, Roles, Security, mem,
 };
 use orion_tcp::{TcpCarrier, TcpOptions};
-use orion_types::{NodeName, TopicName};
+use orion_types::{NodeName, TopicName, TopicRef};
 use orion_wire::{Bytes, Decode, FrameHeader, encode_body, frame, kind};
 use orion_ws::{Heard, WsListener, WsOptions};
-use shm_ring::SampleTime;
+use shm_ring::{FieldId, SampleTime};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::system();
@@ -39,12 +40,21 @@ impl Spread {
         self.0[idx] as f64 / 1000.0
     }
 
+    fn avg_us(&self) -> f64 {
+        if self.0.is_empty() {
+            return f64::NAN;
+        }
+        let sum: u128 = self.0.iter().map(|&n| u128::from(n)).sum();
+        (sum as f64 / self.0.len() as f64) / 1000.0
+    }
+
     fn print(&self, name: &str, total_bytes: u64, elapsed: Duration, allocs: u64) {
         let mb_s = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
         let fps = self.0.len() as f64 / elapsed.as_secs_f64();
         let allocs_per_frame = allocs as f64 / self.0.len().max(1) as f64;
         println!(
-            "{name:<24} | {mb_s:7.1} MB/s | {fps:8.0} fps | P50 {:7.1} us | P90 {:7.1} us | P99 {:7.1} us | MAX {:7.1} us | allocs/f {allocs_per_frame:.2}",
+            "{name:<24} | {mb_s:7.1} MB/s | {fps:8.0} fps | AVG {:7.1} us | P50 {:7.1} us | P90 {:7.1} us | P99 {:7.1} us | MAX {:7.1} us | allocs/f {allocs_per_frame:.2}",
+            self.avg_us(),
             self.at_us(50),
             self.at_us(90),
             self.at_us(99),
@@ -403,6 +413,188 @@ async fn bench_server_fanout(frame_size: usize, frames: usize, subs: usize) {
     }
 }
 
+async fn bench_outbound_fanout(
+    name: &str,
+    frame_size: usize,
+    frames: usize,
+    fast_subs: usize,
+    slow_subs: usize,
+) {
+    let node: NodeName = "board".parse().unwrap();
+    let limits = Limits {
+        max_frame: (frame_size + 1024) as u32,
+        outbox_bytes: (frame_size * 4).max(128 * 1024) as u32,
+        ..Limits::default()
+    };
+    let comm = Comm::new(node.clone(), Security::Off, None, limits);
+    let anyone = Policy::new(Admits::ANYONE).without_grant();
+    let broker = Broker::new(
+        node,
+        BrokerConfig {
+            max_bytes: 32 << 20,
+            declare: anyone,
+            subscribe: anyone,
+            ..BrokerConfig::default()
+        },
+    );
+    let outbound = Outbound::start(
+        &comm,
+        &broker,
+        OutboundLimits {
+            max_bytes: (frame_size * 3).max(64 * 1024),
+            ..OutboundLimits::default()
+        },
+    )
+    .unwrap();
+    let topics = broker.topics();
+    comm.add_service(broker);
+    let (carrier, factory) = mem::carrier(Roles::CLIENT, frame_size * 4);
+    let srv_task = tokio::task::spawn_local({
+        let comm = comm.clone();
+        async move { comm.serve(carrier).await }
+    });
+
+    let mut publisher = LocalPublisher::declare(
+        &topics,
+        "cam.video",
+        &[("frame", FieldType::Bytes, "")],
+        8,
+        frame_size as u32,
+    )
+    .unwrap();
+
+    let hello = {
+        let mut buf = vec![0_u8; 256];
+        let body = orion_msg_session::Hello {
+            name: "sub",
+            roles: Roles::CLIENT,
+            max_frame: (frame_size + 1024) as u32,
+            revision: orion_wire::INTERFACE_REVISION,
+            level: orion_wire::INTERFACE_LEVEL,
+        };
+        let len = encode_body(&body, 1, &mut buf).unwrap();
+        buf.truncate(len);
+        buf
+    };
+    let sub_req = {
+        let mut buf = vec![0_u8; 256];
+        let body = Subscribe {
+            topic: TopicRef {
+                node: None,
+                topic: "cam.video".parse().unwrap(),
+            },
+            request: Bytes(&[]),
+            max_held: 0,
+            max_hold_ms: 0,
+            back_ms: 0,
+            count: 0,
+            after: SampleTime::ZERO,
+            after_n: 0,
+            boot: 0,
+        };
+        let len = encode_body(&body, 2, &mut buf).unwrap();
+        buf.truncate(len);
+        buf
+    };
+
+    let open_sub = || async {
+        let mut conn = factory.connect_without_descriptors(Principal::Anonymous);
+        conn.send(&hello, &[]).await.unwrap();
+        let mut buf = vec![0_u8; 4096];
+        let mut fds = FdSet::default();
+        let _ = conn.recv(&mut buf, &mut fds).await.unwrap(); // Welcome
+        conn.send(&sub_req, &[]).await.unwrap();
+        loop {
+            let n = conn.recv(&mut buf, &mut fds).await.unwrap().unwrap();
+            let view = frame::decode(&buf[..n]).unwrap();
+            if view.kind() == kind::TOPIC_OPENED {
+                let opened = Opened::decode(view.payload()).unwrap();
+                assert!(!opened.shared_memory);
+                break;
+            }
+        }
+        conn
+    };
+
+    // Put slow subscribers BEFORE fast subscribers to stress head-of-line isolation.
+    let mut slow_conns = Vec::with_capacity(slow_subs);
+    for _ in 0..slow_subs {
+        slow_conns.push(open_sub().await);
+    }
+    let mut fast_conns = Vec::with_capacity(fast_subs);
+    for _ in 0..fast_subs {
+        fast_conns.push(open_sub().await);
+    }
+
+    let delivered = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let wake_bench = std::rc::Rc::new(tokio::sync::Notify::new());
+    let mut drain_tasks = Vec::with_capacity(fast_subs);
+    for mut conn in fast_conns {
+        let delivered = std::rc::Rc::clone(&delivered);
+        let wake_bench = std::rc::Rc::clone(&wake_bench);
+        drain_tasks.push(tokio::task::spawn_local(async move {
+            let mut buf = vec![0_u8; frame_size + 4096];
+            let mut fds = FdSet::default();
+            while let Ok(Some(n)) = conn.recv(&mut buf, &mut fds).await {
+                let view = frame::decode(&buf[..n]).unwrap();
+                if view.kind() == kind::TOPIC_SAMPLE {
+                    delivered.set(delivered.get() + 1);
+                    wake_bench.notify_one();
+                }
+            }
+        }));
+    }
+
+    let payload = vec![0x7E_u8; frame_size];
+    let mut expected = 0usize;
+    let mut seq = 1_u64;
+    for _ in 0..12 {
+        publisher
+            .publish(SampleTime::from_nanos(seq), &[(FieldId(0), &payload)])
+            .unwrap();
+        seq += 1;
+        expected += fast_subs;
+        while delivered.get() < expected {
+            tokio::time::timeout(Duration::from_secs(2), wake_bench.notified())
+                .await
+                .expect("outbound warmup timed out");
+        }
+    }
+
+    let mut lats = Vec::with_capacity(frames);
+    let before = thread_counts();
+    let t0 = Instant::now();
+    for _ in 0..frames {
+        let f0 = Instant::now();
+        publisher
+            .publish(SampleTime::from_nanos(seq), &[(FieldId(0), &payload)])
+            .unwrap();
+        seq += 1;
+        expected += fast_subs;
+        while delivered.get() < expected {
+            tokio::time::timeout(Duration::from_secs(2), wake_bench.notified())
+                .await
+                .expect("outbound fanout timed out");
+        }
+        lats.push(f0.elapsed().as_nanos() as u64);
+    }
+    let elapsed = t0.elapsed();
+    let allocs = thread_counts().allocs.saturating_sub(before.allocs);
+    Spread::of(lats).print(
+        name,
+        (frame_size * frames * fast_subs) as u64,
+        elapsed,
+        allocs,
+    );
+
+    drop(slow_conns);
+    drop(outbound);
+    srv_task.abort();
+    for t in drain_tasks {
+        t.abort();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let run_all = args.is_empty();
@@ -427,6 +619,10 @@ fn main() {
             bench_wire_codec(64 * 1024, 2000);
             bench_broker_lookup(256, 50_000);
             bench_server_fanout(64 * 1024, 300, 4).await;
+        }
+        if has("--round3") {
+            bench_outbound_fanout("outbound_4sub_64k", 64 * 1024, 300, 4, 0).await;
+            bench_outbound_fanout("outbound_fast_vs_2slow", 16 * 1024, 500, 1, 2).await;
         }
     });
 }
