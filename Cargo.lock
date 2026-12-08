@@ -2068,11 +2068,15 @@ dependencies = [
 name = "orion-ring-bench"
 version = "1.0.1-dev"
 dependencies = [
+ "orion-broker",
  "orion-keys",
  "orion-measure",
+ "orion-msg-session",
+ "orion-msg-topics",
  "orion-server",
  "orion-tcp",
  "orion-types",
+ "orion-wire",
  "orion-ws",
  "shm-ring",
  "shm-ring-buffers",

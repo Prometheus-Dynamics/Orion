@@ -227,18 +227,110 @@ fn update_slice(state: u32, bytes: &[u8]) -> u32 {
     }
 }
 
-/// The CRC-32C instructions: eight bytes per instruction, then the tail byte by byte. Both use
-/// the reflected Castagnoli polynomial, the same register the software path keeps.
+/// The CRC-32C instructions: 3-way interleaved 1024-byte stripes (hiding the 3-cycle latency of
+/// `crc32q` / `crc32cx` on x86-64 and ARMv8 Cortex-A76), followed by 8-byte words and tail bytes.
+/// Both use the reflected Castagnoli polynomial, the same register the software path keeps.
 #[cfg(all(
     not(all(feature = "crc-extern", target_os = "none")),
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[allow(dead_code)]
 mod hw {
+    use super::{POLY, step_bits};
+
+    /// Bytes per stripe in the 3-way interleaved loop (3 * 1024 = 3072 bytes per combine).
+    const STRIPE: usize = 1024;
+    const STRIPES_BYTES: usize = STRIPE * 3;
+
+    /// Builds a 32x32 GF(2) operator that advances a reflected CRC-32C register by `len` zero
+    /// bytes. Computing it by repeated squaring takes O(log len) work at compile time.
+    const fn gf2_mul(mat: &[u32; 32], mut vec: u32) -> u32 {
+        let mut sum = 0_u32;
+        let mut bit = 0_usize;
+        while vec != 0 {
+            if vec & 1 != 0 {
+                sum ^= mat[bit];
+            }
+            vec >>= 1;
+            bit += 1;
+        }
+        sum
+    }
+
+    const fn gf2_square(mat: &[u32; 32]) -> [u32; 32] {
+        let mut out = [0_u32; 32];
+        let mut i = 0_usize;
+        while i < 32 {
+            out[i] = gf2_mul(mat, mat[i]);
+            i += 1;
+        }
+        out
+    }
+
+    const fn shift_matrix(mut zero_bytes: usize) -> [u32; 32] {
+        // Base operator: advance register by 1 bit (`step_bits(1 << i, 1)`).
+        let mut odd = [0_u32; 32];
+        odd[0] = POLY;
+        let mut i = 1_usize;
+        while i < 32 {
+            odd[i] = 1_u32 << (i - 1);
+            i += 1;
+        }
+        // Square 3 times -> advance by 8 bits (1 byte).
+        let mut step = gf2_square(&gf2_square(&gf2_square(&odd)));
+        // Identity matrix.
+        let mut acc = [0_u32; 32];
+        let mut j = 0_usize;
+        while j < 32 {
+            acc[j] = 1_u32 << j;
+            j += 1;
+        }
+        while zero_bytes != 0 {
+            if zero_bytes & 1 != 0 {
+                let mut next = [0_u32; 32];
+                let mut k = 0_usize;
+                while k < 32 {
+                    next[k] = gf2_mul(&step, acc[k]);
+                    k += 1;
+                }
+                acc = next;
+            }
+            step = gf2_square(&step);
+            zero_bytes >>= 1;
+        }
+        // Sanity anchor so `step_bits` stays used if needed.
+        let _ = step_bits(0, 0);
+        acc
+    }
+
+    const SHIFT_1X: [u32; 32] = shift_matrix(STRIPE);
+    const SHIFT_2X: [u32; 32] = shift_matrix(STRIPE * 2);
+
+    #[inline(always)]
+    fn combine3(c0: u32, c1: u32, c2: u32) -> u32 {
+        gf2_mul(&SHIFT_2X, c0) ^ gf2_mul(&SHIFT_1X, c1) ^ c2
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "crc")]
-    pub unsafe fn aarch64(mut state: u32, bytes: &[u8]) -> u32 {
+    pub unsafe fn aarch64(mut state: u32, mut bytes: &[u8]) -> u32 {
         use core::arch::aarch64::{__crc32cb, __crc32cd};
+        while bytes.len() >= STRIPES_BYTES {
+            let (block, rest) = bytes.split_at(STRIPES_BYTES);
+            let (s0, rem) = block.split_at(STRIPE);
+            let (s1, s2) = rem.split_at(STRIPE);
+            let (w0, _) = s0.as_chunks::<8>();
+            let (w1, _) = s1.as_chunks::<8>();
+            let (w2, _) = s2.as_chunks::<8>();
+            let (mut c0, mut c1, mut c2) = (state, 0_u32, 0_u32);
+            for i in 0..(STRIPE / 8) {
+                c0 = __crc32cd(c0, u64::from_le_bytes(w0[i]));
+                c1 = __crc32cd(c1, u64::from_le_bytes(w1[i]));
+                c2 = __crc32cd(c2, u64::from_le_bytes(w2[i]));
+            }
+            state = combine3(c0, c1, c2);
+            bytes = rest;
+        }
         let (words, tail) = bytes.as_chunks::<8>();
         for word in words {
             state = __crc32cd(state, u64::from_le_bytes(*word));
@@ -251,8 +343,24 @@ mod hw {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.2")]
-    pub unsafe fn x86_64(state: u32, bytes: &[u8]) -> u32 {
+    pub unsafe fn x86_64(mut state: u32, mut bytes: &[u8]) -> u32 {
         use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+        while bytes.len() >= STRIPES_BYTES {
+            let (block, rest) = bytes.split_at(STRIPES_BYTES);
+            let (s0, rem) = block.split_at(STRIPE);
+            let (s1, s2) = rem.split_at(STRIPE);
+            let (w0, _) = s0.as_chunks::<8>();
+            let (w1, _) = s1.as_chunks::<8>();
+            let (w2, _) = s2.as_chunks::<8>();
+            let (mut c0, mut c1, mut c2) = (u64::from(state), 0_u64, 0_u64);
+            for i in 0..(STRIPE / 8) {
+                c0 = _mm_crc32_u64(c0, u64::from_le_bytes(w0[i]));
+                c1 = _mm_crc32_u64(c1, u64::from_le_bytes(w1[i]));
+                c2 = _mm_crc32_u64(c2, u64::from_le_bytes(w2[i]));
+            }
+            state = combine3(c0 as u32, c1 as u32, c2 as u32);
+            bytes = rest;
+        }
         let mut wide = u64::from(state);
         let (words, tail) = bytes.as_chunks::<8>();
         for word in words {
@@ -349,5 +457,13 @@ mod tests {
             }
         }
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+
+        // Verify multi-stripe hardware paths (> 3072 bytes) match software at boundary lengths.
+        let large: [u8; 10_000] = core::array::from_fn(|i| ((i * 37 + 13) ^ (i >> 3)) as u8);
+        for len in [3071, 3072, 3073, 4096, 6144, 6145, 9216, 10_000] {
+            let bytes = &large[..len];
+            let want = update_software(0xFFFF_FFFF, bytes);
+            assert_eq!(update_slice(0xFFFF_FFFF, bytes), want, "len {len}");
+        }
     }
 }

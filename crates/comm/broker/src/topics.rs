@@ -1,5 +1,6 @@
 //! The table of topics.
 
+use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
@@ -177,6 +178,11 @@ pub struct Topics {
     pub(crate) config: BrokerConfig,
     slots: Vec<Option<Topic>>,
     generations: Vec<u16>,
+    /// Zero-alloc O(1) lookup for local topics (`node == None`) by topic name.
+    local_by_name: HashMap<String, TopicId>,
+    /// Zero-alloc O(1) lookup for remote topics (`node == Some(..)`) by topic name.
+    remote_by_name: HashMap<String, Vec<(NodeName, TopicId)>>,
+    live: usize,
     bytes: usize,
     pub(crate) watchers: Vec<Box<dyn TopicWatch>>,
     /// The doorbell of whatever carries samples to subscribers that were not given the
@@ -206,6 +212,9 @@ impl Topics {
             config,
             slots: Vec::new(),
             generations: Vec::new(),
+            local_by_name: HashMap::new(),
+            remote_by_name: HashMap::new(),
+            live: 0,
             bytes: 0,
             watchers: Vec::new(),
             offboard_bell: None,
@@ -255,8 +264,8 @@ impl Topics {
 
     /// How many topics there are, declared or waited for.
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.slots.iter().flatten().count()
+    pub const fn len(&self) -> usize {
+        self.live
     }
 
     /// Whether there are none.
@@ -316,9 +325,15 @@ impl Topics {
     /// The topic `name` of `node`, or of this board for `None`.
     #[must_use]
     pub fn find_on(&self, node: Option<&NodeName>, name: &TopicName) -> Option<TopicId> {
-        self.iter()
-            .find(|topic| topic.name == *name && topic.node.as_ref() == node)
-            .map(|topic| topic.id)
+        match node {
+            None => self.local_by_name.get(name.as_str()).copied(),
+            Some(node) => self
+                .remote_by_name
+                .get(name.as_str())?
+                .iter()
+                .find(|(n, _)| n == node)
+                .map(|(_, id)| *id),
+        }
     }
 
     /// Says that something here carries other nodes' topics across: a subscription to
@@ -380,6 +395,18 @@ impl Topics {
             epoch: 0,
             offboard_wake: self.offboard_wake.clone(),
         });
+        match node {
+            None => {
+                self.local_by_name.insert(name.as_str().to_owned(), id);
+            }
+            Some(node) => {
+                self.remote_by_name
+                    .entry(name.as_str().to_owned())
+                    .or_default()
+                    .push((node.clone(), id));
+            }
+        }
+        self.live += 1;
         Ok(id)
     }
 
@@ -556,6 +583,20 @@ impl Topics {
             topic.publisher.is_none() && topic.subscribers.is_empty() && !topic.internal
         });
         if unused && let Some(topic) = self.slots[id.slot()].take() {
+            match &topic.node {
+                None => {
+                    self.local_by_name.remove(topic.name.as_str());
+                }
+                Some(node) => {
+                    if let Some(list) = self.remote_by_name.get_mut(topic.name.as_str()) {
+                        list.retain(|(n, _)| n != node);
+                        if list.is_empty() {
+                            self.remote_by_name.remove(topic.name.as_str());
+                        }
+                    }
+                }
+            }
+            self.live = self.live.saturating_sub(1);
             self.bytes -= topic.bytes();
         }
     }

@@ -409,6 +409,13 @@ impl Sessions {
         if entry.gone {
             return Ok(());
         }
+        // Fast-fail before serializing if the outbox is already full for a droppable/refusable
+        // frame (still let `Delivery::Must` report exact frame size in `Dropped::OutboxFull`).
+        if delivery != Delivery::Must
+            && entry.outbox.pending() + frame::FRAME_OVERHEAD > self.limits.outbox_bytes as usize
+        {
+            return self.finish_send(session, kind, Some(&[]), 0, fds, delivery);
+        }
         let payload_len = encode(frame::payload_area(&mut self.scratch))?;
         self.finish_send(session, kind, None, payload_len, fds, delivery)
     }

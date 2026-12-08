@@ -40,7 +40,9 @@ impl Outbox {
             self.head = 0;
         } else if self.head >= limit {
             // Sent bytes are taking more room than the outbox is allowed: move the rest down.
-            self.bytes.drain(..self.head);
+            let rem = self.bytes.len() - self.head;
+            self.bytes.copy_within(self.head.., 0);
+            self.bytes.truncate(rem);
             self.head = 0;
         }
     }
@@ -65,8 +67,8 @@ impl Outbox {
     }
 
     /// Encodes `header` + `payload` directly at the tail of `self.bytes` without an intermediate
-    /// scratch copy. Returns `Ok(true)` if queued, `Ok(false)` if `limit` would be exceeded, or
-    /// `Err(())` if encoding failed.
+    /// scratch copy or zero-fill `memset`. Returns `Ok(true)` if queued, `Ok(false)` if `limit`
+    /// would be exceeded, or `Err(())` if encoding failed.
     pub(crate) fn push_frame(
         &mut self,
         header: FrameHeader,
@@ -81,17 +83,15 @@ impl Outbox {
             return Ok(false);
         }
         self.prepare_tail(limit);
-        let start = self.bytes.len();
-        self.bytes.resize(start + len, 0);
-        let Ok(encoded) = frame::encode(header, payload, &mut self.bytes[start..]) else {
-            self.bytes.truncate(start);
-            return Err(());
-        };
-        self.bytes.truncate(start + encoded);
+        let crc = frame::crc32c_frame(header, payload);
+        self.bytes.reserve(len);
+        self.bytes.extend_from_slice(&header.to_bytes());
+        self.bytes.extend_from_slice(payload);
+        self.bytes.extend_from_slice(&crc.to_le_bytes());
         let before = self.fds.len();
         self.fds.extend(fds);
         self.frames
-            .push_back((encoded as u32, (self.fds.len() - before) as u8));
+            .push_back((len as u32, (self.fds.len() - before) as u8));
         Ok(true)
     }
 

@@ -222,11 +222,32 @@ pub fn encode_in_place(
     Ok(len)
 }
 
-/// Copies `src` into the start of `dst`, up to the shorter length. Unlike `copy_from_slice` it
-/// has no length assertion, so no panic path is linked into firmware.
+/// Computes the CRC-32C trailer for a frame with `header` and `payload` without requiring them
+/// to be contiguous in memory.
+#[must_use]
+pub fn crc32c_frame(header: FrameHeader, payload: &[u8]) -> u32 {
+    let mut crc = Crc32c::new();
+    crc.update(&header.to_bytes());
+    crc.update(payload);
+    crc.finish()
+}
+
+/// Copies `src` into the start of `dst`, up to the shorter length. On `std` builds this uses
+/// `copy_from_slice` so `opt-level = "z"` still lowers to `memcpy`; on `no_std` firmware it
+/// avoids length-assertion formatting paths.
 pub(crate) fn copy_prefix(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.iter_mut().zip(src) {
-        *d = *s;
+    #[cfg(feature = "std")]
+    {
+        let n = dst.len().min(src.len());
+        if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
+            d.copy_from_slice(s);
+        }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = *s;
+        }
     }
 }
 

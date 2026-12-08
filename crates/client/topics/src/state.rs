@@ -1,5 +1,7 @@
 //! What the comm core has told this program about its topics.
 
+use std::collections::HashMap;
+
 use orion_connect::{ClientError, Cx, Handler, Incoming, OwnedFd};
 use orion_msg_topics::{
     Bell as BellMessage, Declare, Demand, Opened, Sample, SampleBatch, TopicState, TopicStatus,
@@ -140,6 +142,8 @@ pub(crate) type RestoreWatches =
 pub(crate) struct State {
     publishers: Vec<Option<PublisherState>>,
     subscribers: Vec<Option<SubscriberState>>,
+    /// O(1) mapping from broker topic handle to subscriber slot indices with active mirrors.
+    mirror_by_handle: HashMap<u32, Vec<usize>>,
     /// The `seq` of the last request answered with a `TopicState`: a watch's answer.
     pub(crate) answered: u16,
     /// The session's watches, once it has one: kept as `Any`, so that a program that never
@@ -273,6 +277,19 @@ impl State {
             subscriber.handle = None;
             subscriber.status = TopicStatus::Waiting;
         }
+        self.mirror_by_handle.clear();
+    }
+
+    fn rebuild_mirror_index(&mut self) {
+        self.mirror_by_handle.clear();
+        for (idx, subscriber) in self.subscribers.iter().enumerate() {
+            if let Some(sub) = subscriber
+                && sub.mirror.is_some()
+                && let Some(handle) = sub.handle
+            {
+                self.mirror_by_handle.entry(handle).or_default().push(idx);
+            }
+        }
     }
 
     /// Marks a subscriber as subscribed again under `seq`, waiting for its answer.
@@ -281,12 +298,14 @@ impl State {
             subscriber.seq = seq;
             subscriber.handle = None;
         }
+        self.rebuild_mirror_index();
     }
 
     /// Forgets a subscriber, and says which topic to unsubscribe from: its handle, if no other
     /// subscriber of this session has it. The comm core keeps one subscription a session.
     pub(crate) fn drop_subscriber(&mut self, index: usize) -> Option<u32> {
         let handle = self.subscribers[index].take()?.handle?;
+        self.rebuild_mirror_index();
         let held = self
             .subscribers
             .iter()
@@ -408,6 +427,7 @@ impl State {
                     subscriber.arrived = Some(reader);
                 }
             }
+            self.rebuild_mirror_index();
             return Ok(());
         }
         #[cfg(not(target_os = "linux"))]
@@ -438,6 +458,7 @@ impl State {
             subscriber.arrived = Some(reader);
             subscriber.mirror = Some(mirror);
         }
+        self.rebuild_mirror_index();
         Ok(())
     }
 
@@ -449,8 +470,11 @@ impl State {
         flags: u8,
         payload: &[u8],
     ) {
-        for subscriber in self.subscribers.iter_mut().flatten() {
-            if subscriber.handle == Some(handle)
+        let Some(indices) = self.mirror_by_handle.get(&handle) else {
+            return;
+        };
+        for &idx in indices {
+            if let Some(Some(subscriber)) = self.subscribers.get_mut(idx)
                 && let Some(mirror) = &mut subscriber.mirror
             {
                 // One that does not fit the declaration is dropped: the comm core checked it.
@@ -498,6 +522,7 @@ impl Handler for State {
                 }
                 // News of the topic is for every subscriber of it this session has: the comm
                 // core keeps one subscription a session, however often it subscribed.
+                let mut handle_changed = false;
                 for subscriber in self.subscribers.iter_mut().flatten() {
                     let this = if state.request_seq == 0 {
                         subscriber.handle == Some(state.handle)
@@ -505,9 +530,15 @@ impl Handler for State {
                         subscriber.seq == state.request_seq
                     };
                     if this {
+                        if subscriber.handle != Some(state.handle) && subscriber.mirror.is_some() {
+                            handle_changed = true;
+                        }
                         subscriber.handle = Some(state.handle);
                         subscriber.status = state.status;
                     }
+                }
+                if handle_changed {
+                    self.rebuild_mirror_index();
                 }
             }
             kind::TOPIC_BELL => {
@@ -550,14 +581,22 @@ impl Handler for State {
             }
             _ => {
                 let batch: SampleBatch<'_> = frame.body()?;
-                for sample in batch.samples.iter().flatten() {
-                    self.sample(
-                        batch.handle,
-                        sample.field,
-                        sample.time,
-                        sample.flags.0,
-                        sample.payload.0,
-                    );
+                let Some(indices) = self.mirror_by_handle.get(&batch.handle) else {
+                    return Ok(());
+                };
+                for &idx in indices {
+                    if let Some(Some(subscriber)) = self.subscribers.get_mut(idx)
+                        && let Some(mirror) = &mut subscriber.mirror
+                    {
+                        for sample in batch.samples.iter().flatten() {
+                            let _ = mirror.writer.publish(
+                                FieldId(sample.field),
+                                sample.time,
+                                Flags(sample.flags.0),
+                                sample.payload.0,
+                            );
+                        }
+                    }
                 }
             }
         }
