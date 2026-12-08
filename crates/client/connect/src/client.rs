@@ -38,6 +38,8 @@ pub trait Handler {
 pub(crate) struct Inner {
     session: RefCell<Session>,
     handlers: RefCell<Vec<Rc<RefCell<dyn Handler>>>>,
+    /// O(1) dispatch table mapping frame kind (`u8`) to the first registered handler index.
+    dispatch: RefCell<[Option<usize>; 256]>,
     refusals: RefCell<[Option<(u16, ClientError)>; REFUSALS]>,
     next_refusal: Cell<usize>,
     /// Whether [`Client::node_key`] waits for the node's answer to Identify, and the answer.
@@ -72,6 +74,7 @@ impl Client {
         Self(Rc::new(Inner {
             session: RefCell::new(session),
             handlers: RefCell::new(Vec::new()),
+            dispatch: RefCell::new([None; 256]),
             refusals: RefCell::new(std::array::from_fn(|_| None)),
             next_refusal: Cell::new(0),
             asking: Cell::new(false),
@@ -99,11 +102,20 @@ impl Client {
     /// has, it is said once, on standard error, naming the kinds.
     pub fn add(&self, handler: Rc<RefCell<dyn Handler>>) {
         let mut handlers = self.0.handlers.borrow_mut();
-        if let Some(said) = warning(&handlers, handler.borrow().kinds(), &self.0.warned) {
+        let kinds = handler.borrow().kinds();
+        if let Some(said) = warning(&handlers, kinds, &self.0.warned) {
             // Written whole, without formatting: the C library carries this too.
             let _ = std::io::Write::write_all(&mut std::io::stderr(), &said);
         }
+        let idx = handlers.len();
         handlers.push(handler);
+        let mut dispatch = self.0.dispatch.borrow_mut();
+        for &kind in kinds {
+            let slot = &mut dispatch[usize::from(kind)];
+            if slot.is_none() {
+                *slot = Some(idx);
+            }
+        }
     }
 
     /// Sends `body` and returns the sequence number it went with. Not from inside a handler,
@@ -143,6 +155,24 @@ impl Client {
         self.0.session.borrow_mut().send_frame(kind, payload, fds)
     }
 
+    /// Sends a frame of `kind` whose encoded body is `prefix` followed by `tail`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::send_frame_parts`].
+    pub fn send_frame_parts(
+        &self,
+        kind: u8,
+        prefix: &[u8],
+        tail: &[u8],
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<u16, ClientError> {
+        self.0
+            .session
+            .borrow_mut()
+            .send_frame_parts(kind, prefix, tail, fds)
+    }
+
     /// Waits up to `wait` for one frame and gives it to the part it belongs to. `true` if a
     /// frame came. A frame that is nobody's is dropped: the wire's rule for kinds this build
     /// does not know.
@@ -172,12 +202,10 @@ impl Client {
             self.0.identity.replace(Some(frame.payload().to_vec()));
             return Ok(true);
         }
-        let handlers = self.0.handlers.borrow();
-        for handler in handlers.iter() {
-            let mut handler = handler.borrow_mut();
-            if handler.kinds().contains(&frame.kind()) {
-                handler.handle(&frame, &mut cx)?;
-                break;
+        if let Some(idx) = self.0.dispatch.borrow()[usize::from(frame.kind())] {
+            let handlers = self.0.handlers.borrow();
+            if let Some(handler) = handlers.get(idx) {
+                handler.borrow_mut().handle(&frame, &mut cx)?;
             }
         }
         Ok(true)

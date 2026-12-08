@@ -18,14 +18,20 @@ path = "src/stream_bench.rs"
 
 [dependencies]
 orion-broker = { path = "../../comm/broker" }
+orion-broker-buffers = { path = "../../comm/broker-buffers" }
+orion-buffers = { path = "../../client/buffers" }
+orion-connect = { path = "../../client/connect" }
 orion-keys = { path = "../../comm/keys" }
 orion-measure = { path = "../../core/measure", features = ["alloc-counter", "sched"] }
 orion-msg-session = { path = "../../core/msg-session" }
 orion-msg-topics = { path = "../../core/msg-topics" }
 orion-outbound = { path = "../../comm/outbound" }
+orion-scratch = { path = "../scratch" }
 orion-server = { path = "../../comm/server" }
 orion-tcp = { path = "../../comm/tcp" }
+orion-topics = { path = "../../client/topics" }
 orion-types = { path = "../../core/types" }
+orion-unix = { path = "../../comm/unix" }
 orion-wire = { path = "../../core/wire" }
 orion-ws = { path = "../../comm/ws" }
 shm-ring = { workspace = true }

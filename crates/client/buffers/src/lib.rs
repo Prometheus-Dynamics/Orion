@@ -18,7 +18,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
@@ -75,6 +75,12 @@ struct SubscriberSide {
 struct State {
     publishers: Vec<PublisherSide>,
     subscribers: Vec<SubscriberSide>,
+    /// Bumped whenever a `TOPIC_BUFFER_OFFER` arrives, allowing `BufferSubscriber::next()` to
+    /// skip `RefCell::borrow_mut` + linear scan on the hot 120 Hz SHM camera path.
+    pool_gen: Rc<Cell<u64>>,
+    /// Bumped whenever a `TOPIC_HOLDS` arrives for a publisher, allowing `BufferPublisher::poll()`
+    /// to skip `RefCell::borrow_mut` + linear scan when no hold-mark changes are queued.
+    changes_gen: Rc<Cell<u64>>,
 }
 
 impl Handler for State {
@@ -101,6 +107,7 @@ impl Handler for State {
                     },
                     max_hold_ms: holds.max_hold_ms,
                 });
+                self.changes_gen.set(self.changes_gen.get().wrapping_add(1));
             } else if let Some(subscriber) = self
                 .subscribers
                 .iter_mut()
@@ -139,6 +146,7 @@ impl Handler for State {
         let view = PoolView::attach(page, fds, &buffers)
             .map_err(|error| from_ring("a buffer pool", cx.level(), error))?;
         subscriber.pool = Some(view);
+        self.pool_gen.set(self.pool_gen.get().wrapping_add(1));
         Ok(())
     }
 }
@@ -255,9 +263,12 @@ impl Buffers {
             changes: Vec::new(),
         });
         let table = HoldTable::new(pool.buffers().len() as u32);
+        let changes_gen = Rc::clone(&self.state.borrow().changes_gen);
         let mut publisher = BufferPublisher {
             client: self.client.clone(),
             state: self.state.clone(),
+            changes_gen,
+            seen_changes: u64::MAX,
             publisher,
             handle,
             offered_on: 0,
@@ -303,8 +314,11 @@ impl Buffers {
             marks: marks.clone(),
             pool: None,
         });
+        let pool_gen = Rc::clone(&self.state.borrow().pool_gen);
         Ok(BufferSubscriber {
             state: self.state.clone(),
+            pool_gen,
+            seen_pool: u64::MAX,
             subscriber,
             handle,
             marks,
@@ -317,6 +331,8 @@ impl Buffers {
 pub struct BufferPublisher {
     client: Client,
     state: Rc<RefCell<State>>,
+    changes_gen: Rc<Cell<u64>>,
+    seen_changes: u64,
     publisher: Publisher,
     handle: u32,
     /// The connection the pool was last offered on: the session's count of reconnects then.
@@ -369,6 +385,11 @@ impl BufferPublisher {
             self.handle = now;
             self.offer()?;
         }
+        let current_changes = self.changes_gen.get();
+        if current_changes == self.seen_changes {
+            return Ok(());
+        }
+        self.seen_changes = current_changes;
         let changes = {
             let mut state = self.state.borrow_mut();
             match state
@@ -522,6 +543,8 @@ impl BufferPublisher {
 /// A subscriber to one buffer topic.
 pub struct BufferSubscriber {
     state: Rc<RefCell<State>>,
+    pool_gen: Rc<Cell<u64>>,
+    seen_pool: u64,
     subscriber: Subscriber,
     handle: u32,
     marks: Arc<Marks>,
@@ -535,13 +558,20 @@ impl fmt::Debug for BufferSubscriber {
 }
 
 /// Takes in a pool the comm core has sent, if it sent one.
+#[inline]
 fn refresh(
     state: &RefCell<State>,
+    pool_gen: &Cell<u64>,
+    seen_pool: &mut u64,
     handle: &mut u32,
     marks: &Arc<Marks>,
     subscriber: &mut Subscriber,
     frames: &mut Option<BufferReader<shm_ring::ReadMap, Arc<Marks>>>,
 ) {
+    let current = pool_gen.get();
+    if frames.is_some() && current == *seen_pool {
+        return;
+    }
     let mut state = state.borrow_mut();
     let Some(side) = state
         .subscribers
@@ -558,12 +588,21 @@ fn refresh(
         *handle = now;
     }
     let Some(pool) = side.pool.take() else {
+        if frames.is_some() {
+            *seen_pool = current;
+        }
         return;
     };
     match frames {
-        Some(frames) => frames.set_pool(pool, marks.clone()),
+        Some(frames) => {
+            frames.set_pool(pool, marks.clone());
+            *seen_pool = current;
+        }
         None => match subscriber.take_reader() {
-            Some(ring) => *frames = Some(BufferReader::new(ring, FRAMES, pool, marks.clone())),
+            Some(ring) => {
+                *frames = Some(BufferReader::new(ring, FRAMES, pool, marks.clone()));
+                *seen_pool = current;
+            }
             // The pool came before the ring: keep it for when the ring does.
             None => side.pool = Some(pool),
         },
@@ -586,6 +625,8 @@ impl BufferSubscriber {
     pub fn pool(&mut self) -> Option<&PoolView> {
         refresh(
             &self.state,
+            &self.pool_gen,
+            &mut self.seen_pool,
             &mut self.handle,
             &self.marks,
             &mut self.subscriber,
@@ -608,6 +649,8 @@ impl BufferSubscriber {
     pub fn next(&mut self) -> NextBatch<'_, Arc<Marks>> {
         refresh(
             &self.state,
+            &self.pool_gen,
+            &mut self.seen_pool,
             &mut self.handle,
             &self.marks,
             &mut self.subscriber,
@@ -626,10 +669,18 @@ impl BufferSubscriber {
     ///
     /// If the connection broke.
     pub fn wait(&mut self, wait: Duration) -> Result<bool, TopicError> {
-        let (state, handle, marks, frames) =
-            (&self.state, &mut self.handle, &self.marks, &mut self.frames);
+        let (state, pool_gen, seen_pool, handle, marks, frames) = (
+            &self.state,
+            &self.pool_gen,
+            &mut self.seen_pool,
+            &mut self.handle,
+            &self.marks,
+            &mut self.frames,
+        );
         self.subscriber.wait_until(wait, |subscriber| {
-            refresh(state, handle, marks, subscriber, frames);
+            refresh(
+                state, pool_gen, seen_pool, handle, marks, subscriber, frames,
+            );
             frames.as_ref().is_some_and(|frames| frames.pending() > 0)
         })
     }

@@ -46,7 +46,12 @@ const LINK_TX_BUF: usize = LINK_FRAME + LINK_FRAME.div_ceil(254) + 3;
 /// How long a send waits for the other end to make room before the session counts as lost.
 const SEND_WAIT: Duration = Duration::from_secs(5);
 
-/// Enables TCP keepalive so a half-open network drop surfaces promptly instead of hanging.
+/// Target send/receive socket buffer size for local Unix and TCP connections.
+#[cfg(target_os = "linux")]
+const SOCK_BUF_BYTES: usize = 256 * 1024;
+
+/// Enables TCP keepalive and larger socket buffers so streaming bursts avoid stalls and
+/// half-open network drops surface promptly instead of hanging.
 fn tune_tcp(stream: &TcpStream) {
     #[cfg(target_os = "linux")]
     {
@@ -56,6 +61,8 @@ fn tune_tcp(stream: &TcpStream) {
         let _ = sockopt::set_tcp_keepintvl(stream, Duration::from_secs(1));
         let _ = sockopt::set_tcp_keepcnt(stream, 3);
         let _ = sockopt::set_tcp_user_timeout(stream, 15_000);
+        let _ = sockopt::set_socket_send_buffer_size(stream, SOCK_BUF_BYTES);
+        let _ = sockopt::set_socket_recv_buffer_size(stream, SOCK_BUF_BYTES);
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -105,6 +112,41 @@ fn write_all_vectored<W: Write + AsFd>(
         }
     }
     Ok(())
+}
+
+/// Sends `parts` (up to `shm_fdpass::MAX_PARTS`) with optional `fds` over a non-blocking Unix
+/// socket, finishing any partial write cleanly with `writev` so bursts of 64 KiB+ frames never
+/// tear down the session.
+#[cfg(target_os = "linux")]
+fn send_unix_parts(
+    stream: &UnixStream,
+    parts: &[&[u8]],
+    fds: &[AnyBorrowedFd<'_>],
+) -> Result<(), ClientError> {
+    let sent = loop {
+        match shm_fdpass::send(stream.as_fd(), parts, fds, true) {
+            Ok(()) => return Ok(()),
+            // The comm core has not read what it was sent: wait for room.
+            Err(SendError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                if !wait_for(stream.as_fd(), PollFlags::OUT, SEND_WAIT)? {
+                    return Err(ClientError::Lost);
+                }
+            }
+            Err(SendError::Io(error)) => return Err(error.into()),
+            Err(SendError::TooLarge) => return Err(ClientError::TooLarge),
+            Err(SendError::ShortWrite { sent, .. }) => break sent,
+        }
+    };
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    let header = (total as u32).to_le_bytes();
+    let mut iov = [IoSlice::new(&[]); shm_fdpass::MAX_PARTS + 1];
+    iov[0] = IoSlice::new(&header);
+    for (slot, part) in iov[1..].iter_mut().zip(parts) {
+        *slot = IoSlice::new(part);
+    }
+    let mut slices = &mut iov[..=parts.len()];
+    IoSlice::advance_slices(&mut slices, sent);
+    write_all_vectored(stream, slices)
 }
 
 /// What a read found.
@@ -210,10 +252,13 @@ pub(crate) enum Transport {
         seals: Option<(Seal, Seal)>,
         /// The key the node proved it holds, on a signed session.
         node_key: Option<[u8; 32]>,
-        /// Bytes read and not yet a whole frame (`partial[partial_at..]`).
+        /// Pre-zeroed receive buffer holding unread bytes at `partial[partial_at..partial_end]`,
+        /// avoiding per-read `resize(..., 0)` memsets on `WouldBlock` and streaming reads.
         partial: Vec<u8>,
         /// Read cursor inside `partial`, avoiding O(N^2) `drain` shifts on multi-frame bursts.
         partial_at: usize,
+        /// Write cursor inside `partial` (`partial_at <= partial_end <= partial.len()`).
+        partial_end: usize,
     },
     Link {
         io: Io,
@@ -490,8 +535,9 @@ impl Transport {
             io,
             seals,
             node_key,
-            partial: Vec::with_capacity(16 * 1024),
+            partial: vec![0_u8; 16 * 1024],
             partial_at: 0,
+            partial_end: 0,
         })
     }
 
@@ -537,6 +583,40 @@ impl Transport {
         }
     }
 
+    /// Sends a single frame gathered from up to 4 non-contiguous parts over local Unix or plain
+    /// network transports without copying into `Session::outbox`. Returns `Ok(true)` if sent
+    /// directly, or `Ok(false)` when the transport requires a contiguous buffer (signed/link).
+    pub(crate) fn send_parts_direct(
+        &mut self,
+        parts: &[&[u8]],
+        fds: &[AnyBorrowedFd<'_>],
+    ) -> Result<bool, ClientError> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Local(stream) => {
+                send_unix_parts(stream, parts, fds)?;
+                Ok(true)
+            }
+            Self::Network {
+                io, seals: None, ..
+            } => {
+                if !fds.is_empty() {
+                    return Err(ClientError::NoDescriptors);
+                }
+                let total: usize = parts.iter().map(|p| p.len()).sum();
+                let prefix = (total as u32).to_le_bytes();
+                let mut iov = [IoSlice::new(&[]); 5];
+                iov[0] = IoSlice::new(&prefix);
+                for (slot, part) in iov[1..].iter_mut().zip(parts) {
+                    *slot = IoSlice::new(part);
+                }
+                io.write_vectored(&mut iov[..=parts.len()])?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(crate) fn send(
         &mut self,
         frame: &[u8],
@@ -544,21 +624,7 @@ impl Transport {
     ) -> Result<(), ClientError> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Local(stream) => loop {
-                match shm_fdpass::send(stream.as_fd(), &[frame], fds, true) {
-                    Ok(()) => return Ok(()),
-                    // The comm core has not read what it was sent: wait for room.
-                    Err(SendError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-                        if !wait_for(stream.as_fd(), PollFlags::OUT, SEND_WAIT)? {
-                            return Err(ClientError::Lost);
-                        }
-                    }
-                    Err(SendError::Io(error)) => return Err(error.into()),
-                    Err(SendError::TooLarge) => return Err(ClientError::TooLarge),
-                    // The stream is out of step: only a new connection is any use.
-                    Err(SendError::ShortWrite { .. }) => return Err(ClientError::Lost),
-                }
-            },
+            Self::Local(stream) => send_unix_parts(stream, &[frame], fds),
             _ if !fds.is_empty() => Err(ClientError::NoDescriptors),
             Self::Network { io, seals, .. } => {
                 let prefix = (frame.len() as u32).to_le_bytes();
@@ -637,11 +703,12 @@ impl Transport {
                 seals,
                 partial,
                 partial_at,
+                partial_end,
                 ..
             } => {
                 let tag = if seals.is_some() { TAG_LEN } else { 0 };
                 loop {
-                    let unread = &partial[*partial_at..];
+                    let unread = &partial[*partial_at..*partial_end];
                     if let Some((prefix, rest)) = unread.split_first_chunk::<4>() {
                         let len = u32::from_le_bytes(*prefix) as usize;
                         if len > buf.len() {
@@ -662,41 +729,39 @@ impl Transport {
                                 return Err(ClientError::Protocol("a frame failed its check"));
                             }
                             *partial_at += 4 + body_and_tag;
-                            if *partial_at == partial.len() {
-                                partial.clear();
+                            if *partial_at == *partial_end {
                                 *partial_at = 0;
+                                *partial_end = 0;
                             }
                             return Ok(Step::Frame(len));
                         }
                     }
                     // Compact unread tail to front only before reading when we have consumed data.
                     if *partial_at > 0 {
-                        let rem = partial.len() - *partial_at;
-                        partial.copy_within(*partial_at.., 0);
-                        partial.truncate(rem);
+                        let rem = *partial_end - *partial_at;
+                        partial.copy_within(*partial_at..*partial_end, 0);
+                        *partial_end = rem;
                         *partial_at = 0;
                     }
-                    // Room for the largest frame and a bulk read, made once: after that the
-                    // buffer never grows.
+                    // Room for the largest frame and a bulk read, grown and zeroed once: after
+                    // that reads write directly into the existing slice with zero `memset`.
                     const NET_READ_CHUNK: usize = 32 * 1024;
                     let room = 4 + buf.len() + tag + NET_READ_CHUNK;
-                    if partial.capacity() < room {
-                        partial.reserve_exact(room - partial.len());
+                    if partial.len() < room {
+                        partial.resize(room, 0);
                     }
-                    let start = partial.len();
-                    let want = partial.split_first_chunk::<4>().map_or(
+                    let start = *partial_end;
+                    let want = partial[..start].split_first_chunk::<4>().map_or(
                         NET_READ_CHUNK,
                         |(prefix, rest)| {
                             let need = (u32::from_le_bytes(*prefix) as usize).saturating_add(tag);
                             need.saturating_sub(rest.len()).max(NET_READ_CHUNK)
                         },
                     );
-                    partial.resize((start + want).min(partial.capacity()), 0);
-                    let read = io.read(&mut partial[start..]);
-                    partial.truncate(start + *read.as_ref().unwrap_or(&0));
-                    match read {
+                    let end = (start + want).min(partial.len());
+                    match io.read(&mut partial[start..end]) {
                         Ok(0) => return Ok(Step::Closed),
-                        Ok(_) => {}
+                        Ok(n) => *partial_end = start + n,
                         Err(error)
                             if matches!(
                                 error.kind(),

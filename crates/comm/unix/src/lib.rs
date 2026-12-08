@@ -14,13 +14,15 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg(target_os = "linux")]
 
-use std::io;
+use std::io::{self, IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use orion_server::{Carrier, Connection, FdSet, FrameRead, FrameWrite, Principal, Roles};
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
 use shm_fdpass::{HEADER_LEN, MAX_FDS, RecvError, SendError};
 use tokio::io::Interest;
 use tokio::net::{UnixListener, UnixStream};
@@ -183,8 +185,19 @@ impl UnixConnection {
 }
 
 /// The reading half of a [`UnixConnection`].
+///
+/// Buffers coalesced trailing frames from a single `recvmsg` so bursts of small frames avoid
+/// per-frame `MSG_PEEK` + `FIONREAD` + `recvmsg` syscalls while single large frames land
+/// directly in the caller's buffer with zero extra copy. On Linux `AF_UNIX` `SOCK_STREAM`,
+/// `recvmsg` never crosses an `SCM_RIGHTS` boundary after copying bytes, so any coalesced bytes
+/// past the first frame are guaranteed descriptor-free.
 #[derive(Debug)]
-pub struct UnixRead(Rc<UnixStream>);
+pub struct UnixRead {
+    stream: Rc<UnixStream>,
+    pending: Vec<u8>,
+    at: usize,
+    end: usize,
+}
 
 /// The writing half of a [`UnixConnection`].
 #[derive(Debug)]
@@ -215,19 +228,200 @@ impl Connection for UnixConnection {
     }
 
     fn split(self) -> (UnixRead, UnixWrite) {
-        (UnixRead(self.stream.clone()), UnixWrite(self.stream))
+        (
+            UnixRead {
+                stream: self.stream.clone(),
+                pending: Vec::new(),
+                at: 0,
+                end: 0,
+            },
+            UnixWrite(self.stream),
+        )
     }
 }
 
 impl FrameRead for UnixRead {
     async fn recv(&mut self, buf: &mut [u8], fds: &mut FdSet) -> io::Result<Option<usize>> {
-        recv(&self.0, buf, fds).await
+        self.recv_buffered(buf, fds).await
     }
 }
 
 impl FrameWrite for UnixWrite {
     async fn send(&mut self, frame: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
         send(&self.0, frame, fds).await
+    }
+}
+
+/// Single non-blocking `recvmsg` with `MSG_CMSG_CLOEXEC`, collecting any `SCM_RIGHTS` fds.
+fn recvmsg_once(
+    stream: &UnixStream,
+    iov: &mut [IoSliceMut<'_>],
+    fds: &mut FdSet,
+) -> io::Result<usize> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let flags = RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC;
+    let res = stream.try_io(Interest::READABLE, || {
+        recvmsg(stream.as_fd(), iov, &mut control, flags).map_err(io::Error::from)
+    });
+    let msg = match res {
+        Ok(msg) => msg,
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut overflow = false;
+    for cmsg in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(iter) = cmsg {
+            for fd in iter {
+                if !fds.push(fd) {
+                    overflow = true;
+                }
+            }
+        }
+    }
+    if msg.flags.contains(ReturnFlags::CTRUNC) || overflow {
+        *fds = FdSet::default();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "more descriptors than allowed",
+        ));
+    }
+    Ok(msg.bytes)
+}
+
+impl UnixRead {
+    fn save_pending(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.at == self.end {
+            self.at = 0;
+            self.end = 0;
+        } else if self.at > 0 {
+            let rem = self.end - self.at;
+            self.pending.copy_within(self.at..self.end, 0);
+            self.at = 0;
+            self.end = rem;
+        }
+        let needed = self.end + bytes.len();
+        if self.pending.len() < needed {
+            let alloc = needed.next_power_of_two().max(8192);
+            self.pending.resize(alloc, 0);
+        }
+        self.pending[self.end..needed].copy_from_slice(bytes);
+        self.end = needed;
+    }
+
+    async fn read_exact_into(&self, dst: &mut [u8], fds: &mut FdSet) -> io::Result<bool> {
+        let mut got = 0;
+        while got < dst.len() {
+            self.stream.ready(Interest::READABLE).await?;
+            let mut iov = [IoSliceMut::new(&mut dst[got..])];
+            match recvmsg_once(&self.stream, &mut iov, fds) {
+                Ok(0) => return Ok(false),
+                Ok(n) => got += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
+    async fn recv_buffered(
+        &mut self,
+        buf: &mut [u8],
+        fds: &mut FdSet,
+    ) -> io::Result<Option<usize>> {
+        if !fds.is_empty() {
+            *fds = FdSet::default();
+        }
+        // Fast path 1: drain a complete frame already coalesced in `self.pending` (zero syscalls).
+        let unread = self.end - self.at;
+        if unread >= HEADER_LEN {
+            let hdr: [u8; HEADER_LEN] = self.pending[self.at..self.at + HEADER_LEN]
+                .try_into()
+                .unwrap_or([0; HEADER_LEN]);
+            let len = u32::from_le_bytes(hdr) as usize;
+            if len > buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a frame larger than the buffer",
+                ));
+            }
+            if unread >= HEADER_LEN + len {
+                let body_start = self.at + HEADER_LEN;
+                buf[..len].copy_from_slice(&self.pending[body_start..body_start + len]);
+                self.at = body_start + len;
+                if self.at == self.end {
+                    self.at = 0;
+                    self.end = 0;
+                }
+                return Ok(Some(len));
+            }
+            // Partial frame in `pending`: copy its prefix straight into `buf`, then read exact
+            // remaining bytes so we never cross into the next frame's `SCM_RIGHTS`.
+            let have = unread - HEADER_LEN;
+            buf[..have].copy_from_slice(&self.pending[self.at + HEADER_LEN..self.end]);
+            self.at = 0;
+            self.end = 0;
+            if !self.read_exact_into(&mut buf[have..len], fds).await? {
+                return Ok(closed_inside_a_frame());
+            }
+            return Ok(Some(len));
+        }
+
+        // Fast path 2: `pending` has 0..3 header bytes. Read `[hdr[unread..], buf[..]]` in ONE
+        // `recvmsg` syscall! Single frames land zero-copy in `buf`, while bursts coalesce into
+        // `pending` for zero-syscall draining on subsequent calls.
+        let mut hdr = [0_u8; HEADER_LEN];
+        let mut hdr_have = unread;
+        if hdr_have > 0 {
+            hdr[..hdr_have].copy_from_slice(&self.pending[self.at..self.end]);
+            self.at = 0;
+            self.end = 0;
+        }
+        loop {
+            self.stream.ready(Interest::READABLE).await?;
+            let got = {
+                let mut iov = [IoSliceMut::new(&mut hdr[hdr_have..]), IoSliceMut::new(buf)];
+                match recvmsg_once(&self.stream, &mut iov, fds) {
+                    Ok(0) => {
+                        return Ok(if hdr_have > 0 {
+                            closed_inside_a_frame()
+                        } else {
+                            None
+                        });
+                    }
+                    Ok(n) => n,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            let hdr_need = HEADER_LEN - hdr_have;
+            if got < hdr_need {
+                hdr_have += got;
+                continue;
+            }
+            let body_got = got - hdr_need;
+            let len = u32::from_le_bytes(hdr) as usize;
+            if len > buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a frame larger than the buffer",
+                ));
+            }
+            if body_got >= len {
+                if body_got > len {
+                    self.save_pending(&buf[len..body_got]);
+                }
+                return Ok(Some(len));
+            }
+            // Partial body: `buf[..body_got]` already holds the prefix; read exact remainder.
+            if !self.read_exact_into(&mut buf[body_got..len], fds).await? {
+                return Ok(closed_inside_a_frame());
+            }
+            return Ok(Some(len));
+        }
     }
 }
 
@@ -292,11 +486,15 @@ async fn send(stream: &UnixStream, frame: &[u8], fds: &[OwnedFd]) -> io::Result<
             "too many descriptors",
         ));
     }
-    let mut borrowed = [stream.as_fd(); MAX_FDS];
-    for (slot, fd) in borrowed.iter_mut().zip(fds) {
-        *slot = fd.as_fd();
-    }
-    let borrowed = &borrowed[..fds.len()];
+    let mut borrowed_buf = [stream.as_fd(); MAX_FDS];
+    let borrowed: &[_] = if fds.is_empty() {
+        &[]
+    } else {
+        for (slot, fd) in borrowed_buf.iter_mut().zip(fds) {
+            *slot = fd.as_fd();
+        }
+        &borrowed_buf[..fds.len()]
+    };
     let sent = loop {
         stream.writable().await?;
         let sent = stream.try_io(Interest::WRITABLE, || {
@@ -327,12 +525,13 @@ async fn send(stream: &UnixStream, frame: &[u8], fds: &[OwnedFd]) -> io::Result<
     let mut done = sent;
     while done < HEADER_LEN + frame.len() {
         stream.writable().await?;
-        let rest = if done < HEADER_LEN {
-            &header[done..]
+        let res = if done < HEADER_LEN {
+            stream.try_write_vectored(&[IoSlice::new(&header[done..]), IoSlice::new(frame)])
         } else {
-            &frame[done - HEADER_LEN..]
+            stream.try_write(&frame[done - HEADER_LEN..])
         };
-        match stream.try_write(rest) {
+        match res {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(wrote) => done += wrote,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),

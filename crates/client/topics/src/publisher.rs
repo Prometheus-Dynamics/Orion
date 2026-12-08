@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use orion_connect::{Client, ClientError};
 use orion_msg_topics::{Sample as SampleMessage, SampleFlags, TopicWithdraw};
-use orion_wire::Bytes;
+use orion_wire::kind;
 use shm_ring::{FieldId, Flags, SampleTime};
 
 use crate::TopicError;
@@ -104,14 +104,18 @@ impl Publisher {
             publisher.handle
         };
         // No ring to write: the comm core writes it for this program.
-        let sample = SampleMessage {
+        let mut prefix = [0_u8; 32];
+        let n = SampleMessage::encode_prefix(
             handle,
-            field: field.0,
+            field.0,
             time,
-            flags: SampleFlags(flags.0),
-            payload: Bytes(payload),
-        };
-        self.client.send(&sample)?;
+            SampleFlags(flags.0),
+            payload.len(),
+            &mut prefix,
+        )
+        .map_err(|_| ClientError::TooLarge)?;
+        self.client
+            .send_frame_parts(kind::TOPIC_SAMPLE, &prefix[..n], payload, &[])?;
         Ok(())
     }
 

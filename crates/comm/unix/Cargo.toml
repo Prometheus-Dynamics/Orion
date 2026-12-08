@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "net"] }
 shm-fdpass = { workspace = true }
 orion-server = { path = "../server" }
 tokio = { workspace = true, features = ["net"] }

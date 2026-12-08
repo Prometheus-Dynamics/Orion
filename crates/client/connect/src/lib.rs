@@ -498,12 +498,54 @@ impl Session {
         payload: &[u8],
         fds: &[BorrowedFd<'_>],
     ) -> Result<u16, ClientError> {
-        let seq = next_seq(&mut self.seq);
+        self.send_frame_parts(kind, &[], payload, fds)
+    }
+
+    /// Sends a frame of `kind` whose encoded body is `prefix` followed by `tail`. On local Unix
+    /// sockets and plain TCP this scatters `[header, prefix, tail, crc]` directly into the kernel
+    /// without copying `tail` into the session's scratch outbox.
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::send_with_fds`].
+    pub fn send_frame_parts(
+        &mut self,
+        kind: u8,
+        prefix: &[u8],
+        tail: &[u8],
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<u16, ClientError> {
         let limit = self.frame_limit();
+        let payload_len = prefix
+            .len()
+            .checked_add(tail.len())
+            .ok_or(ClientError::TooLarge)?;
+        let total_len = payload_len
+            .checked_add(frame::FRAME_OVERHEAD)
+            .ok_or(ClientError::TooLarge)?;
+        if total_len > limit {
+            return Err(ClientError::TooLarge);
+        }
+        let seq = next_seq(&mut self.seq);
         let header = frame::FrameHeader::new(kind, seq);
-        let len = frame::encode(header, payload, &mut self.outbox[..limit])
-            .map_err(|_| ClientError::TooLarge)?;
-        self.transport.send(&self.outbox[..len], fds)?;
+        let hdr_bytes = header.to_bytes();
+        let crc_bytes = frame::crc32c_frame_parts(header, prefix, tail).to_le_bytes();
+        let sent_direct = if prefix.is_empty() {
+            self.transport
+                .send_parts_direct(&[&hdr_bytes, tail, &crc_bytes], fds)?
+        } else {
+            self.transport
+                .send_parts_direct(&[&hdr_bytes, prefix, tail, &crc_bytes], fds)?
+        };
+        if !sent_direct {
+            let out = &mut self.outbox[..total_len];
+            out[..frame::HEADER_LEN].copy_from_slice(&hdr_bytes);
+            let mid = frame::HEADER_LEN + prefix.len();
+            out[frame::HEADER_LEN..mid].copy_from_slice(prefix);
+            out[mid..mid + tail.len()].copy_from_slice(tail);
+            out[mid + tail.len()..].copy_from_slice(&crc_bytes);
+            self.transport.send(out, fds)?;
+        }
         Ok(seq)
     }
 
