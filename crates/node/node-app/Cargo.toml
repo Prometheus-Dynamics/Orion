@@ -46,7 +46,7 @@ orion-sync = { path = "../sync" }
 orion-topics = { path = "../../client/topics" }
 orion-types = { path = "../../core/types" }
 orion-wire = { path = "../../core/wire", features = ["std"] }
-sha2 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "signal", "net"] }
 tracing.workspace = true
 
@@ -56,7 +56,7 @@ orion-ctl = { path = "../../client/ctl" }
 orion-sample-executor = { path = "../../testing/sample-executor" }
 orion-scratch = { path = "../../testing/scratch" }
 orion-stubs = { path = "../../testing/stubs" }
-sha2 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 
 # The integration tests, in one binary: one link for the crate, not one for each file

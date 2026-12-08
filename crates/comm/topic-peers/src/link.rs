@@ -95,15 +95,6 @@ async fn send<B: Body>(
     Ok(seq)
 }
 
-/// Ends a task when it goes out of scope: a link that is dropped takes its helpers along.
-struct Ending(tokio::task::JoinHandle<()>);
-
-impl Drop for Ending {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// What is asked for of one node, and the connection to it, if there is one.
 #[derive(Default)]
 struct Asking {
@@ -125,25 +116,28 @@ pub(crate) async fn run(
     // and if there is a connection, sent on it at once.
     let taking = asking.clone();
     let counting = stats.clone();
-    let _taker = Ending(tokio::task::spawn_local(async move {
-        while let Some(command) = commands.recv().await {
-            let mut asking = taking.borrow_mut();
-            let out = match command {
-                Command::Subscribe(name, id) => {
-                    asking.wanted.push((name.clone(), id));
-                    Out::Subscribe(name, id)
+    let _taker = core::mem::DropGuard::new(
+        tokio::task::spawn_local(async move {
+            while let Some(command) = commands.recv().await {
+                let mut asking = taking.borrow_mut();
+                let out = match command {
+                    Command::Subscribe(name, id) => {
+                        asking.wanted.push((name.clone(), id));
+                        Out::Subscribe(name, id)
+                    }
+                    Command::Unsubscribe(id) => {
+                        asking.wanted.retain(|(_, wanted)| *wanted != id);
+                        Out::Unsubscribe(id)
+                    }
+                };
+                counting.borrow_mut().topics = asking.wanted.len();
+                if let Some(connection) = &asking.connection {
+                    let _ = connection.send(out);
                 }
-                Command::Unsubscribe(id) => {
-                    asking.wanted.retain(|(_, wanted)| *wanted != id);
-                    Out::Unsubscribe(id)
-                }
-            };
-            counting.borrow_mut().topics = asking.wanted.len();
-            if let Some(connection) = &asking.connection {
-                let _ = connection.send(out);
             }
-        }
-    }));
+        }),
+        |h| h.abort(),
+    );
     let mut said_unknown = false;
     loop {
         let Some(reach) = shared.resolve.reach(&node) else {
@@ -273,94 +267,99 @@ async fn serve(
     let writer_clock = shared.clone();
     let notify_dead = writer_dead.clone();
     let ping_every = (heartbeat / 2).max(Duration::from_millis(50));
-    let _writer = Ending(tokio::task::spawn_local(async move {
-        let mut beat = tokio::time::interval(ping_every);
-        let mut compare = tokio::time::interval(COMPARE);
-        loop {
-            let out = tokio::select! {
-                out = writing.recv() => match out {
-                    Some(out) => out,
-                    None => return,
-                },
-                _ = beat.tick() => Out::Ping,
-                _ = compare.tick() => Out::Compare,
-            };
-            let sent = match out {
-                Out::Subscribe(name, id) => {
-                    let asked = send(
-                        &mut write,
-                        &writer_session,
-                        &Subscribe {
-                            topic: TopicRef::local(name.clone()),
-                            request: Bytes(&[]),
-                            max_held: 0,
-                            max_hold_ms: 0,
-                            back_ms: 0,
-                            count: 0,
-                            after: orion_types::SampleTime::ZERO,
-                            after_n: 0,
-                            boot: 0,
-                        },
-                    )
-                    .await;
-                    if let Ok(asked_seq) = asked {
-                        let mut session = writer_session.borrow_mut();
-                        session.mirrors.retain(|mirror| mirror.id != id);
-                        session.mirrors.push(Mirror {
-                            name,
-                            id,
-                            asked_seq,
-                            handle: None,
-                            writing: None,
-                        });
+    let _writer = core::mem::DropGuard::new(
+        tokio::task::spawn_local(async move {
+            let mut beat = tokio::time::interval(ping_every);
+            let mut compare = tokio::time::interval(COMPARE);
+            loop {
+                let out = tokio::select! {
+                    out = writing.recv() => match out {
+                        Some(out) => out,
+                        None => return,
+                    },
+                    _ = beat.tick() => Out::Ping,
+                    _ = compare.tick() => Out::Compare,
+                };
+                let sent = match out {
+                    Out::Subscribe(name, id) => {
+                        let asked = send(
+                            &mut write,
+                            &writer_session,
+                            &Subscribe {
+                                topic: TopicRef::local(name.clone()),
+                                request: Bytes(&[]),
+                                max_held: 0,
+                                max_hold_ms: 0,
+                                back_ms: 0,
+                                count: 0,
+                                after: orion_types::SampleTime::ZERO,
+                                after_n: 0,
+                                boot: 0,
+                            },
+                        )
+                        .await;
+                        if let Ok(asked_seq) = asked {
+                            let mut session = writer_session.borrow_mut();
+                            session.mirrors.retain(|mirror| mirror.id != id);
+                            session.mirrors.push(Mirror {
+                                name,
+                                id,
+                                asked_seq,
+                                handle: None,
+                                writing: None,
+                            });
+                        }
+                        asked.map(|_| ())
                     }
-                    asked.map(|_| ())
-                }
-                Out::Unsubscribe(id) => {
-                    let handle = {
-                        let mut session = writer_session.borrow_mut();
-                        let handle = session
-                            .mirrors
-                            .iter()
-                            .find(|mirror| mirror.id == id)
-                            .and_then(|mirror| mirror.handle);
-                        session.mirrors.retain(|mirror| mirror.id != id);
-                        handle
-                    };
-                    match handle {
-                        Some(handle) => send(&mut write, &writer_session, &Unsubscribe { handle })
-                            .await
-                            .map(|_| ()),
-                        None => Ok(()),
+                    Out::Unsubscribe(id) => {
+                        let handle = {
+                            let mut session = writer_session.borrow_mut();
+                            let handle = session
+                                .mirrors
+                                .iter()
+                                .find(|mirror| mirror.id == id)
+                                .and_then(|mirror| mirror.handle);
+                            session.mirrors.retain(|mirror| mirror.id != id);
+                            handle
+                        };
+                        match handle {
+                            Some(handle) => {
+                                send(&mut write, &writer_session, &Unsubscribe { handle })
+                                    .await
+                                    .map(|_| ())
+                            }
+                            None => Ok(()),
+                        }
                     }
+                    Out::Ping => send(&mut write, &writer_session, &Ping { now_ms: 0 })
+                        .await
+                        .map(|_| ()),
+                    Out::Pong(now_ms) => send(&mut write, &writer_session, &Pong { now_ms })
+                        .await
+                        .map(|_| ()),
+                    Out::Compare => {
+                        let sent_ns = (writer_clock.clock)();
+                        writer_session.borrow_mut().compared_at = sent_ns;
+                        send(
+                            &mut write,
+                            &writer_session,
+                            &TimeRequest {
+                                sent_ns,
+                                clock: CLOCK_MONOTONIC,
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                };
+                if sent.is_err() {
+                    notify_dead.notify_one();
+                    return;
                 }
-                Out::Ping => send(&mut write, &writer_session, &Ping { now_ms: 0 })
-                    .await
-                    .map(|_| ()),
-                Out::Pong(now_ms) => send(&mut write, &writer_session, &Pong { now_ms })
-                    .await
-                    .map(|_| ()),
-                Out::Compare => {
-                    let sent_ns = (writer_clock.clock)();
-                    writer_session.borrow_mut().compared_at = sent_ns;
-                    send(
-                        &mut write,
-                        &writer_session,
-                        &TimeRequest {
-                            sent_ns,
-                            clock: CLOCK_MONOTONIC,
-                        },
-                    )
-                    .await
-                    .map(|_| ())
-                }
-            };
-            if sent.is_err() {
-                notify_dead.notify_one();
-                return;
             }
-        }
-    }));
+        }),
+        |h| h.abort(),
+    );
 
     carry(
         shared,

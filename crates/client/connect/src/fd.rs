@@ -6,16 +6,15 @@ pub use std::os::fd::{BorrowedFd, OwnedFd};
 
 #[cfg(not(unix))]
 mod none {
-    use std::convert::Infallible;
     use std::marker::PhantomData;
 
     /// A descriptor lent with a frame. There is none on this system.
     #[derive(Clone, Copy, Debug)]
-    pub struct BorrowedFd<'a>(Infallible, PhantomData<&'a ()>);
+    pub struct BorrowedFd<'a>(!, PhantomData<&'a ()>);
 
     /// A descriptor that came with a frame. There is none on this system.
     #[derive(Debug)]
-    pub struct OwnedFd(Infallible);
+    pub struct OwnedFd(!);
 }
 
 #[cfg(not(unix))]

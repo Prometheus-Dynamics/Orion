@@ -14,9 +14,10 @@ test = false
 [features]
 default = ["https"]
 # Fetching over TLS. This is the one place in Orion that uses rustls.
-https = ["ureq/rustls"]
+https = ["ureq/rustls-no-provider", "ureq/rustls-webpki-roots", "dep:rustls"]
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"], optional = true }
 tracing.workspace = true
 ureq = { version = "3", default-features = false }
 

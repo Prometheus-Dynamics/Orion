@@ -192,13 +192,25 @@ fn run(fetch: &Fetch, reporter: &Sender<Report>) -> Report {
             transfer: fetch.transfer,
         };
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT))
         .timeout_recv_body(Some(SILENCE))
         // A status that is not 2xx is an answer to read, not an error to unwrap.
-        .http_status_as_error(false)
-        .build()
-        .into();
+        .http_status_as_error(false);
+    #[cfg(feature = "https")]
+    {
+        // Share the `ring` crypto library Orion already links for SSH rather than pulling in
+        // `aws-lc-sys` + cmake on top of it (keeps one crypto stack and cross-builds lean).
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        builder = builder.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(std::sync::Arc::new(provider))
+                .build(),
+        );
+    }
+    let agent: ureq::Agent = builder.build().into();
     let mut request = agent.get(&fetch.url);
     if received != 0 {
         request = request.header("Range", format!("bytes={received}-"));

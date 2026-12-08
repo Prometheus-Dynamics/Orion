@@ -24,15 +24,11 @@ pub(crate) struct Running {
     input: mpsc::Sender<Input>,
     /// The terminal, for changing its size.
     window: Option<OwnedFd>,
-    stop: Option<oneshot::Sender<()>>,
+    _stop: core::mem::DropGuard<oneshot::Sender<()>, fn(oneshot::Sender<()>)>,
 }
 
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-    }
+fn send_stop(stop: oneshot::Sender<()>) {
+    let _ = stop.send(());
 }
 
 impl Running {
@@ -163,6 +159,6 @@ pub(crate) fn carry(
     Ok(Running {
         input,
         window,
-        stop: Some(stop),
+        _stop: core::mem::DropGuard::new(stop, send_stop),
     })
 }

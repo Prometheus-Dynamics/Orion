@@ -19,7 +19,7 @@ orion-net-handshake = { path = "../../core/net-handshake" }
 orion-server = { path = "../server" }
 orion-supervise = { path = "../../core/supervise" }
 rustix = { version = "1", default-features = false, features = ["std", "net"] }
-sha2 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 socket2 = "0.6"
 tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt"] }
 tracing.workspace = true

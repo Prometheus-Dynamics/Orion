@@ -6,10 +6,8 @@
 //! monotonic version floor **after** SHA-256 verification and **before** activating the trial
 //! slot (and optionally again at boot via [`crate::boot_checked`]).
 //!
-//! Leaving the guard at its default [`NoGuard`] (`type Error = Infallible`) compiles to zero
+//! Leaving the guard at its default [`NoGuard`] (`type Error = !`) compiles to zero
 //! extra flash and RAM bytes on unguarded firmware binaries.
-
-use core::convert::Infallible;
 
 use orion_wire::crc32c;
 
@@ -279,7 +277,7 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 
 /// Fail-closed policy validating an incoming or stored firmware image before activation.
 pub trait ImageGuard {
-    /// Rejection error type. Default [`NoGuard`] uses [`Infallible`] so unguarded builds
+    /// Rejection error type. Default [`NoGuard`] uses `!` so unguarded builds
     /// eliminate all guard branches in MIR with 0 B flash/RAM overhead.
     type Error: Into<GuardRefused>;
 
@@ -310,22 +308,22 @@ pub trait ImageGuard {
     ) -> Result<(), Self::Error>;
 }
 
-/// Default zero-sized no-op guard (`type Error = Infallible`).
+/// Default zero-sized no-op guard (`type Error = !`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoGuard;
 
-impl From<Infallible> for GuardRefused {
-    fn from(never: Infallible) -> Self {
+impl From<!> for GuardRefused {
+    fn from(never: !) -> Self {
         match never {}
     }
 }
 
 impl ImageGuard for NoGuard {
-    type Error = Infallible;
+    type Error = !;
     const ENABLED: bool = false;
 
     #[inline(always)]
-    fn check_begin(&self, _size: u64) -> Result<(), Infallible> {
+    fn check_begin(&self, _size: u64) -> Result<(), !> {
         Ok(())
     }
 
@@ -335,7 +333,7 @@ impl ImageGuard for NoGuard {
         _flash: &F,
         _slot: u8,
         _size: u32,
-    ) -> Result<(), Infallible> {
+    ) -> Result<(), !> {
         Ok(())
     }
 }

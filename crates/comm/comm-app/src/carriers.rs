@@ -3,10 +3,23 @@
 use orion_unix::UnixCarrier;
 use tokio::task::JoinHandle;
 
+type TaskList = Vec<JoinHandle<()>>;
+
 /// Tasks that end when this is dropped: a comm core that stops, or one whose start failed
 /// part way, leaves nothing serving behind it.
-#[derive(Default)]
-pub(crate) struct Tasks(Vec<JoinHandle<()>>);
+pub(crate) struct Tasks(core::mem::DropGuard<TaskList, fn(TaskList)>);
+
+fn abort_tasks(tasks: TaskList) {
+    for task in tasks {
+        task.abort();
+    }
+}
+
+impl Default for Tasks {
+    fn default() -> Self {
+        Self(core::mem::DropGuard::new(Vec::new(), abort_tasks))
+    }
+}
 
 impl std::ops::Deref for Tasks {
     type Target = Vec<JoinHandle<()>>;
@@ -19,14 +32,6 @@ impl std::ops::Deref for Tasks {
 impl std::ops::DerefMut for Tasks {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
-    }
-}
-
-impl Drop for Tasks {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
     }
 }
 

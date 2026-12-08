@@ -27,7 +27,7 @@ orion-types = { path = "../../core/types" }
 postcard = { workspace = true, features = ["alloc"], optional = true }
 serde = { workspace = true, features = ["alloc", "derive"], optional = true }
 shm-fdpass = { workspace = true, optional = true }
-russh = { version = "=0.65.1", default-features = false, features = ["ring"] }
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "kex-mlkem", "cipher-aes-gcm"] }
 rustix = { version = "1", default-features = false, features = ["std", "pty", "process", "thread", "termios", "fs", "stdio", "event", "net", "pipe", "rand", "system"] }
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros", "process", "fs"] }
 tracing.workspace = true

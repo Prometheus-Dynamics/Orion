@@ -20,10 +20,10 @@ shm-ring-buffers = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", 
 shm-ring-holds = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "320433ce8b002c780aede949fd2c3c440158d950" }
 shm-fdpass = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "320433ce8b002c780aede949fd2c3c440158d950" }
 libc = "0.2"
-postcard = { version = "1.1.3", default-features = false }
+postcard = { version = "1.2.0", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 thiserror = { version = "2.0.21", default-features = false }
-tokio = { version = "1.53.2", default-features = false }
+tokio = { version = "1.54.1", default-features = false }
 tracing = "0.1.44"
 
 # Crates that may use `unsafe` (see AGENTS.md) carry their own lint table.

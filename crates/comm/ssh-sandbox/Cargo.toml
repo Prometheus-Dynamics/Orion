@@ -24,7 +24,7 @@ shm-fdpass = { workspace = true }
 orion-keys = { path = "../keys" }
 orion-ssh = { path = "../ssh" }
 postcard = { workspace = true, features = ["alloc"] }
-russh = { version = "=0.65.1", default-features = false, features = ["ring"] }
+russh = { version = "=0.66.1", default-features = false, features = ["ring"] }
 rustix = { version = "1", default-features = false, features = ["std", "process", "thread", "stdio", "net"] }
 serde = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }

@@ -27,9 +27,7 @@
 //! numbering starts again at 0. [`Sealer`] rotates by itself every [`ROTATE_RECORDS`] records;
 //! callers rotate on time as well ([`ROTATE_AFTER_SECS`]).
 
-use chacha20poly1305::{
-    AeadInPlace, ChaCha20Poly1305, KeyInit as _, Nonce, Tag, aead::generic_array::GenericArray,
-};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag, aead::AeadInOut};
 use hmac::{Hmac, KeyInit, Mac};
 use orion_keys::Identity;
 use sha2::{Digest, Sha256};
@@ -444,7 +442,7 @@ fn next_key(key: &[u8; KEY]) -> [u8; KEY] {
 fn nonce(counter: u64) -> Nonce {
     let mut nonce = [0u8; 12];
     nonce[..8].copy_from_slice(&counter.to_le_bytes());
-    *Nonce::from_slice(&nonce)
+    Nonce::from(nonce)
 }
 
 /// Seals one direction's records.
@@ -463,7 +461,7 @@ impl Drop for Sealer {
 impl Sealer {
     fn new(key: [u8; KEY]) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(GenericArray::from_slice(&key)),
+            cipher: ChaCha20Poly1305::new(&key.into()),
             key,
             counter: 0,
         }
@@ -483,7 +481,7 @@ impl Sealer {
         out.extend_from_slice(payload);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(&nonce(self.counter), &aad, &mut out[start..])
+            .encrypt_inout_detached(&nonce(self.counter), &aad, (&mut out[start..]).into())
             .unwrap_or_else(|_| unreachable!("a record is far below ChaCha20's limit"));
         out.extend_from_slice(&tag);
         self.counter += 1;
@@ -527,7 +525,7 @@ impl Drop for Opener {
 impl Opener {
     fn new(key: [u8; KEY]) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(GenericArray::from_slice(&key)),
+            cipher: ChaCha20Poly1305::new(&key.into()),
             key,
             counter: 0,
         }
@@ -588,8 +586,9 @@ impl Opener {
             }
             let aad = [rest[0], rest[1]];
             let (text, tag) = rest[2..2 + len].split_at_mut(len - TAG);
+            let tag = Tag::try_from(&*tag).map_err(|_| ChannelError::BadRecord)?;
             self.cipher
-                .decrypt_in_place_detached(&nonce(self.counter), &aad, text, Tag::from_slice(tag))
+                .decrypt_inout_detached(&nonce(self.counter), &aad, text.into(), &tag)
                 .map_err(|_| ChannelError::BadRecord)?;
             self.counter += 1;
             at += 2 + len;

@@ -25,8 +25,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, UNIX_EPOCH};
 
 use russh_sftp::protocol::{
-    Attrs, Data, File as Entry, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
-    StatusCode, Version,
+    Attrs, Data, File as Entry, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle,
+    Status, StatusCode, Version,
 };
 use russh_sftp::server::StatusReply;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -52,7 +52,7 @@ enum Open {
 /// One client's sftp session.
 #[derive(Default)]
 pub struct Sftp {
-    open: HashMap<String, Open>,
+    open: HashMap<u64, Open>,
     next: u64,
 }
 
@@ -160,19 +160,23 @@ fn two_strings(data: &[u8]) -> Option<(String, String)> {
     Some((first, second))
 }
 
+fn decode_handle(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
 impl Sftp {
-    fn hold(&mut self, open: Open) -> Result<String, StatusReply> {
+    fn hold(&mut self, open: Open) -> Result<SftpHandle, StatusReply> {
         if self.open.len() >= MAX_OPEN {
             return Err(StatusCode::Failure.with_message("too many files open"));
         }
         self.next += 1;
-        let handle = self.next.to_string();
-        self.open.insert(handle.clone(), open);
-        Ok(handle)
+        let id = self.next;
+        self.open.insert(id, open);
+        Ok(SftpHandle::from(id.to_le_bytes().as_slice()))
     }
 
-    fn file(&self, handle: &str) -> Result<&File, StatusReply> {
-        match self.open.get(handle) {
+    fn file(&self, handle: &[u8]) -> Result<&File, StatusReply> {
+        match decode_handle(handle).and_then(|id| self.open.get(&id)) {
             Some(Open::File(file)) => Ok(file),
             _ => Err(StatusCode::Failure.with_message("not an open file")),
         }
@@ -236,8 +240,8 @@ impl russh_sftp::server::Handler for Sftp {
         })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        match self.open.remove(&handle) {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        match decode_handle(handle.as_bytes()).and_then(|key| self.open.remove(&key)) {
             Some(_) => Ok(ok(id)),
             None => Err(StatusCode::Failure.with_message("not open")),
         }
@@ -246,11 +250,11 @@ impl russh_sftp::server::Handler for Sftp {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let file = self.file(&handle)?;
+        let file = self.file(handle.as_bytes())?;
         let mut data = vec![0_u8; len.min(MAX_READ) as usize];
         let count = file
             .read_at(&mut data, offset)
@@ -265,11 +269,11 @@ impl russh_sftp::server::Handler for Sftp {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
-        self.file(&handle)?
+        self.file(handle.as_bytes())?
             .write_all_at(&data, offset)
             .map_err(|error| refusal(&error))?;
         Ok(ok(id))
@@ -291,9 +295,9 @@ impl russh_sftp::server::Handler for Sftp {
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         let metadata = self
-            .file(&handle)?
+            .file(handle.as_bytes())?
             .metadata()
             .map_err(|error| refusal(&error))?;
         Ok(Attrs {
@@ -315,10 +319,10 @@ impl russh_sftp::server::Handler for Sftp {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
-        set(None, Some(self.file(&handle)?), &attrs).map_err(|error| refusal(&error))?;
+        set(None, Some(self.file(handle.as_bytes())?), &attrs).map_err(|error| refusal(&error))?;
         Ok(ok(id))
     }
 
@@ -345,8 +349,10 @@ impl russh_sftp::server::Handler for Sftp {
         })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
-        let Some(Open::Dir(entries)) = self.open.get_mut(&handle) else {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let Some(Open::Dir(entries)) =
+            decode_handle(handle.as_bytes()).and_then(|key| self.open.get_mut(&key))
+        else {
             return Err(StatusCode::Failure.with_message("not an open directory"));
         };
         let files: Vec<Entry> = entries.take(NAMES_AT_ONCE).collect();
@@ -454,10 +460,7 @@ impl russh_sftp::server::Handler for Sftp {
                     .and_then(|length| length.try_into().ok())
                     .map(u32::from_be_bytes)
                     .ok_or_else(malformed)? as usize;
-                let handle = data
-                    .get(4..4 + length)
-                    .and_then(|handle| std::str::from_utf8(handle).ok())
-                    .ok_or_else(malformed)?;
+                let handle = data.get(4..4 + length).ok_or_else(malformed)?;
                 self.file(handle)?
                     .sync_all()
                     .map_err(|error| refusal(&error))?;

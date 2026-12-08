@@ -200,15 +200,6 @@ fn memory_paths() {
     println!();
 }
 
-/// Sets a flag when dropped, so the other thread stops even if this one panics.
-struct Stop<'a>(&'a AtomicBool);
-
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 /// Waits until the subscriber has taken all `sent` samples and is asleep on its doorbell again.
 /// `false` if it doesn't get there, which would be a lost wake-up.
 fn until_asleep(bell: &Bell, taken: &AtomicU64, sent: u64) -> bool {
@@ -266,7 +257,7 @@ fn value_wake(options: &Options) {
             subscriber_cpu.store(thread_cpu_ns() - started, Ordering::Release);
             latency
         });
-        let stop = Stop(&done);
+        let stop = core::mem::DropGuard::new(&done, |d| d.store(true, Ordering::Release));
         pin_current_thread(options.cpus.0);
         let mut cost = Vec::with_capacity(samples as usize);
         let (mut cpu, mut stalls) = (0, 0_u64);
@@ -380,7 +371,7 @@ fn frames(options: &Options) {
             subscriber_cpu.store(thread_cpu_ns() - started, Ordering::Release);
             latency
         });
-        let stop = Stop(&done);
+        let stop = core::mem::DropGuard::new(&done, |d| d.store(true, Ordering::Release));
         pin_current_thread(options.cpus.0);
         let mut cost = Vec::with_capacity(frames as usize);
         let (mut cpu, mut dropped, mut rings) = (0, 0_u64, 0_u64);

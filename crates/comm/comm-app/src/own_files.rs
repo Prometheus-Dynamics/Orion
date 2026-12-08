@@ -268,9 +268,10 @@ fn sessions_text(sessions: &Sessions) -> String {
         } else {
             &info.name
         };
+        let mut quiet_buf = core::fmt::NumBuffer::new();
         let quiet = info
             .quiet_since
-            .map_or_else(|| "-".to_owned(), |since| since.to_string());
+            .map_or("-", |since| since.format_into(&mut quiet_buf));
         let _ = writeln!(
             text,
             "{} {} {} {:#06x} {} {} {quiet}",

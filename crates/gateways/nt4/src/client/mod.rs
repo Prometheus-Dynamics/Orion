@@ -158,13 +158,10 @@ impl Shared {
 
 /// Aborts the background connection task once the client and every handle have been dropped, so
 /// an in-flight TCP connect to an unreachable server stops immediately.
-#[derive(Debug)]
-struct AbortOnDrop(tokio::task::AbortHandle);
+type AbortOnDrop = core::mem::DropGuard<tokio::task::AbortHandle, fn(tokio::task::AbortHandle)>;
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+fn abort_task(handle: tokio::task::AbortHandle) {
+    handle.abort();
 }
 
 /// A running client. Owns the connection-event stream; use [`ClientHandle`] for commands.
@@ -185,7 +182,7 @@ impl Client {
             handle: ClientHandle {
                 tx: cmd_tx,
                 shared,
-                _task: Arc::new(AbortOnDrop(task.abort_handle())),
+                _task: Arc::new(core::mem::DropGuard::new(task.abort_handle(), abort_task)),
             },
             events: event_rx,
         }

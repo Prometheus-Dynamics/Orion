@@ -4,8 +4,8 @@ description = "Session bodies: hello, roles, refusal."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-# +esp toolchain (rustc 1.97) compatibility for bare-metal no_std targets.
-rust-version = "1.97"
+# +esp toolchain (rustc 1.100) compatibility for bare-metal no_std targets.
+rust-version = "1.100"
 repository.workspace = true
 
 [package.metadata.orion]

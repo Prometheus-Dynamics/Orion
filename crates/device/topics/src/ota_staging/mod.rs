@@ -471,7 +471,7 @@ impl<const NODES: usize> FleetOtaStagingCoordinator<NODES> {
                     slot.pending_retransmit_mask = 0;
                     continue;
                 }
-                slot.pending_retransmit_mask &= !(1u64 << bit);
+                slot.pending_retransmit_mask &= !slot.pending_retransmit_mask.isolate_lowest_one();
                 let chunk_idx = slot.first_missing_chunk.saturating_add(bit as u16);
                 if chunk_idx < manifest.total_chunks {
                     slot.selective_retransmits = slot.selective_retransmits.saturating_add(1);

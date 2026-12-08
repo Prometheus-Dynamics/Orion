@@ -54,7 +54,8 @@ fn trust(keys: &SharedKeys, secured: bool, txt: &[Vec<u8>]) -> &'static str {
     else {
         return "unreadable";
     };
-    if value(txt, "wv") != Some(orion_wire::PROTOCOL_VERSION.to_string().as_str()) {
+    let mut ver = core::fmt::NumBuffer::new();
+    if value(txt, "wv") != Some(orion_wire::PROTOCOL_VERSION.format_into(&mut ver)) {
         return "incompatible";
     }
     if !secured {

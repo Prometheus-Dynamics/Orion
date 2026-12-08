@@ -42,10 +42,7 @@ async fn the_client_drops_a_server_that_goes_silent() {
     config.liveness_timeout = Duration::from_millis(300);
     config.reconnect_min = Duration::from_millis(50);
     let mut client = Client::start(config);
-    assert!(matches!(
-        next_event(&mut client).await,
-        ClientEvent::Connected
-    ));
+    std::assert_matches!(next_event(&mut client).await, ClientEvent::Connected);
     let connected = Instant::now();
     let reason = loop {
         if let ClientEvent::Disconnected { reason } = next_event(&mut client).await {
@@ -60,10 +57,7 @@ async fn the_client_drops_a_server_that_goes_silent() {
         connected.elapsed()
     );
     // It reconnects on its own.
-    assert!(matches!(
-        next_event(&mut client).await,
-        ClientEvent::Connected
-    ));
+    std::assert_matches!(next_event(&mut client).await, ClientEvent::Connected);
     assert!(parked.recv().await.is_some());
 }
 
@@ -112,10 +106,7 @@ async fn a_client_that_answers_stays_connected() {
     config.port = server.local_addr().port();
     config.liveness_timeout = Duration::from_secs(1);
     let mut client = Client::start(config);
-    assert!(matches!(
-        next_event(&mut client).await,
-        ClientEvent::Connected
-    ));
+    std::assert_matches!(next_event(&mut client).await, ClientEvent::Connected);
     wait_for_clients(&server, 1).await;
     // Several timeouts' worth of an idle connection: both sides keep hearing each other.
     let quiet = timeout(Duration::from_secs(3), async {

@@ -4,8 +4,8 @@ description = "New firmware for a microcontroller through the file kinds: two sl
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-# +esp toolchain (rustc 1.97) compatibility for bare-metal no_std targets.
-rust-version = "1.97"
+# +esp toolchain (rustc 1.100) compatibility for bare-metal no_std targets.
+rust-version = "1.100"
 repository.workspace = true
 publish = false
 
@@ -21,7 +21,7 @@ orion-device-host = { path = "../../testing/device-host" }
 orion-measure = { path = "../../core/measure", features = ["alloc-counter"] }
 orion-msg-files = { path = "../../core/msg-files" }
 orion-msg-session = { path = "../../core/msg-session" }
-sha2 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 
 [lints]
 workspace = true

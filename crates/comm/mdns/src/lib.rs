@@ -112,32 +112,46 @@ pub fn orion_txt(txt: &OrionTxt<'_>) -> Result<Vec<Vec<u8>>, String> {
             txt.cluster.len()
         ));
     }
-    let optional = [
+    let push_kv = |out: &mut Vec<Vec<u8>>, key: &str, value: &str| {
+        let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
+        entry.extend_from_slice(key.as_bytes());
+        entry.push(b'=');
+        entry.extend_from_slice(value.as_bytes());
+        out.push(entry);
+    };
+    let mut num = core::fmt::NumBuffer::<u64>::new();
+    let pk = hex(txt.key);
+    let mut out = Vec::with_capacity(15);
+    push_kv(&mut out, "v", TXT_VERSION);
+    push_kv(&mut out, "id", txt.node);
+    push_kv(&mut out, "pk", &pk);
+    push_kv(&mut out, "wv", u64::from(txt.wire).format_into(&mut num));
+    push_kv(
+        &mut out,
+        "rev",
+        u64::from(txt.revision).format_into(&mut num),
+    );
+    push_kv(&mut out, "cl", txt.cluster);
+    push_kv(&mut out, "tcp", u64::from(txt.port).format_into(&mut num));
+    push_kv(
+        &mut out,
+        "level",
+        u64::from(txt.level).format_into(&mut num),
+    );
+    push_kv(&mut out, "state", txt.state);
+    push_kv(&mut out, "security", txt.security);
+    for (key, value) in [
         ("clock", txt.clock),
         ("host", txt.host),
         ("family", txt.family),
         ("serial", txt.serial),
         ("model", txt.model),
-    ];
-    Ok([
-        ("v", TXT_VERSION.to_owned()),
-        ("id", txt.node.to_owned()),
-        ("pk", hex(txt.key)),
-        ("wv", txt.wire.to_string()),
-        ("rev", txt.revision.to_string()),
-        ("cl", txt.cluster.to_owned()),
-        ("tcp", txt.port.to_string()),
-        ("level", txt.level.to_string()),
-        ("state", txt.state.to_owned()),
-        ("security", txt.security.to_owned()),
-    ]
-    .into_iter()
-    .chain(optional.into_iter().filter_map(|(key, value)| {
-        let value = value.map(str::trim).filter(|v| !v.is_empty())?;
-        Some((key, clip_txt(value, 64).to_owned()))
-    }))
-    .map(|(key, value)| format!("{key}={value}").into_bytes())
-    .collect())
+    ] {
+        if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            push_kv(&mut out, key, clip_txt(value, 64));
+        }
+    }
+    Ok(out)
 }
 
 /// The 4 hex digits a node whose name is taken puts after it: the first of its key's

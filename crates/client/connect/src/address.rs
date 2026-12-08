@@ -273,7 +273,7 @@ mod tests {
             ))]
         );
         let unscoped = socket_addrs("[fe80::2]:9200").expect("no zone");
-        assert!(matches!(unscoped[..], [SocketAddr::V6(at)] if at.scope_id() == 0));
+        std::assert_matches!(unscoped[..], [SocketAddr::V6(at)] if at.scope_id() == 0);
         assert!(socket_addrs("[fe80::zz%12]:9200").is_err());
     }
 
@@ -287,7 +287,7 @@ mod tests {
         if let Some((index, name)) = named {
             assert_eq!(zone_index(&name).expect(&name), index);
             let at = socket_addrs(&format!("[fe80::2%{name}]:9")).expect("by name");
-            assert!(matches!(at[..], [SocketAddr::V6(at)] if at.scope_id() == index));
+            std::assert_matches!(at[..], [SocketAddr::V6(at)] if at.scope_id() == index);
         }
         let error = zone_index("orion-no-such-interface").expect_err("none");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);

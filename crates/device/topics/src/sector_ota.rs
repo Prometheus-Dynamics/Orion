@@ -373,7 +373,7 @@ impl<const MAX_SECTORS: usize, const MAX_PEERS: usize> SectorOtaPublisher<MAX_SE
         }
 
         let chunk_idx = self.pending_mask.trailing_zeros() as u8;
-        self.pending_mask &= !(1_u16 << chunk_idx);
+        self.pending_mask &= !self.pending_mask.isolate_lowest_one();
 
         let tx_seq = self.alloc_tx_seq();
         self.chunk_last_tx_seq[usize::from(chunk_idx)] = tx_seq;

@@ -55,11 +55,24 @@ pub struct ClockHandle {
     inner: Arc<Inner>,
 }
 
-/// Active participant registration on a [`SteppedClock`]. Automatically deregisters on drop.
-pub struct ClockGuard {
+struct ClockParticipant {
     inner: Arc<Inner>,
     seen_epoch: Option<u64>,
 }
+
+fn deregister_participant(participant: ClockParticipant) {
+    let mut st = participant.inner.state.lock().expect("clock lock");
+    st.registered = st.registered.saturating_sub(1);
+    if participant.seen_epoch == Some(st.epoch) {
+        st.arrived = st.arrived.saturating_sub(1);
+    }
+    if st.arrived >= st.registered {
+        participant.inner.cv.notify_all();
+    }
+}
+
+/// Active participant registration on a [`SteppedClock`]. Automatically deregisters on drop.
+pub struct ClockGuard(core::mem::DropGuard<ClockParticipant, fn(ClockParticipant)>);
 
 impl SteppedClock {
     /// Starts a stepped clock that advances in increments of `step` once every registered
@@ -157,10 +170,13 @@ impl ClockHandle {
         let mut st = self.inner.state.lock().expect("clock lock");
         st.registered += 1;
         drop(st);
-        ClockGuard {
-            inner: Arc::clone(&self.inner),
-            seen_epoch: None,
-        }
+        ClockGuard(core::mem::DropGuard::new(
+            ClockParticipant {
+                inner: Arc::clone(&self.inner),
+                seen_epoch: None,
+            },
+            deregister_participant,
+        ))
     }
 
     /// Current logical time in milliseconds.
@@ -177,44 +193,32 @@ impl ClockHandle {
 impl ClockGuard {
     /// Current logical time in milliseconds.
     pub fn now_ms(&self) -> u32 {
-        (self.inner.now_us.load(Ordering::Acquire) / 1_000) as u32
+        (self.0.inner.now_us.load(Ordering::Acquire) / 1_000) as u32
     }
 
     /// Current logical time in microseconds.
     pub fn now_us(&self) -> u64 {
-        self.inner.now_us.load(Ordering::Acquire)
+        self.0.inner.now_us.load(Ordering::Acquire)
     }
 
     /// Reports that this participant completed a poll turn at the current clock epoch.
     /// Non-blocking and lock-free after the first checkpoint within an epoch.
     pub fn checkpoint(&mut self) {
-        let cur = self.inner.epoch.load(Ordering::Acquire);
-        if self.seen_epoch == Some(cur) {
+        let participant = &mut *self.0;
+        let cur = participant.inner.epoch.load(Ordering::Acquire);
+        if participant.seen_epoch == Some(cur) {
             return;
         }
-        let mut st = self.inner.state.lock().expect("clock lock");
+        let mut st = participant.inner.state.lock().expect("clock lock");
         if st.stopped {
             return;
         }
-        if self.seen_epoch != Some(st.epoch) {
-            self.seen_epoch = Some(st.epoch);
+        if participant.seen_epoch != Some(st.epoch) {
+            participant.seen_epoch = Some(st.epoch);
             st.arrived += 1;
             if st.arrived >= st.registered {
-                self.inner.cv.notify_all();
+                participant.inner.cv.notify_all();
             }
-        }
-    }
-}
-
-impl Drop for ClockGuard {
-    fn drop(&mut self) {
-        let mut st = self.inner.state.lock().expect("clock lock");
-        st.registered = st.registered.saturating_sub(1);
-        if self.seen_epoch == Some(st.epoch) {
-            st.arrived = st.arrived.saturating_sub(1);
-        }
-        if st.arrived >= st.registered {
-            self.inner.cv.notify_all();
         }
     }
 }

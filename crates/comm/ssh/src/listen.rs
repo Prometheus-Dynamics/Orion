@@ -60,13 +60,21 @@ async fn gone(listener: &TcpListener, interface: &str, index: u32) {
     }
 }
 
+type TaskList = Vec<JoinHandle<()>>;
+
 /// The listeners SSH has, each in a task of its own, and the connections they take. They stop
 /// when this is dropped.
 #[derive(Debug)]
 pub struct Listeners {
     local_addr: SocketAddr,
     accepted: mpsc::Receiver<(TcpStream, SocketAddr)>,
-    tasks: Vec<JoinHandle<()>>,
+    _tasks: core::mem::DropGuard<TaskList, fn(TaskList)>,
+}
+
+fn abort_tasks(tasks: TaskList) {
+    for task in tasks {
+        task.abort();
+    }
 }
 
 impl Listeners {
@@ -90,14 +98,6 @@ impl Listeners {
     /// The next connection any of them took, and who from.
     pub async fn accept(&mut self) -> Option<(TcpStream, SocketAddr)> {
         self.accepted.recv().await
-    }
-}
-
-impl Drop for Listeners {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
     }
 }
 
@@ -129,7 +129,7 @@ fn start(at: SocketAddr, interfaces: &[String]) -> std::io::Result<Listeners> {
     Ok(Listeners {
         local_addr: local_addr.unwrap_or(at),
         accepted,
-        tasks,
+        _tasks: core::mem::DropGuard::new(tasks, abort_tasks),
     })
 }
 

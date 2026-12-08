@@ -326,19 +326,19 @@ mod tests {
     #[test]
     fn a_refusal_keeps_the_nodes_words_and_is_never_without_any() {
         let worded = ClientError::refused(Error::Busy, "cam.front is held by workload:a");
-        assert!(matches!(
+        std::assert_matches!(
             &worded,
             ClientError::Refused { error: Error::Busy, detail } if detail == "cam.front is held by workload:a"
-        ));
+        );
         assert_eq!(
             worded.to_string(),
             "refused: busy: cam.front is held by workload:a"
         );
         let bare = ClientError::refused(Error::Busy, "");
-        assert!(matches!(
+        std::assert_matches!(
             &bare,
             ClientError::Refused { error: Error::Busy, detail } if detail == "busy"
-        ));
+        );
         assert_eq!(bare.to_string(), "refused: busy");
         assert_eq!(bare.refusal(), Some(Error::Busy));
         assert_eq!(ClientError::Lost.refusal(), None);

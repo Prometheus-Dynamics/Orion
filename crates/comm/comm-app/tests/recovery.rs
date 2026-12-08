@@ -83,16 +83,6 @@ fn secured(dir: &Path) -> PathBuf {
     path
 }
 
-/// Makes a directory writable again when dropped, so that it can be removed with the test's
-/// directory, whether the test passed or panicked.
-struct Writable(PathBuf);
-
-impl Drop for Writable {
-    fn drop(&mut self) {
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-    }
-}
-
 fn options(
     command: &mut Command,
     dir: &Path,
@@ -280,7 +270,9 @@ fn each_broken_state_ends_in_recovery_and_still_lets_you_in() {
             std::fs::create_dir(dir.join("full")).expect("dir");
             std::fs::set_permissions(dir.join("full"), std::fs::Permissions::from_mode(0o555))
                 .expect("mode");
-            let _writable = Writable(dir.join("full"));
+            let _writable = core::mem::DropGuard::new(dir.join("full"), |p| {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+            });
             let started =
                 start_or_recover(settings_on(&dir, &good(&dir.join("full"))), with()).await;
             let (addr, why) = in_recovery(&started).await;

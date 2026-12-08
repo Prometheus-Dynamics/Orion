@@ -209,7 +209,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(parsed[1].is_err());
-        assert!(matches!(parsed[2], Ok(Control::Unannounce(_))));
+        std::assert_matches!(parsed[2], Ok(Control::Unannounce(_)));
     }
 
     #[test]
