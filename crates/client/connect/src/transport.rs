@@ -7,12 +7,10 @@ use std::net::TcpStream;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
-    os::unix::fs::OpenOptionsExt,
     os::unix::net::UnixStream,
     path::Path,
-    time::Instant,
 };
 
 use orion_identity::Identity;
@@ -23,19 +21,21 @@ use orion_net_handshake::{
 };
 use orion_wire::{Bytes, Decode, StreamDecoder, StreamEncoder, encode_body, kind};
 #[cfg(target_os = "linux")]
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-#[cfg(target_os = "linux")]
-use rustix::fs::OFlags;
-#[cfg(target_os = "linux")]
-use rustix::termios::{ControlModes, InputModes, OptionalActions, QueueSelector, SpecialCodeIndex};
-#[cfg(target_os = "linux")]
-use shm_fdpass::{MAX_FDS, RecvError, SendError};
+use shm_fdpass::{MAX_FDS, RecvError};
 
 use crate::error::ClientError;
 use crate::fd::{BorrowedFd as AnyBorrowedFd, FdSet};
 use crate::piped::{LinkRead, LinkWrite, Piped};
 #[cfg(not(target_os = "linux"))]
 use crate::piped::{TcpRead, TcpWrite};
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::readable;
+#[cfg(target_os = "linux")]
+use linux::{open_serial, send_unix_parts, write_all_vectored};
 
 /// The largest frame a link carries.
 const LINK_FRAME: usize = 8192;
@@ -86,67 +86,6 @@ fn hello_late(error: io::Error) -> io::Error {
     } else {
         error
     }
-}
-
-/// Writes all slices to a non-blocking descriptor with `writev`, waiting for room when full.
-/// Coalesces length prefix, frame body, and optional MAC tag into one syscall / TCP segment.
-#[cfg(target_os = "linux")]
-fn write_all_vectored<W: Write + AsFd>(
-    mut to: W,
-    mut slices: &mut [IoSlice<'_>],
-) -> Result<(), ClientError> {
-    while !slices.is_empty() {
-        match to.write_vectored(slices) {
-            Ok(0) => {
-                cold_path();
-                return Err(ClientError::Lost);
-            }
-            Ok(wrote) => IoSlice::advance_slices(&mut slices, wrote),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if !wait_for(to.as_fd(), PollFlags::OUT, SEND_WAIT)? {
-                    return Err(ClientError::Lost);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-/// Sends `parts` (up to `shm_fdpass::MAX_PARTS`) with optional `fds` over a non-blocking Unix
-/// socket, finishing any partial write cleanly with `writev` so bursts of 64 KiB+ frames never
-/// tear down the session.
-#[cfg(target_os = "linux")]
-fn send_unix_parts(
-    stream: &UnixStream,
-    parts: &[&[u8]],
-    fds: &[AnyBorrowedFd<'_>],
-) -> Result<(), ClientError> {
-    let sent = loop {
-        match shm_fdpass::send(stream.as_fd(), parts, fds, true) {
-            Ok(()) => return Ok(()),
-            // The comm core has not read what it was sent: wait for room.
-            Err(SendError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-                if !wait_for(stream.as_fd(), PollFlags::OUT, SEND_WAIT)? {
-                    return Err(ClientError::Lost);
-                }
-            }
-            Err(SendError::Io(error)) => return Err(error.into()),
-            Err(SendError::TooLarge) => return Err(ClientError::TooLarge),
-            Err(SendError::ShortWrite { sent, .. }) => break sent,
-        }
-    };
-    let total: usize = parts.iter().map(|p| p.len()).sum();
-    let header = (total as u32).to_le_bytes();
-    let mut iov = [IoSlice::new(&[]); shm_fdpass::MAX_PARTS + 1];
-    iov[0] = IoSlice::new(&header);
-    for (slot, part) in iov[1..].iter_mut().zip(parts) {
-        *slot = IoSlice::new(part);
-    }
-    let mut slices = &mut iov[..=parts.len()];
-    IoSlice::advance_slices(&mut slices, sent);
-    write_all_vectored(stream, slices)
 }
 
 /// What a read found.
@@ -274,60 +213,6 @@ pub(crate) enum Transport {
         /// The key the board proved it holds, once the link is signed.
         node_key: Option<[u8; 32]>,
     },
-}
-
-/// Waits until `fd` can be read, or `wait` has passed. `true` if it can.
-#[cfg(target_os = "linux")]
-pub(crate) fn readable(fd: BorrowedFd<'_>, wait: Duration) -> io::Result<bool> {
-    wait_for(fd, PollFlags::IN, wait)
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for(fd: BorrowedFd<'_>, flags: PollFlags, wait: Duration) -> io::Result<bool> {
-    let deadline = Instant::now() + wait;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let timeout = Timespec {
-            tv_sec: left.as_secs() as i64,
-            tv_nsec: i64::from(left.subsec_nanos()),
-        };
-        let mut fds = [PollFd::from_borrowed_fd(fd, flags)];
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(ready) => return Ok(ready > 0),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn open_serial(path: &Path, baud: u32) -> io::Result<File> {
-    let flags = OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(flags.bits() as i32)
-        .open(path)?;
-    let mut tio = rustix::termios::tcgetattr(&file)?;
-    tio.make_raw();
-    tio.control_modes.remove(
-        ControlModes::CSIZE | ControlModes::CSTOPB | ControlModes::PARENB | ControlModes::CRTSCTS,
-    );
-    tio.control_modes
-        .insert(ControlModes::CS8 | ControlModes::CLOCAL | ControlModes::CREAD);
-    tio.input_modes
-        .remove(InputModes::IXON | InputModes::IXOFF | InputModes::IXANY);
-    tio.special_codes[SpecialCodeIndex::VMIN] = 1;
-    tio.special_codes[SpecialCodeIndex::VTIME] = 0;
-    tio.set_speed(baud).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("unsupported baud rate {baud}"),
-        )
-    })?;
-    rustix::termios::tcsetattr(&file, OptionalActions::Now, &tio)?;
-    let _ = rustix::termios::tcflush(&file, QueueSelector::IOFlush);
-    Ok(file)
 }
 
 impl Transport {
