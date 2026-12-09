@@ -10,7 +10,7 @@
 # the notes, in seconds).
 #
 # A working branch `pr/<id>` is not landed, so it pushes without stamps: the landing gate, run on
-# the merged tree before the push to `next`, is the proof, and a worker does not repeat it. Every
+# the merged tree before the push to `dev`, is the proof, and a worker does not repeat it. Every
 # other branch needs its stamps.
 #
 #   scripts/push.sh REMOTE BRANCH    push HEAD to REMOTE/BRANCH, if every new commit passed
@@ -24,18 +24,18 @@ if [ "${1:-}" = "--self-test" ]; then
   work="$(mktemp -d "${TMPDIR:-/tmp}/orion-push.XXXXXX")"
   trap 'rm -rf "$work"' EXIT
   git init -q --bare "$work/remote.git"
-  git init -q -b next "$work/tree"
+  git init -q -b dev "$work/tree"
   cd "$work/tree"
   git config user.email test@example.invalid
   git config user.name test
   echo one > file && git add -A && git commit -q -m one
   git remote add origin "$work/remote.git"
   # Not stamped: refused, and nothing reaches the remote.
-  if "$here/push.sh" origin next > "$work/out" 2>&1; then
+  if "$here/push.sh" origin dev > "$work/out" 2>&1; then
     echo "self-test FAILED: an unstamped commit was pushed"; exit 1
   fi
   grep -q "the gate has not passed" "$work/out" || { echo "self-test FAILED: wrong refusal"; cat "$work/out"; exit 1; }
-  [ -z "$(git --git-dir="$work/remote.git" rev-parse -q --verify refs/heads/next || true)" ] \
+  [ -z "$(git --git-dir="$work/remote.git" rev-parse -q --verify refs/heads/dev || true)" ] \
     || { echo "self-test FAILED: the remote got the branch"; exit 1; }
   # Stamped: pushed.
   stamp() {
@@ -44,43 +44,43 @@ if [ "${1:-}" = "--self-test" ]; then
     : > "$(stamps)/tree-$(git rev-parse 'HEAD^{tree}')"
   }
   stamp
-  "$here/push.sh" origin next > "$work/out" 2>&1 || { echo "self-test FAILED: a stamped commit was refused"; cat "$work/out"; exit 1; }
+  "$here/push.sh" origin dev > "$work/out" 2>&1 || { echo "self-test FAILED: a stamped commit was refused"; cat "$work/out"; exit 1; }
   # Two new commits, only the last stamped: refused, since the first did not pass.
   echo two > file && git commit -qam two
   echo three > file && git commit -qam three
   stamp
-  if "$here/push.sh" origin next > "$work/out" 2>&1; then
+  if "$here/push.sh" origin dev > "$work/out" 2>&1; then
     echo "self-test FAILED: a commit the gate never passed went with a later one"; exit 1
   fi
   # A working branch takes unstamped commits; the landing branch still refuses them.
   echo four > file && git commit -qam four
   "$here/push.sh" origin pr/X1 > "$work/out" 2>&1 || { echo "self-test FAILED: a working branch was refused"; cat "$work/out"; exit 1; }
-  if "$here/push.sh" origin next > "$work/out" 2>&1; then
+  if "$here/push.sh" origin dev > "$work/out" 2>&1; then
     echo "self-test FAILED: an unstamped commit landed after a working-branch push"; exit 1
   fi
   # A stamp that holds the gate's line: the commit must carry it.
-  git fetch -q origin next && git reset -q --hard FETCH_HEAD
+  git fetch -q origin dev && git reset -q --hard FETCH_HEAD
   echo five > file && git commit -qam five
   stamp "Gate-Lanes: main=passed matrix=passed(3-of-4-reused)"
-  if "$here/push.sh" origin next > "$work/out" 2>&1; then
+  if "$here/push.sh" origin dev > "$work/out" 2>&1; then
     echo "self-test FAILED: a commit without the gate's line was pushed"; exit 1
   fi
   grep -q "lacks the gate's line" "$work/out" || { echo "self-test FAILED: wrong refusal"; cat "$work/out"; exit 1; }
   git commit -q --amend -m "five" -m "Gate-Lanes: main=passed matrix=passed(3-of-4-reused)"
   stamp "Gate-Lanes: main=passed matrix=passed(3-of-4-reused)"
-  "$here/push.sh" origin next > "$work/out" 2>&1 || { echo "self-test FAILED: a commit with the gate's line was refused"; cat "$work/out"; exit 1; }
+  "$here/push.sh" origin dev > "$work/out" 2>&1 || { echo "self-test FAILED: a commit with the gate's line was refused"; cat "$work/out"; exit 1; }
   # A commit of notes alone: no gate of its own and no line, but the tip's notes must be checked.
   mkdir -p docs && echo note > docs/note.md && git add -A && git commit -qm notes
-  if "$here/push.sh" origin next > "$work/out" 2>&1; then
+  if "$here/push.sh" origin dev > "$work/out" 2>&1; then
     echo "self-test FAILED: notes never checked were pushed"; exit 1
   fi
   grep -q "the notes at the tip were not checked" "$work/out" || { echo "self-test FAILED: wrong refusal"; cat "$work/out"; exit 1; }
   : > "$(stamps)/tree-$(git rev-parse 'HEAD^{tree}')"
-  "$here/push.sh" origin next > "$work/out" 2>&1 || { echo "self-test FAILED: a commit of notes alone was refused"; cat "$work/out"; exit 1; }
+  "$here/push.sh" origin dev > "$work/out" 2>&1 || { echo "self-test FAILED: a commit of notes alone was refused"; cat "$work/out"; exit 1; }
   # A change to code beside the notes is code: refused without its own gate.
   echo six > file && echo again > docs/note.md && git commit -qam six
   : > "$(stamps)/tree-$(git rev-parse 'HEAD^{tree}')"
-  if "$here/push.sh" origin next > "$work/out" 2>&1; then
+  if "$here/push.sh" origin dev > "$work/out" 2>&1; then
     echo "self-test FAILED: a code change went with notes, ungated"; exit 1
   fi
   echo "push guard self-test passed"
