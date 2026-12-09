@@ -1,11 +1,11 @@
-# Working on the Orion `next` branch
+# Working on the Orion `dev` branch
 
-`next` is a clean-slate rebuild of Orion. It started empty on purpose. `dev` is the frozen reference,
-and nothing here changes it. Read [`docs/design.md`](docs/design.md) first: it is the design
-everything here builds.
+`dev` carries the clean-slate rebuild of Orion. The rebuild was built on a branch named `next`,
+which is now merged and deleted; the briefs in `docs/prs/` keep that name as history. Read
+[`docs/design.md`](docs/design.md) first: it is the design everything here builds.
 
 The planned list of PRs is built: [`TODO.md`](TODO.md) keeps it, and what is open is at its
-end. Work now comes from the team's coordinator, an item at a time, and lands on `next` directly.
+end. Work now comes from the team's coordinator, an item at a time, and lands on `dev` directly.
 Orion is one of nine repositories worked on together, one session each; the others pin a revision
 of this one.
 
@@ -19,11 +19,11 @@ of this one.
 
 ## Working here
 
-- Work lands on `next` by fast-forward: no pull requests, no force. A branch `pr/<id>` is for
+- Work lands on `dev` by fast-forward: no pull requests, no force. A branch `pr/<id>` is for
   work kept aside.
-- Read `dev` as a reference: `git fetch origin dev`, then `git show origin/dev:<path>`. Judge
-  `next` by what it does and what the product needs, never by what `dev` had. Never check out
-  another agent's checkout.
+- The code from before the rebuild (`main`, and `dev`'s history before it) is a reference only:
+  read it with `git show <rev>:<path>`. Judge the work by what it does and what the product
+  needs, never by what the old code had. Never check out another agent's checkout.
 - Another repository is read as a reference, and is not added as a dependency unless the work
   says so. Something needed from another repository goes through the coordinator.
 - Add a crate by creating its directory under `crates/<folder>/`. Name it `orion-<directory>`.
@@ -41,7 +41,7 @@ of this one.
 - A run that would be long is said to the coordinator before it starts. In the whole gate,
   `--drop LANE:WHY` leaves out a lane the change does not touch.
 - Push with `scripts/push.sh REMOTE BRANCH`, never `git push`. A gate that passes stamps the
-  exact tree it checked, and the script refuses any commit to `next` whose tree has no stamp:
+  exact tree it checked, and the script refuses any commit to `dev` whose tree has no stamp:
   whoever lands runs the gate on the tree they will commit, and changes nothing until it ends.
   A working branch `pr/<id>` pushes without a stamp.
 - The build lanes (the feature matrix, the no_std and other-system checks, the device sizes)
@@ -139,7 +139,7 @@ of this one.
 - Hardware you can't reach is marked `untested on board`. Don't hold work back for a board run.
 - Timings count only when measured on the test board.
 - Never claim something works without having run it. Report failures with their output.
-- Never push tags. Never force-push `next` or `dev`. Don't change `dev`. Releases, tags and
+- Never push tags. Never force-push `dev` or `main`. Releases, tags and
   version numbers are the user's.
 - Orion is licensed GPL-2.0-or-later ([`LICENSE`](LICENSE)). Third-party code keeps its own.
 - Don't estimate how long anything will take. Describe size by scope and risk.
@@ -153,7 +153,7 @@ of this one.
   of microcontroller boards agrees what it says: clock sync, health, events, parameters, updates,
   vision and motion data. To the comm core and node logic those are bytes in a topic's samples.
 - Tests wait on state, not on the clock.
-- One tree, `/mnt/nvme-wd/agy/wt/orion`, on `next`: every edit, build, commit and push happens
+- One tree, `/mnt/nvme-wd/agy/wt/orion`, on `dev`: every edit, build, commit and push happens
   there, and no other worktree or clone is made. Every build and test goes through
   `/mnt/nvme-wd/coordinator/bin/run.sh orion <command>` from inside it: the warm build folder
   `/mnt/nvme-wd/agy/target/orion`, six jobs, the lowest CPU and disk priority. Nothing big goes
