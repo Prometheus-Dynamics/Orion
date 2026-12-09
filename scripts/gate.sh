@@ -651,7 +651,7 @@ fi
 
 # The client builds on Windows and macOS as well as Linux. Clippy for each, tests included:
 # what needs a comm core is Linux's and drops out. CI's hosted runners build and run them on
-# those systems (`.github/workflows/next.yml`). And a crate that must build without std says
+# those systems (`.github/workflows/dev.yml`). And a crate that must build without std says
 # so in its manifest:
 # [package.metadata.orion]
 # no_std = true

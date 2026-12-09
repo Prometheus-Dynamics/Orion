@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The code key of a tree: a hash of every file in it but the notes. The notes are what CI's push
-# trigger ignores (.github/workflows/next.yml): every `*.md`, everything under `docs/`, and the
+# trigger ignores (.github/workflows/dev.yml): every `*.md`, everything under `docs/`, and the
 # `LICENSE` file at the root. No build or test reads a note (`--check` proves it of the Rust
 # sources), so two trees with one code key build and test the same: a gate that passed on one
 # passed on the other, and only the checks that read notes (boundaries, links, the PR list) need

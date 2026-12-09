@@ -396,7 +396,7 @@ Agreed with the libraries around Orion on 2026-11-11.
   save synced its directory by opening it as a file, which Windows refuses. Left out on Windows
   (2026-12-04, linted for `x86_64-pc-windows-gnu`, not run there: no runner here).
 - **For a release: `orion-local-server` on Windows and macOS.** It is linted there and not
-  tested: add it to the client test list in `.github/workflows/next.yml` once the two above
+  tested: add it to the client test list in `.github/workflows/dev.yml` once the two above
   are green.
 - **Devices on USB ports: Windows and macOS untested on a machine.** `orion-serial-ports`'
   listing and `orion-link-serial`'s Windows port (`port_windows.rs`, `ThreadedStream`) are
@@ -406,7 +406,7 @@ Agreed with the libraries around Orion on 2026-11-11.
 - **H8: CAN FD on a board.** `examples/stm32g4-device` over CAN FD is untested on a board;
   it waits for one with a CAN FD transceiver.
 - I172 (the shm pins at the device library's unified toolchain revision) landed as `b1f3f9e2`
-  and is superseded by the pins since, now `320433ce`. I175 is dropped: nothing on `next` asks
+  and is superseded by the pins since, now `79ad3f3c`. I175 is dropped: nothing on `dev` asks
   for it.
 - [x] [C52b](docs/prs/C52b.md) A root login is all of root again; a connection's child holds nothing (wave 18; needs C52)
 - [x] [I6b](docs/prs/I6b.md) The board limits, tightened to what a board runs (wave 18; needs C52b)
