@@ -63,7 +63,7 @@ fn run_preview_soak(target_preview_frames: u32, drop_chunk_frame_seq: u32, print
     );
 
     let run_elapsed = run_t0.elapsed();
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let cam = cam_h.join().expect("cam join");
     let peers = [

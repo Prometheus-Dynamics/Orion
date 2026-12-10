@@ -14,5 +14,7 @@ mod handles;
 mod kept;
 #[path = "list.rs"]
 mod list;
+#[path = "near.rs"]
+mod near;
 #[path = "stopped.rs"]
 mod stopped;

@@ -722,7 +722,7 @@ fn run_full_mission(total_frames: u32, retune_at: u32, rpcs_per_wave: u32, print
     drop(sim_clk);
     drop(ctl);
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     drop(logic);
     board.stop();
     let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;

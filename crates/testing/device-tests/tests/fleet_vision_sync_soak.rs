@@ -139,7 +139,7 @@ fn run_vision_sync_soak(min_post_failover_vs: u32, min_tags: u32, print_report: 
     let run_elapsed = run_t0.elapsed();
     let split_brain = sh.split_brain_ticks.load(Ordering::Acquire);
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let m0 = m0_h.join().expect("m0 join");
     let m1 = m1_h.join().expect("m1 join");

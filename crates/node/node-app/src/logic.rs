@@ -486,7 +486,15 @@ impl Logic {
             }
             match answered {
                 // Not an action of this node's: another node's, perhaps.
-                Err(Error::NotFound) if asked.kind == kind::ACTION_RUN => self.forward(asked),
+                Err(Error::NotFound) if asked.kind == kind::ACTION_RUN => {
+                    // The words are for a run found nowhere.
+                    let near = self.said.take();
+                    let forwarded = self.forward(asked);
+                    if forwarded == Err(Error::NotFound) {
+                        self.said = near;
+                    }
+                    forwarded
+                }
                 Err(Error::NotFound) if asked.kind == kind::ACTION_CANCEL => asked
                     .body::<Cancel>()
                     .ok()
@@ -497,6 +505,9 @@ impl Logic {
             }
         };
         let answered = self.restoring_run(asked, answered);
+        if answered == Err(Error::Restoring) {
+            self.said = None;
+        }
         self.pass_ended();
         if let Some(audit) = &self.audit
             && let Some((did, what)) = done(asked)

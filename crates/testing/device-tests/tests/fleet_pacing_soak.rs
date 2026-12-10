@@ -173,7 +173,7 @@ fn run_pacing_soak(extra_cycles: u32, min_tags: u32, print_report: bool) {
     let n5 = n5_h.join().expect("n5 join");
     drop(sim_clk);
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     drop(logic);
     board.stop();
     let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;

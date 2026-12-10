@@ -49,6 +49,7 @@ use orion_wire::{Bytes, kind};
 
 mod attach;
 mod kept;
+mod near;
 mod stop;
 
 use attach::fresh_instance;
@@ -562,7 +563,7 @@ impl Actions {
                     .iter()
                     .find(|listed| listed.name == run.name && listed.target == run.target)
                     .map(|listed| listed.owner)
-                    .ok_or(Error::NotFound)?;
+                    .ok_or_else(|| self.unlisted(&run))?;
                 if self
                     .running
                     .iter()

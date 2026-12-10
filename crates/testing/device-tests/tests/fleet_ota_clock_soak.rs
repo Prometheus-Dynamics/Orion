@@ -743,7 +743,7 @@ fn run_ota_clock_soak(name: &str, ota_bytes: usize, post_rpcs_per_board: u32) ->
     for s in subs {
         s.stop();
     }
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     for (bid, h) in [m0_v2, m1_v2, m2_v2, m3, m4].into_iter().enumerate() {
         let (st, _, _) = h.stop_and_join();
         assert_eq!(

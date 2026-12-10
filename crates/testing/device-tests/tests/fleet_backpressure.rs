@@ -700,7 +700,7 @@ fn run_backpressure_soak(
     let healthy_net = ok_net_t.join().expect("healthy net");
 
     stop.store(true, Ordering::Release);
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     st_raw_t.join().expect("stalled raw tcp");
     let mcus: Vec<_> = mcu_ts.into_iter().map(|t| t.join().expect("mcu")).collect();
     drop(sim_clk);

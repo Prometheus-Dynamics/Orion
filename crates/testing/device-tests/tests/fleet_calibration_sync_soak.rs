@@ -46,7 +46,7 @@ fn run_calibration_soak(valid_pairs: u32, min_tags: u32, print_report: bool) {
     );
 
     let run_elapsed = run_t0.elapsed();
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let host = host_h.join().expect("host join");
     let peers = [

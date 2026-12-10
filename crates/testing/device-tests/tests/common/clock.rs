@@ -227,7 +227,18 @@ impl ClockGuard {
 /// flake when a shared machine preempts the process.
 pub struct UsableTimer {
     started: Instant,
-    bound: orion_usable::Bound,
+    bound: Arc<Mutex<orion_usable::Bound>>,
+    /// What reads the bound meanwhile, until told to stop.
+    watch: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+}
+
+impl Drop for UsableTimer {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.watch.take() {
+            stop.store(true, Ordering::Release);
+            let _ = thread.join();
+        }
+    }
 }
 
 impl UsableTimer {
@@ -235,8 +246,25 @@ impl UsableTimer {
     pub fn new(limit: Duration) -> Self {
         Self {
             started: Instant::now(),
-            bound: orion_usable::Bound::new(limit),
+            bound: Arc::new(Mutex::new(orion_usable::Bound::new(limit))),
+            watch: None,
         }
+    }
+
+    /// A timer read every 50 ms by a thread of its own, for work that waits on the disk while
+    /// nothing looks at the timer: node logic's end waits for its saves and its audit log.
+    pub fn watched(limit: Duration) -> Self {
+        let mut timer = Self::new(limit);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (bound, ended) = (Arc::clone(&timer.bound), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !ended.load(Ordering::Acquire) {
+                bound.lock().expect("bound lock").usable();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        timer.watch = Some((stop, thread));
+        timer
     }
 
     /// Wall-clock duration elapsed since construction (for informational benchmark printouts).
@@ -246,12 +274,13 @@ impl UsableTimer {
 
     /// Usable CPU time elapsed since construction (wall time minus scheduling wait).
     pub fn usable(&mut self) -> Duration {
-        self.bound.usable()
+        self.bound.lock().expect("bound lock").usable()
     }
 
     /// Panics if usable CPU time exceeded the limit (or wall time reached 10x starvation).
     pub fn assert_within(&mut self, what: &str) {
-        if let Some(over) = self.bound.over() {
+        let over = self.bound.lock().expect("bound lock").over();
+        if let Some(over) = over {
             panic!("{what}: {over}");
         }
     }

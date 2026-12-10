@@ -282,7 +282,7 @@ fn run_power_brownout_soak(
     let host = host_h.join().expect("host");
     drop(sim_clk);
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     drop(logic);
     board.stop();
     let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;

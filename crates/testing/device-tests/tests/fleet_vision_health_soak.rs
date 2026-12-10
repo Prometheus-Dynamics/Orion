@@ -126,7 +126,7 @@ fn run_vision_health_soak(min_post_rec_vr: u32, min_tags: u32, print_report: boo
     );
 
     let elapsed = run_t0.elapsed();
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
 
     let agg = agg_h.join().expect("agg join");

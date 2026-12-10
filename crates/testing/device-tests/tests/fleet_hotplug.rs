@@ -743,7 +743,7 @@ fn five_boards_hot_unplug_and_power_cycle_soak_recovers_bursts_telem_rpcs_and_ot
     for s in subs {
         s.stop();
     }
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     let _ = m0_new.stop_and_join();
     let _ = m1_new.stop_and_join();
     let _ = m2_new.stop_and_join();

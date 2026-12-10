@@ -689,7 +689,7 @@ fn run_ota_delta_soak(print_report: bool) {
     drop(delta_pubs);
     drop(deployer);
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     drop(sim_clk);
     drop(logic);
     board.stop();

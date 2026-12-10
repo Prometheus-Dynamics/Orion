@@ -7,6 +7,11 @@
 //! ready to run but not running, read from `/proc/<pid>/task/<tid>/schedstat`. That is the time
 //! the test could have used.
 //!
+//! A thread blocked in the kernel, uninterruptible (state `D`: an `fsync` behind everyone else's
+//! writes), waits as well, and that is taken off too. No file keeps that time, so it is seen:
+//! a thread found blocked at two readings one after the other was blocked between them, and a
+//! bound that is not waited on is read now and then by whoever holds it ([`Bound::usable`]).
+//!
 //! A test that never gets a processor at all would wait forever on that count, so a bound
 //! also ends at ten times its limit of wall time. When it ends it says which it was:
 //!
@@ -41,6 +46,9 @@ pub struct Bound {
     waited: Duration,
     /// Each thread's run time since it was first seen, its latest reading.
     ran: HashMap<u32, u64>,
+    /// How long each thread was seen blocked in the kernel, and when it last was, if it was at
+    /// its latest reading.
+    blocked: HashMap<u32, (Duration, Option<Instant>)>,
 }
 
 /// How a bound ended without what was waited for.
@@ -67,7 +75,7 @@ pub struct Over {
     pub wall: Duration,
     /// Wall time less the longest wait.
     pub usable: Duration,
-    /// The longest any thread waited, ready to run.
+    /// The longest any thread waited, ready to run or blocked in the kernel.
     pub waited: Duration,
     /// Processor time the threads used, all of them together.
     pub ran: Duration,
@@ -84,7 +92,7 @@ impl fmt::Display for Over {
         write!(
             f,
             "{kind}: {:.1} s usable of a {:.1} s limit; {:.1} s on the clock, {:.1} s waiting \
-             to run, {:.1} s run",
+             to run or on the disk, {:.1} s run",
             self.usable.as_secs_f64(),
             self.limit.as_secs_f64(),
             self.wall.as_secs_f64(),
@@ -104,6 +112,7 @@ impl Bound {
             first: HashMap::new(),
             waited: Duration::ZERO,
             ran: HashMap::new(),
+            blocked: HashMap::new(),
         };
         bound.read();
         bound
@@ -165,6 +174,9 @@ impl Bound {
                 let Some(tid) = task.file_name().to_str().and_then(|t| t.parse().ok()) else {
                     continue;
                 };
+                if let Ok(text) = std::fs::read_to_string(task.path().join("stat")) {
+                    self.saw_blocked(tid, Instant::now(), blocked(&text));
+                }
                 let text = std::fs::read_to_string(task.path().join("schedstat"));
                 if let Some(times) = text.ok().as_deref().and_then(schedstat) {
                     self.saw(tid, times);
@@ -180,13 +192,30 @@ impl Bound {
         }
     }
 
+    /// Whether one thread was blocked in the kernel at `now`.
+    fn saw_blocked(&mut self, tid: u32, now: Instant, blocked: bool) {
+        let seen = self.blocked.entry(tid).or_default();
+        if let (Some(since), true) = (seen.1, blocked) {
+            seen.0 += now.saturating_duration_since(since);
+        }
+        seen.1 = blocked.then_some(now);
+    }
+
     /// One thread's reading: `(run, wait)` in nanoseconds, since boot.
     fn saw(&mut self, tid: u32, (run, wait): (u64, u64)) {
         let (first_run, first_wait) = *self.first.entry(tid).or_insert((run, wait));
-        let waited = Duration::from_nanos(wait.saturating_sub(first_wait));
+        let on_disk = self.blocked.get(&tid).map_or(Duration::ZERO, |seen| seen.0);
+        let waited = Duration::from_nanos(wait.saturating_sub(first_wait)) + on_disk;
         self.waited = self.waited.max(waited);
         self.ran.insert(tid, run.saturating_sub(first_run));
     }
+}
+
+/// Whether a thread's `stat` line has it blocked in the kernel. The name before the state is in
+/// brackets and may hold any character.
+fn blocked(stat: &str) -> bool {
+    stat.rsplit_once(')')
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with('D'))
 }
 
 /// How a bound of `limit` stands after `wall` on the clock, the longest wait `waited`, and

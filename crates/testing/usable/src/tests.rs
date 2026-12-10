@@ -141,6 +141,40 @@ fn a_wait_before_the_start_is_not_counted() {
     );
 }
 
+/// The sync this is for (docs/flakes.md): a soak's teardown took 2.5 s of the 2 s it may, all of
+/// it node logic's threads blocked on the disk behind other jobs' writes.
+#[test]
+fn time_blocked_on_the_disk_is_not_the_test_s() {
+    let _one = one();
+    let mut bound = recorded(&[]);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let nothing = schedstat("0 0 0").expect("a line");
+    for ms in (0..=2400).step_by(50) {
+        bound.saw_blocked(500, at(ms), true);
+        bound.saw(500, nothing);
+    }
+    assert_eq!(bound.waited, Duration::from_millis(2400));
+    // Running at a reading: not known blocked before it, nor until the next.
+    bound.saw_blocked(500, at(2450), false);
+    bound.saw_blocked(500, at(9000), true);
+    bound.saw(500, nothing);
+    assert_eq!(bound.waited, Duration::from_millis(2400));
+    // And its wait for a processor is beside it, one thread's own.
+    bound.saw(500, (0, SECOND));
+    bound.saw(501, nothing);
+    assert_eq!(bound.waited, Duration::from_millis(3400));
+}
+
+#[test]
+fn a_stat_line_is_read_for_its_state() {
+    assert!(blocked("12 (orion-audit) D 1 12 12 0"));
+    assert!(blocked("12 (odd) S name) D 1 12 12 0"));
+    assert!(!blocked("12 (odd) D name) S 1 12 12 0"));
+    assert!(!blocked("12 (orion-audit) R 1 12 12 0"));
+    assert!(!blocked(""));
+}
+
 #[test]
 fn a_schedstat_line_is_read_as_run_and_wait() {
     assert_eq!(schedstat("123 456 7\n"), Some((123, 456)));

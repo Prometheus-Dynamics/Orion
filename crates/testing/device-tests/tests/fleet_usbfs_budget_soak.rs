@@ -675,7 +675,7 @@ fn run_usbfs_soak(total_frames: u32, kf_interval: u32, print_report: bool) {
     let mon = mon_h.join().expect("mon join");
     drop(sim_clk);
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     drop(logic);
     board.stop();
     let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;

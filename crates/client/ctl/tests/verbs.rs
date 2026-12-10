@@ -550,6 +550,13 @@ fn action_run_and_attach() {
     let (code, out, err) = ctl(&board, "action run fan.left.fly");
     assert_eq!((code, out.as_str()), (1, ""));
     assert!(err.contains("refused"), "{err}");
+    // One step from one that does, the refusal names the form that works.
+    for asked in ["fan.left.set", "set --resource fan.left"] {
+        let (code, _, err) = ctl(&board, &format!("action run {asked}"));
+        assert_eq!(code, 1, "{err}");
+        let form = ": run fan.left.set with --resource fan.left\n";
+        assert!(err.ends_with(form), "{asked}: {err}");
+    }
 
     // Detached, it needs a deadline: it must end even if nobody comes back.
     let (code, _, err) = ctl(

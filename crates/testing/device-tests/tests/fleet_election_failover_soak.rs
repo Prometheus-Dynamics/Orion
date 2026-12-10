@@ -117,7 +117,7 @@ fn run_election_soak(cycles: u32, min_tags: u32, print_report: bool) {
     let split_brain = sh.split_brain_ticks.load(Ordering::Acquire);
     let stale_denials = sh.stale_denials_rx.load(Ordering::Acquire);
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let m0 = m0_h.join().expect("m0 join");
     let peers = [

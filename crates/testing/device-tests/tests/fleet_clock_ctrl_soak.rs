@@ -131,7 +131,7 @@ fn run_fleet_clock_ctrl_soak(sync_rounds: u32, cmd_waves: u32, print_report: boo
 
     // Clean teardown.
     let run_elapsed = run_t0.elapsed();
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let master = master_h.join().expect("master join");
     let followers = [

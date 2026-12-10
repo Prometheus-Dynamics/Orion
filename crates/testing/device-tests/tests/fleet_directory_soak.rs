@@ -702,7 +702,7 @@ fn run_directory_soak(print_report: bool) {
     let r2 = s2_h.join().expect("s2 join");
     let (remaining, final_len) = dir_h.join().expect("dir join");
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     drop(sim_clk);
     drop(logic);
     board.stop();

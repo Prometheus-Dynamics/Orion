@@ -684,7 +684,7 @@ fn run_mixed_soak(
     let ota_elapsed = ota_thread.join().expect("ota");
     let wall = wall_start.elapsed();
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     stop.store(true, Ordering::Relaxed);
     let mcus: Vec<_> = mcu_threads
         .into_iter()

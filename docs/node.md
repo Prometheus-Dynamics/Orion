@@ -312,6 +312,9 @@ carries a run to the node that has it.
 - **Where to.** A run that names another node goes to that node. A run that names a resource
   goes to the node in the resource's record. The node is reached at the address in its node
   record. With no such record the action is `not found`.
+  An action found nowhere that is one step from one listed here is refused in words that name
+  the form that works: `there is no action set on resource fan.left: run fan.left.set with
+  --resource fan.left`.
 - **How.** Node logic connects to the other node's comm core over the network, with this
   node's key, and runs the action the way any caller would. No kind was added for it.
 - **Only to the node pinned.** The key the trust file pins for the other node (`peer NAME KEY`,

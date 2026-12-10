@@ -111,7 +111,7 @@ fn run_relay_mux_soak(min_post_reconnect: u32, min_tags: u32, print_report: bool
     let s_rec = s4_h.join().expect("reconnect sink join");
     drop(sim_clk);
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     drop(logic);
     board.stop();
     let teardown_ms = td.elapsed().as_secs_f64() * 1_000.0;

@@ -716,7 +716,7 @@ fn run_event_replay_soak(print_report: bool) {
     let subs: Vec<SubReport> = sub_hs.into_iter().map(|h| h.join().expect("sub")).collect();
     let host = dir_h.join().expect("dir join");
 
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     drop(sim_clk);
     drop(logic);
     board.stop();

@@ -111,7 +111,7 @@ fn run_fault_failover_soak(cycles: u32, frames_per_phase: u32, print_report: boo
 
     // Clean teardown.
     let run_elapsed = run_t0.elapsed();
-    let mut td = UsableTimer::new(Duration::from_secs(2));
+    let mut td = UsableTimer::watched(Duration::from_secs(2));
     sh.stop.store(true, Ordering::Release);
     let cam0 = cam0_h.join().expect("cam0 join");
     let cam1 = cam1_h.join().expect("cam1 join");
