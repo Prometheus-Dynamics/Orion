@@ -500,6 +500,7 @@ impl Orion {
         Ok(node::host_name(&self.client, &self.node, None)?)
     }
 
+    #[cfg(feature = "board-config")]
     /// The board's live NT4 gateway configuration and status, changing nothing. Programs on the
     /// board and operators may ask without a grant.
     ///
@@ -515,6 +516,7 @@ impl Orion {
         )?)
     }
 
+    #[cfg(feature = "board-config")]
     /// Updates the board's live NT4 gateway configuration (`nt4.server`, `nt4.name`,
     /// `nt4.period_ms`, `nt4.max_payload`, `nt4.publish`, `nt4.accept`), persisting it to
     /// `<state.dir>/nt4.conf` and applying it without restarting the comm core.
@@ -537,6 +539,7 @@ impl Orion {
         )?)
     }
 
+    #[cfg(feature = "board-config")]
     /// Removes any persisted runtime NT4 override (`<state.dir>/nt4.conf`) and restores the
     /// boot `orion.conf` NT4 settings live.
     ///

@@ -19,6 +19,7 @@ one handle; what it can do is behind cargo features so a program carries only wh
 | `executor` | `executor()`: run workloads for Orion |
 | `provider` | `provider()`, `resources(prefix)` |
 | `shell` | `shell(account, command, terminal)`: a shell on the board over the session |
+| `board-config` | `nt4_config`, `set_nt4_config`, `reset_nt4_config`, `set_nt4_fragment`, `reload_mdns_declared`: the board's NT4 gateway and mDNS names |
 | `tokio` | wait inside a runtime |
 
 `examples/roles.rs` in that crate is every role in one file.

@@ -8,14 +8,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use orion_connect::{Client, ClientError, Cx, Handler, Incoming};
 use orion_identity::{fingerprint, hello, proof, random};
 use orion_msg_peers::{
-    CLOCK_REALTIME, HostName, HostNameAsk, HostNameSet, Nt4ConfigAsk, Nt4ConfigSet, Nt4ConfigState,
-    Nt4Rule, OperatorEnroll, OperatorWelcome, PeerForgive, PeerStates, PeerStatus,
-    SecurityPrecheck, SecurityPrechecked, TimeOffer, TimeReply, TimeRequest, TimeTurn,
+    CLOCK_REALTIME, HostName, HostNameAsk, HostNameSet, OperatorEnroll, OperatorWelcome,
+    PeerForgive, PeerStates, PeerStatus, SecurityPrecheck, SecurityPrechecked, TimeOffer,
+    TimeReply, TimeRequest, TimeTurn,
 };
+#[cfg(feature = "board-config")]
+use orion_msg_peers::{Nt4ConfigAsk, Nt4ConfigSet, Nt4ConfigState, Nt4Rule};
 pub use orion_msg_peers::{OperatorState, SecurityTo, SyncState};
 use orion_msg_session::Identify;
 use orion_types::NodeName;
-use orion_wire::{Bytes, List, kind};
+#[cfg(feature = "board-config")]
+use orion_wire::List;
+use orion_wire::{Bytes, kind};
 
 /// One fact about a board, as some program on it published it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,8 +207,11 @@ pub(crate) struct State {
     welcome: Option<Enrollment>,
     prechecked: Option<(u16, Vec<String>)>,
     named: Option<(u16, HostNameNow)>,
+    #[cfg(feature = "board-config")]
     nt4: Option<(u16, Nt4ConfigNow)>,
+    #[cfg(feature = "board-config")]
     fragment: Option<(u16, Nt4FragmentNow)>,
+    #[cfg(feature = "board-config")]
     declared: Option<(u16, MdnsDeclaredNow)>,
     /// Whether this program offers its clock: it answers the board's `TimeRequest`.
     offering: bool,
@@ -223,8 +230,11 @@ impl Handler for State {
             kind::OPERATOR_WELCOME,
             kind::SECURITY_PRECHECKED,
             kind::HOST_NAME,
+            #[cfg(feature = "board-config")]
             kind::NT4_CONFIG,
+            #[cfg(feature = "board-config")]
             kind::NT4_FRAGMENT,
+            #[cfg(feature = "board-config")]
             kind::MDNS_DECLARED,
             kind::TIME_REQUEST,
             kind::TIME_TURN,
@@ -232,6 +242,10 @@ impl Handler for State {
     }
 
     fn handle(&mut self, frame: &Incoming<'_>, cx: &mut Cx<'_>) -> Result<(), ClientError> {
+        #[cfg(feature = "board-config")]
+        if self.board_config(frame)? {
+            return Ok(());
+        }
         if frame.kind() == kind::TIME_REQUEST {
             // Read as near the arrival as can be. Only an offer is asked, and only for the
             // wall clock: anything else is left unanswered, as a board's own question is.
@@ -262,42 +276,6 @@ impl Handler for State {
                 said: answer.said.to_owned(),
             };
             self.named = Some((answer.request_seq, now));
-        } else if frame.kind() == kind::NT4_FRAGMENT {
-            self.fragment = Some(fragment::answered(frame.body()?));
-        } else if frame.kind() == kind::MDNS_DECLARED {
-            self.declared = Some(declared::answered(&frame.body()?));
-        } else if frame.kind() == kind::NT4_CONFIG {
-            let answer: Nt4ConfigState<'_> = frame.body()?;
-            let now = Nt4ConfigNow {
-                mode: answer.mode.to_owned(),
-                server: answer.server.to_owned(),
-                name: answer.name.to_owned(),
-                period_ms: answer.period_ms,
-                max_payload: answer.max_payload,
-                connected: answer.connected,
-                overridden: answer.overridden,
-                publish: answer
-                    .publish
-                    .iter()
-                    .flatten()
-                    .map(|rule| rule.entry.to_owned())
-                    .collect(),
-                accept: answer
-                    .accept
-                    .iter()
-                    .flatten()
-                    .map(|rule| rule.entry.to_owned())
-                    .collect(),
-                sent: answer.sent,
-                taken: answer.taken,
-                expired: answer.expired,
-                refused: answer.refused,
-                skipped: answer.skipped,
-                missed: answer.missed,
-                fragments: fragment::infos(&answer.fragments),
-                woken: answer.woken,
-            };
-            self.nt4 = Some((answer.request_seq, now));
         } else if frame.kind() == kind::PEER_STATES {
             let states: PeerStates<'_> = frame.body()?;
             let peers = states
@@ -345,6 +323,54 @@ impl Handler for State {
             self.time = Some((frame.body()?, Instant::now(), wall_ns()));
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "board-config")]
+impl State {
+    /// The board's NT4 gateway, its fragments and its mDNS declarations: whether `frame` was
+    /// one of their answers, taken in.
+    fn board_config(&mut self, frame: &Incoming<'_>) -> Result<bool, ClientError> {
+        if frame.kind() == kind::NT4_FRAGMENT {
+            self.fragment = Some(fragment::answered(frame.body()?));
+        } else if frame.kind() == kind::MDNS_DECLARED {
+            self.declared = Some(declared::answered(&frame.body()?));
+        } else if frame.kind() == kind::NT4_CONFIG {
+            let answer: Nt4ConfigState<'_> = frame.body()?;
+            let now = Nt4ConfigNow {
+                mode: answer.mode.to_owned(),
+                server: answer.server.to_owned(),
+                name: answer.name.to_owned(),
+                period_ms: answer.period_ms,
+                max_payload: answer.max_payload,
+                connected: answer.connected,
+                overridden: answer.overridden,
+                publish: answer
+                    .publish
+                    .iter()
+                    .flatten()
+                    .map(|rule| rule.entry.to_owned())
+                    .collect(),
+                accept: answer
+                    .accept
+                    .iter()
+                    .flatten()
+                    .map(|rule| rule.entry.to_owned())
+                    .collect(),
+                sent: answer.sent,
+                taken: answer.taken,
+                expired: answer.expired,
+                refused: answer.refused,
+                skipped: answer.skipped,
+                missed: answer.missed,
+                fragments: fragment::infos(&answer.fragments),
+                woken: answer.woken,
+            };
+            self.nt4 = Some((answer.request_seq, now));
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -502,6 +528,7 @@ pub(crate) fn host_name(
     Ok(now)
 }
 
+#[cfg(feature = "board-config")]
 /// A live NT4 gateway configuration update passed to [`crate::Orion::set_nt4_config`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Nt4ConfigUpdate<'a> {
@@ -520,6 +547,7 @@ pub struct Nt4ConfigUpdate<'a> {
     pub accept: &'a [&'a str],
 }
 
+#[cfg(feature = "board-config")]
 /// The board's NT4 gateway configuration and live status, as [`crate::Orion::nt4_config`],
 /// [`crate::Orion::set_nt4_config`], or [`crate::Orion::reset_nt4_config`] returned it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -562,20 +590,26 @@ pub struct Nt4ConfigNow {
     pub woken: u64,
 }
 
+#[cfg(feature = "board-config")]
 #[path = "nt4_fragment.rs"]
 mod fragment;
+#[cfg(feature = "board-config")]
 pub use fragment::{Nt4FragmentInfo, Nt4FragmentNow};
 
+#[cfg(feature = "board-config")]
 #[path = "mdns_declared.rs"]
 mod declared;
+#[cfg(feature = "board-config")]
 pub use declared::MdnsDeclaredNow;
 
+#[cfg(feature = "board-config")]
 pub(crate) enum Nt4Action<'a> {
     Ask,
     Set(&'a Nt4ConfigUpdate<'a>),
     Reset,
 }
 
+#[cfg(feature = "board-config")]
 pub(crate) fn nt4_config(
     client: &Client,
     state: &Rc<RefCell<State>>,

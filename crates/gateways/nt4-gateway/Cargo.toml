@@ -25,7 +25,7 @@ tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
 tracing.workspace = true
 
 [dev-dependencies]
-orion = { path = "../../client/orion" }
+orion = { path = "../../client/orion", features = ["board-config"] }
 orion-comm-app = { path = "../../comm/comm-app" }
 orion-config = { path = "../../core/config" }
 orion-nt4 = { path = "../nt4" }

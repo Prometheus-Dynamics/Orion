@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use orion_connect::{ClientError, Cx, Handler, Incoming, OwnedFd};
@@ -145,7 +146,7 @@ pub(crate) struct State {
     publishers: Vec<Option<PublisherState>>,
     subscribers: Vec<Option<SubscriberState>>,
     /// O(1) mapping from broker topic handle to subscriber slot indices with active mirrors.
-    mirror_by_handle: HashMap<u32, Vec<usize>>,
+    mirror_by_handle: HashMap<u32, Vec<usize>, BuildHasherDefault<HandleHash>>,
     /// The `seq` of the last request answered with a `TopicState`: a watch's answer.
     pub(crate) answered: u16,
     /// The session's watches, once it has one: kept as `Any`, so that a program that never
@@ -650,5 +651,29 @@ impl Handler for State {
             }
         }
         Ok(())
+    }
+}
+
+/// The hash of a topic handle, for [`State`]'s mirror index: one multiply. Handles are the comm
+/// core's, not a peer's choosing, so no seed is needed against chosen collisions, and none is
+/// taken: std's seeded hasher would bring the system's random source into every program that
+/// links the client, the C library among them.
+#[derive(Default)]
+struct HandleHash(u64);
+
+impl Hasher for HandleHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_u32(&mut self, handle: u32) {
+        // Fibonacci hashing: the high bits, which the table's control bytes use, are mixed.
+        self.0 = (u64::from(handle) ^ self.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }

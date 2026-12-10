@@ -69,7 +69,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
 ORION_HOST=6805000
-CAPI_HOST=774000
+CAPI_HOST=786000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
@@ -255,6 +255,16 @@ CAPI_HOST=774000
 # (orion-recovery and liborion_c.so limits unchanged):
 #   x86_64 gnu:     orion 6,800,000 (+3,464 over 23ef5078 -> limit 6,805,000)
 #   aarch64 musl:   orion 5,716,272 (+5,192 over 23ef5078 -> limit 5,721,000)
+# Raised at I176, 2026-12-10 (docs/prs/I176.md has the tables): liborion_c.so 782,880 measured,
+# +12,880 over 2f7740c1 (770,000), the last push its lane passed. It had gone to 799,432 by
+# 4a6b7051, red for 19 pushes. Cut first, 18,168 measured alike at 6dea949b: about 10,900 by
+# the client's NT4 gateway, mapping fragment and mDNS calls going behind orion's `board-config`
+# feature, which the C library does not take (they came in d9424755 and c52cb7fd, and the NT4
+# config before them); about 7,300 by the mirror index's seeded hasher, which linked the
+# system's random source, going for a fixed one (2.5-3.5 ns a lookup against 7.1-8.5). What is left is the perf series' code the library runs: the
+# scatter send, the mirror index's table, the 3-way CRC, the ring changes the Lemnos pins
+# brought, and the subscribe fix. 786,000, at the 4,000 rule. The size gate now runs in
+# scripts/narrow.sh too.
 BOARDS=(
     "aarch64-unknown-linux-musl     2783000          5721000   every     release"
     "armv7-unknown-linux-musleabihf 2810000          5550000   release"

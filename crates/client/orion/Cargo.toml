@@ -30,12 +30,15 @@ provider = ["topics", "records", "actions", "dep:orion-provider"]
 tokio = ["orion-connect/tokio"]
 # A shell on the board, over the session.
 shell = []
+# Read and change the board's NT4 gateway, its mapping fragments and the names it declares
+# over mDNS. Kept out of a program that only uses topics, such as the C library.
+board-config = []
 # Cross-platform embeddable local Orion peer + NT4 server for desktop apps.
 local-server = ["dep:orion-local-server"]
 # The local server finds microcontrollers on the computer's USB serial ports by their hello.
 local-server-devices = ["local-server", "orion-local-server/devices"]
 # Everything.
-full = ["buffers", "files", "workloads", "executor", "provider", "shell"]
+full = ["buffers", "files", "workloads", "executor", "provider", "shell", "board-config"]
 
 [dependencies]
 orion-actions = { path = "../actions", optional = true }

@@ -14,7 +14,7 @@ publish = false
 test = false
 
 [dependencies]
-orion = { path = "../../client/orion", features = ["files", "actions", "workloads", "provider"] }
+orion = { path = "../../client/orion", features = ["files", "actions", "workloads", "provider", "board-config"] }
 orion-comm-app = { path = "../../comm/comm-app" }
 orion-config = { path = "../../core/config" }
 orion-node-app = { path = "../../node/node-app" }

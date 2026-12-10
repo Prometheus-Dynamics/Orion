@@ -353,6 +353,7 @@ fn a_level_10_board_is_never_asked_its_host_name_or_to_set_it() {
 }
 
 /// A board one level below live NT4 config is never asked for it or to set it.
+#[cfg(feature = "board-config")]
 #[test]
 fn a_level_11_board_is_never_asked_for_or_sent_nt4_config() {
     let dir = orion_scratch::Scratch::new("older-level-11");
@@ -390,6 +391,7 @@ fn a_level_11_board_is_never_asked_for_or_sent_nt4_config() {
 }
 
 /// A board one level below mapping fragments is never sent one.
+#[cfg(feature = "board-config")]
 #[test]
 fn a_level_12_board_is_never_sent_an_nt4_fragment() {
     let dir = orion_scratch::Scratch::new("older-level-12");

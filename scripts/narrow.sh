@@ -149,7 +149,10 @@ if [ "$workspace" -eq 1 ] || [ "${#crates[@]}" -gt 0 ]; then
     step "feature matrix" scripts/feature-matrix.sh "${with_features[@]}"
     matrix="matrix=passed(${#with_features[@]}-crates)"
   fi
-  line="Gate-Lanes: narrow=passed($scope) $matrix"
+  # The sizes the size lane holds, here before landing: CI's size lane went red unseen for 19
+  # pushes (I176). Each size whose inputs are unchanged is reused from its key, in seconds.
+  step "size gate" scripts/size-gate.sh
+  line="Gate-Lanes: narrow=passed($scope) $matrix size=passed"
 else
   echo "no crate has a changed file: nothing to build"
   line="Gate-Lanes: narrow=passed(no-crate)"

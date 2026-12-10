@@ -13,7 +13,7 @@ name = "nt4-reference-check"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-orion = { path = "../../client/orion" }
+orion = { path = "../../client/orion", features = ["board-config"] }
 orion-comm-app = { path = "../../comm/comm-app" }
 orion-config = { path = "../../core/config" }
 orion-scratch = { path = "../scratch" }
