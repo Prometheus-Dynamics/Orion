@@ -370,5 +370,10 @@ fn the_web_client_subscribes_publishes_and_runs_actions_in_a_browser() {
     );
     // The page's three samples, as the board read them: times, values, and the first one
     // marked as one the others depend on.
-    assert_eq!(read, [(1, 100, 1), (2, 200, 0), (3, 300, 0)]);
+    assert_eq!(
+        read,
+        [(1, 100, 1), (2, 200, 0), (3, 300, 0)],
+        "the board's subscriber to page.clicks is {:?}",
+        clicks.status()
+    );
 }

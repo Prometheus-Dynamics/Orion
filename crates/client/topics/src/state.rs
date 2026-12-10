@@ -431,6 +431,11 @@ impl State {
                 if !same {
                     continue;
                 }
+                // Answered before, without this ring: it asked before the topic was declared,
+                // or before this publisher came. The comm core counted it to the publisher as it
+                // sent the ring, so all the ring holds was published for it, whenever this
+                // session takes the ring in.
+                let asked_first = subscriber.handle.is_some();
                 subscriber.handle = Some(opened.handle);
                 subscriber.status = TopicStatus::Live;
                 subscriber.declaration.clone_from(&declaration);
@@ -444,14 +449,20 @@ impl State {
                         continue;
                     };
                     subscriber.ring = which;
-                    let mut reader = shm_ring::Reader::attach(ring_fd)
-                        .map_err(|error| from_ring("a subscriber's ring", level, error))?;
+                    let attached = if asked_first {
+                        shm_ring::Reader::attach_from_start(ring_fd)
+                    } else {
+                        shm_ring::Reader::attach(ring_fd)
+                    };
+                    let mut reader =
+                        attached.map_err(|error| from_ring("a subscriber's ring", level, error))?;
                     // History is the ring's own, picked and marked by the same rule the comm core
                     // uses for a subscriber across the network (`orion-backfill`). Nothing waits
-                    // to be sent here, so no byte budget applies.
+                    // to be sent here, so no byte budget applies. One that asked first reads the
+                    // ring from its start: nothing in it is from before.
                     let back = subscriber.back_now();
                     subscriber.backfill = None;
-                    if back.asked() {
+                    if back.asked() && !asked_first {
                         subscriber.backfill = orion_backfill::plan(
                             &mut reader,
                             &back.ask(),

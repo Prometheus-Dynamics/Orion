@@ -396,6 +396,55 @@ fn a_subscriber_sleeps_until_something_is_published() {
 }
 
 #[test]
+fn a_subscriber_that_asked_first_reads_what_came_before_it_looked() {
+    let board = Board::start("first");
+    let dashboard = topics(&board.local(), "dashboard");
+    let mut clicks = dashboard.subscribe("page.clicks", &[]).expect("subscribe");
+    assert_eq!(clicks.status(), Status::Waiting);
+    // Another program declares the topic, sees it has a subscriber, and publishes at once,
+    // while the dashboard is busy elsewhere and has not looked at its session: as a page did,
+    // with a browser starting on a busy machine.
+    let address = board.local();
+    let (done, published) = mpsc::channel();
+    let publishing = std::thread::spawn(move || {
+        let side = topics(&address, "page");
+        let mut publisher = side.declare(&decl("page.clicks")).expect("declare");
+        let from = Instant::now();
+        while publisher.subscribers() < 1 {
+            assert!(from.elapsed() < Duration::from_secs(10), "no subscriber");
+            publisher.poll().expect("poll");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for n in 1..=3_u64 {
+            publisher
+                .publish(ANGLE, SampleTime::from_nanos(n), &(n as f64).to_le_bytes())
+                .expect("publish");
+        }
+        done.send(()).expect("done");
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    published
+        .recv_timeout(Duration::from_secs(10))
+        .expect("published");
+    // Only now does the dashboard look. It asked before the topic was there: everything
+    // published since is its, whenever it takes the ring in.
+    let mut read = Vec::new();
+    let from = Instant::now();
+    while read.len() < 3 && from.elapsed() < Duration::from_secs(5) {
+        clicks.wait(Duration::from_millis(100)).expect("wait");
+        while let Next::Sample(sample) = clicks.next() {
+            read.push(angle(sample).0);
+        }
+    }
+    assert_eq!(
+        read,
+        [1.0, 2.0, 3.0],
+        "published before the subscriber looked"
+    );
+    publishing.join().expect("publisher");
+}
+
+#[test]
 fn a_topic_declared_again_wakes_its_subscribers_from_the_new_publisher() {
     let board = Board::start("again");
     let reader_side = topics(&board.local(), "dashboard");
