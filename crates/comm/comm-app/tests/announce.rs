@@ -432,3 +432,44 @@ fn the_board_says_what_it_is_keeps_quiet_when_told_and_withholds_what_it_cannot_
     assert!(ran.status.success(), "{said}");
     assert!(said.contains(DONE), "{said}");
 }
+
+/// With security on, only root reads the declared names again: an add-on's installer runs as
+/// root. Anyone else on the board is refused, and says so, before anything is read. Needs no
+/// namespace: nothing is announced (`mdns = false`), and the refusal comes first.
+#[test]
+fn with_security_on_only_root_reads_the_declared_names_again() {
+    if rustix::process::getuid().is_root() {
+        eprintln!("run as root: a refusal to anyone else cannot be seen here");
+        return;
+    }
+    let dir = Scratch::new("announce-root-only");
+    let view = dir.join("security");
+    std::fs::write(&view, "on\ngeneration 1\n").expect("security record");
+    let text = format!(
+        "node.name = cam\nsocket = {0}/orion.sock\nstate.dir = {0}/state\nmdns = false\n",
+        dir.display()
+    );
+    let mut source = Source::parse(&text, Vec::new()).expect("source");
+    let settings = CommSettings::from_source_with_view(&mut source, &view).expect("settings");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    tokio::task::LocalSet::new().block_on(&runtime, async move {
+        let core = CommCore::start(settings)
+            .await
+            .expect("the comm core starts");
+        let socket = core.socket().to_owned();
+        let refused = tokio::task::spawn_blocking(move || {
+            let orion = orion::Orion::connect(&orion::Address::Local(socket), "installer")
+                .expect("connect");
+            orion.reload_mdns_declared().expect_err("not root")
+        })
+        .await
+        .expect("asked");
+        let said = refused.to_string();
+        assert!(said.contains("only root may"), "{said}");
+        assert!(said.contains("denied"), "{said}");
+        drop(core);
+    });
+}
