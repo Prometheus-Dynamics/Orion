@@ -53,3 +53,7 @@ pub const DEFAULT_PORT: u16 = 5810;
 pub const SUBPROTOCOL_V4_1: &str = "v4.1.networktables.first.wpi.edu";
 /// The NT4.0 subprotocol, accepted as a fallback. Same message set as implemented here.
 pub const SUBPROTOCOL_V4_0: &str = "networktables.first.wpi.edu";
+/// The NT4.1 subprotocol of a connection that carries only clock pings (`-1` frames) and
+/// their answers, beside a client's own: a browser cannot see WebSocket pings, so a dashboard
+/// in one keeps the connection alive and its clock in step this way.
+pub const SUBPROTOCOL_RTT: &str = "rtt.networktables.first.wpi.edu";

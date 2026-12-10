@@ -184,6 +184,7 @@ pub(crate) fn run_worker(
                 origins: Vec::new(),
                 handshake: Duration::from_millis(u64::from(config.limits.hello_ms)),
                 send_buffer: 256 * 1024,
+                alive: false,
             };
             match orion_ws::WsListener::bind(ws_bind, ws_opts).await {
                 Ok(mut listener) => {

@@ -32,11 +32,13 @@ impl Board {
         Self::start_with(&format!("nt4.server = 127.0.0.1:{port}\n{MAPPING}"))
     }
 
-    /// A comm core in server form on 127.0.0.1:`port`, sending `ref.out`'s `d` and `s`.
+    /// A comm core in server form on 127.0.0.1:`port`, sending `ref.out`'s `d` and `s`, and
+    /// every sample of `ref.burst`'s `n`.
     pub(crate) fn serving(port: u16) -> Result<Self, String> {
         Self::start_with(&format!(
             "nt4.listen = 127.0.0.1:{port}\n\
-             nt4.publish = ref.out:d=double@/Ref/out/d, ref.out:s=string@/Ref/out/s\n"
+             nt4.publish = ref.out:d=double@/Ref/out/d, ref.out:s=string@/Ref/out/s, \
+             *ref.burst:n=double@/Ref/burst\n"
         ))
     }
 

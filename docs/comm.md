@@ -503,6 +503,23 @@ times on, with no date anywhere.
 - **A subscriber's uid may be negative:** NT4 says only that it is an integer, and ntcore
   gives a subscriber to many topics (by prefix, as its dashboards subscribe) a negative one.
   The server form takes any 32-bit uid, signed or not.
+- **A dashboard in a browser connects as it does to a robot.** Two things ntcore's own client
+  does not need, and a page does, are served on the server form's own port:
+  - A request that asks for no upgrade is answered `200 OK`, empty, open to any page
+    (`Access-Control-Allow-Origin: *`), as ntcore answers it. AdvantageScope asks it first
+    to see that the server is up, and connects only then.
+  - A v4.1 client's second connection, `rtt.networktables.first.wpi.edu`, carries clock
+    pings alone: each `-1` frame is answered with the server's time, and it is no client of
+    the server's. A page cannot see WebSocket pings, so a dashboard keeps its connection
+    alive and its clock in step this way. AdvantageScope and Elastic both open it.
+
+  `nt4-reference-check dashboard advantagescope DIR` runs AdvantageScope's own NT4 client,
+  unmodified and pinned by hash (`dashboards/advantagescope.sh` fetches it and prints DIR),
+  under node, as its own data source subscribes: it sees the topic tree, a view of a field
+  marked `*` gets every value at 120 a second in order with its time, and a view closed and
+  opened again gets its values again. Run by hand, as the reference is; the two answers
+  above are tested in the gate (`orion-nt4`, `dashboards`). Elastic's client needs Flutter,
+  and is checked by hand with the app.
 - **Publish to robot program, timed:** `nt4-reference-check latency` runs the reference as the
   server a board joins (`--listen ADDR PORT`) or as a client of a board that serves
   (`--client HOST PORT`), and says for each topic how long its values took from their sample

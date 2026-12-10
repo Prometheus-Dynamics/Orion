@@ -59,6 +59,10 @@ pub struct WsOptions {
     /// moment ago, and a page on a link that has since slowed is then shown video seconds
     /// old: the board cannot drop what the kernel already has. Zero leaves it to the kernel.
     pub send_buffer: usize,
+    /// Whether a request that asks for no upgrade is answered `200 OK`, empty and open to
+    /// any page, as an NT4 server answers a dashboard that looks to see whether it is up
+    /// before it connects. Otherwise it is told `426 Upgrade Required`.
+    pub alive: bool,
 }
 
 impl Default for WsOptions {
@@ -67,6 +71,7 @@ impl Default for WsOptions {
             origins: Vec::new(),
             handshake: Duration::from_secs(5),
             send_buffer: 256 * 1024,
+            alive: false,
         }
     }
 }
@@ -327,7 +332,13 @@ async fn upgrade(
         .as_ref()
         .filter(|_| request.upgrade && request.connection && request.version)
     else {
-        refuse(write, "426 Upgrade Required").await?;
+        if options.alive && !request.upgrade {
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\
+                          Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+            write.write_all(answer.as_bytes()).await?;
+        } else {
+            refuse(write, "426 Upgrade Required").await?;
+        }
         return Ok(None);
     };
     if let Some(origin) = &request.origin

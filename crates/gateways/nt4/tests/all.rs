@@ -9,6 +9,8 @@ static GLOBAL: orion_measure::CountingAlloc = orion_measure::CountingAlloc::syst
 
 #[path = "alloc_count.rs"]
 mod alloc_count;
+#[path = "dashboards.rs"]
+mod dashboards;
 #[path = "hardening.rs"]
 mod hardening;
 #[path = "liveness.rs"]

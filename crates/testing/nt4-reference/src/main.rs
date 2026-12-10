@@ -14,6 +14,13 @@
 //! do: by prefix, to everything, to topics only beside one topic's values, several
 //! subscriptions at once, and a topic unsubscribed and subscribed again ([`served`]).
 //!
+//! A dashboard's own NT4 client against the gateway in server form ([`dashboard`]):
+//!
+//! ```text
+//! dashboards/advantagescope.sh                                    # fetches it (pinned)
+//! nt4-reference-check dashboard advantagescope <path it printed>
+//! ```
+//!
 //! The reference server alone, for other tests: `nt4-reference-server PORT` serves NT4 on
 //! 127.0.0.1:PORT and takes commands on stdin (see `server/server.cpp`).
 //!
@@ -30,6 +37,8 @@
 mod board;
 #[cfg(target_os = "linux")]
 mod checks;
+#[cfg(target_os = "linux")]
+mod dashboard;
 #[cfg(target_os = "linux")]
 mod latency;
 #[cfg(target_os = "linux")]
@@ -48,6 +57,18 @@ fn main() {
         );
         std::process::exit(2);
     };
+    if first == "dashboard" {
+        let (Some(which), Some(dir)) = (args.next(), args.next()) else {
+            eprintln!("usage: nt4-reference-check dashboard advantagescope DIR");
+            std::process::exit(2);
+        };
+        if which != "advantagescope" {
+            eprintln!("dashboard: {which}: only advantagescope is run here");
+            std::process::exit(2);
+        }
+        let failed = dashboard::run(&dir);
+        std::process::exit(i32::from(failed > 0));
+    }
     if first == "latency" {
         let binary = args.next().unwrap_or_default();
         let done = latency::Asked::parse(args).and_then(|asked| latency::run(&binary, &asked));

@@ -360,6 +360,7 @@ impl CommCore {
                 origins: settings.ws_origins.clone(),
                 handshake: Duration::from_millis(u64::from(settings.limits.hello_ms)),
                 send_buffer: settings.ws_send_buffer,
+                alive: false,
             };
             // Taken, or not on this machine yet: it opens when it can, announced meanwhile at
             // the address it was given. Protocols are taken from it as from one that is open.

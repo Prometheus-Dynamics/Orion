@@ -47,7 +47,7 @@ use crate::codec::{Frame, for_each_frame};
 use crate::error::{Error, Result};
 use crate::mailbox::{self, CONTROL_CAPACITY};
 use crate::message::{Control, parse_text};
-use crate::{MAX_MESSAGE, SUBPROTOCOL_V4_0, SUBPROTOCOL_V4_1};
+use crate::{MAX_MESSAGE, SUBPROTOCOL_RTT, SUBPROTOCOL_V4_0, SUBPROTOCOL_V4_1};
 
 pub(super) fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -102,8 +102,10 @@ pub(super) async fn accept_loop(
     }
 }
 
-/// Upgrades a connection this server accepted, preferring v4.1 to 4.0, and runs it. A
-/// connection that offers neither is turned away.
+/// Upgrades a connection this server accepted, preferring v4.1 to 4.0, and runs it; or a
+/// v4.1 client's connection for clock pings alone. A connection that offers none is turned
+/// away. A request that asks for no upgrade is told the server is up (`200 OK`), as a
+/// dashboard asks before it connects.
 async fn upgrade(
     stream: TcpStream,
     from: std::net::SocketAddr,
@@ -114,9 +116,14 @@ async fn upgrade(
         origins: Vec::new(),
         handshake: liveness.timeout,
         send_buffer: 0,
+        alive: true,
     };
-    let protocols = [SUBPROTOCOL_V4_1, SUBPROTOCOL_V4_0];
+    let protocols = [SUBPROTOCOL_V4_1, SUBPROTOCOL_V4_0, SUBPROTOCOL_RTT];
     match orion_ws::accept(stream, from, &options, &protocols).await? {
+        Some(socket) if socket.protocol == SUBPROTOCOL_RTT => {
+            super::rtt::serve(socket, liveness).await;
+            Ok(())
+        }
         Some(socket) => serve(socket, state, liveness).await,
         None => Ok(()),
     }
