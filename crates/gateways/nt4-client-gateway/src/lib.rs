@@ -25,7 +25,9 @@ use orion_nt4::{
     Client, ClientConfig, ClientEvent, ClientHandle, Publisher, SubscribeOptions, Subscription,
     TopicEvent, Value,
 };
-pub use orion_nt4_gateway::{Counters, Entry as MappingEntry, Mapping};
+pub use orion_nt4_gateway::{
+    Counters, Entry as MappingEntry, FragmentStatus, Fragments, Mapping, OWNER_MAX, Outcome,
+};
 use orion_nt4_gateway::{Entry, Far, Mapped, NoFar};
 use orion_server::Sessions;
 use tokio::sync::Notify;
@@ -418,16 +420,20 @@ impl ClientGateway {
                 && live.config.name == config.name
         });
         if same_server && let Some(live) = inner.live.as_mut() {
-            let new_publish_len = config.mapping.publish.len();
             let mut far = live.far.borrow_mut();
-            inner.mapped.borrow_mut().reconfigure(
+            let origins = inner.mapped.borrow_mut().reconfigure(
                 config.mapping.publish.clone(),
                 &config.mapping.accept,
                 config.mapping.max_payload,
                 &mut *far,
                 sessions,
             )?;
-            far.published = (0..new_publish_len).map(|_| None).collect();
+            // A field that carried on keeps its publication, at its new place.
+            let mut old = std::mem::take(&mut far.published);
+            far.published = origins
+                .iter()
+                .map(|from| from.and_then(|from| old.get_mut(from).and_then(Option::take)))
+                .collect();
             let names: Vec<&str> = config
                 .mapping
                 .accept
@@ -459,6 +465,8 @@ impl ClientGateway {
             &mut NoFar,
             sessions,
         )?;
+        // A new connection has none of the fields: each is announced again.
+        inner.mapped.borrow_mut().resend_all();
         if inner.live.take().is_some() {
             (inner.told)(None);
         }

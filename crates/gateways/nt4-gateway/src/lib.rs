@@ -25,6 +25,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod convert;
+mod fragments;
 mod mapped;
 mod mapping;
 
@@ -42,6 +43,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+pub use fragments::{FragmentStatus, Fragments, OWNER_MAX, Outcome};
 pub use mapped::{Counters, Far, Mapped, NoFar};
 pub use mapping::{EVERY_MAX_HZ, Entry, Mapping, Nt4Config, Nt4Listen, field_type};
 pub use orion_nt4::{SUBPROTOCOL_V4_0, SUBPROTOCOL_V4_1};

@@ -18,7 +18,7 @@ use orion_nt4::{
 use orion_scratch::Scratch;
 use tokio::time::timeout;
 
-const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
 const MAPPING: &str = "\
 nt4.listen = 127.0.0.1:0
@@ -30,9 +30,9 @@ nt4.accept = panel.setpoint:value=double@/Panel/setpoint, panel.setpoint:mode=st
 ";
 
 /// A comm core with the gateway, in a thread of its own, until dropped.
-struct Board {
-    socket: PathBuf,
-    nt4: SocketAddr,
+pub(crate) struct Board {
+    pub(crate) socket: PathBuf,
+    pub(crate) nt4: SocketAddr,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Last: the thread is joined before it goes, so nothing uses the directory after.
@@ -40,7 +40,7 @@ struct Board {
 }
 
 impl Board {
-    fn start(name: &str) -> Self {
+    pub(crate) fn start(name: &str) -> Self {
         Self::start_on(name, false)
     }
 
@@ -105,15 +105,15 @@ impl Drop for Board {
 
 /// What the programs on the board are told to do, and what they read.
 #[derive(Default)]
-struct Told {
-    stop: AtomicBool,
+pub(crate) struct Told {
+    pub(crate) stop: AtomicBool,
     /// Each time this goes up the alarm is published once.
     alarms: AtomicU32,
 }
 
 /// The programs on the board: a tank that publishes its level all the time and an alarm
 /// when told, and a panel reader that reports what is published as `panel.setpoint`.
-fn programs(socket: &Path, told: &Told, read: &mpsc::Sender<(u16, Vec<u8>)>) {
+pub(crate) fn programs(socket: &Path, told: &Told, read: &mpsc::Sender<(u16, Vec<u8>)>) {
     let orion = Orion::connect(&Address::Local(socket.to_owned()), "tank").expect("connect");
     let mut level = orion
         .declare(&TopicDecl {
@@ -180,7 +180,7 @@ fn programs(socket: &Path, told: &Told, read: &mpsc::Sender<(u16, Vec<u8>)>) {
     }
 }
 
-async fn connect(addr: SocketAddr, name: &str) -> Client {
+pub(crate) async fn connect(addr: SocketAddr, name: &str) -> Client {
     let mut config = ClientConfig::new("127.0.0.1", name);
     config.port = addr.port();
     let mut client = Client::start(config);
@@ -198,7 +198,7 @@ async fn connect(addr: SocketAddr, name: &str) -> Client {
 }
 
 /// The next event that `wanted` takes.
-async fn until<T>(
+pub(crate) async fn until<T>(
     topics: &mut Subscription,
     mut wanted: impl FnMut(&TopicEvent) -> Option<T>,
 ) -> T {
@@ -229,7 +229,7 @@ async fn on_the_board(read: &mpsc::Receiver<(u16, Vec<u8>)>) -> (u16, Vec<u8>) {
     .expect("a sample on the board")
 }
 
-fn value_of<'a>(event: &'a TopicEvent, topic: &str) -> Option<&'a Value> {
+pub(crate) fn value_of<'a>(event: &'a TopicEvent, topic: &str) -> Option<&'a Value> {
     match event {
         TopicEvent::Value { name, value, .. } if name == topic => Some(value),
         _ => None,

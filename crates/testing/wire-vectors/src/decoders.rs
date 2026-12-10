@@ -142,6 +142,8 @@ decoders! {
     NT4_CONFIG_SET => peers::Nt4ConfigSet,
     NT4_CONFIG => peers::Nt4ConfigState,
     NT4_CONFIG_ASK => peers::Nt4ConfigAsk,
+    NT4_FRAGMENT_SET => peers::Nt4Fragment,
+    NT4_FRAGMENT => peers::Nt4FragmentState,
 }
 
 /// List elements decode separately from their bodies, so they get their own turn.
@@ -172,7 +174,10 @@ fn decode_elements(concept: Concept, bytes: &[u8]) {
             exercise::<peers::OperatorEntry>(bytes);
         }
         Concept::Security => exercise::<peers::PrecheckLine>(bytes),
-        Concept::Board => exercise::<peers::Nt4Rule>(bytes),
+        Concept::Board => {
+            exercise::<peers::Nt4Rule>(bytes);
+            exercise::<peers::Nt4FragmentStatus>(bytes);
+        }
         Concept::Session
         | Concept::Files
         | Concept::Actions

@@ -388,3 +388,33 @@ fn a_level_11_board_is_never_asked_for_or_sent_nt4_config() {
         assert!(error.to_string().contains("level 12"), "{error}");
     }
 }
+
+/// A board one level below mapping fragments is never sent one.
+#[test]
+fn a_level_12_board_is_never_sent_an_nt4_fragment() {
+    let dir = orion_scratch::Scratch::new("older-level-12");
+    let board = orion_stubs::Board::start_with(
+        &dir,
+        orion_stubs::Options {
+            level: 12,
+            ..orion_stubs::Options::default()
+        },
+    );
+    let orion =
+        Orion::connect(&orion::Address::Local(board.socket().to_owned()), "tool").expect("connect");
+    let error = orion
+        .set_nt4_fragment("addon-keys", &["addon.result:v=double@/Addon/v"], &[])
+        .expect_err("sent");
+    assert!(
+        matches!(
+            &error,
+            Error::Client(ClientError::Level {
+                feature: Feature::Nt4Fragment,
+                needs: 13,
+                node: 12
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("level 13"), "{error}");
+}

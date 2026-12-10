@@ -194,6 +194,8 @@ kinds! {
         NT4_CONFIG_SET = 0xC3,
         NT4_CONFIG = 0xC4,
         NT4_CONFIG_ASK = 0xC5,
+        NT4_FRAGMENT_SET = 0xC6,
+        NT4_FRAGMENT = 0xC7,
     }
 }
 

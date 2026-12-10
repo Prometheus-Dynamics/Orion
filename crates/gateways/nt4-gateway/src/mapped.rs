@@ -461,9 +461,13 @@ impl Mapped {
 
     /// Replaces the mapped fields and accepted topics live. Unchanged accepted topics keep their
     /// shared-memory rings without disrupting subscribers; removed or changed ones are withdrawn
-    /// cleanly; previously live outgoing NT4 topics are withdrawn on `far`.
+    /// cleanly. An outgoing field whose rule is unchanged carries on as it was, its NT4 topic
+    /// still announced; one removed or changed is withdrawn on `far`.
     ///
     /// Validates every accepted type and external topic-name collision before mutating live state.
+    ///
+    /// Returns, for each field that now goes to NT4, the place it had before if it carried on:
+    /// a far side that keeps something by place moves it there.
     ///
     /// # Errors
     ///
@@ -476,7 +480,7 @@ impl Mapped {
         max_payload: u32,
         far: &mut dyn Far,
         mut sessions: Option<&mut Sessions>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<Vec<Option<usize>>> {
         struct Desired {
             name: TopicName,
             fields: Vec<(String, FieldType)>,
@@ -515,13 +519,6 @@ impl Mapped {
                         format!("nt4.accept {}: AlreadyExists", item.name),
                     ));
                 }
-            }
-        }
-        // Withdraw every live outgoing NT4 publication before replacing the outgoing list.
-        for (at, field) in self.out.iter_mut().enumerate() {
-            if field.live {
-                far.withdraw(at, &field.entry);
-                field.live = false;
             }
         }
         // Partition existing accepted publishers: reuse those whose schema is identical, and
@@ -591,7 +588,38 @@ impl Mapped {
             };
             publishers.push(declared);
         }
-        self.out = publish.into_iter().map(Out::new).collect();
+        // Fields whose rule is unchanged carry on; the rest are withdrawn, at their old places.
+        let mut old: Vec<Option<Out>> = std::mem::take(&mut self.out)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut origins = Vec::with_capacity(publish.len());
+        let mut out = Vec::with_capacity(publish.len());
+        for entry in publish {
+            let kept = old
+                .iter_mut()
+                .enumerate()
+                .find(|(_, slot)| slot.as_ref().is_some_and(|field| field.entry == entry))
+                .and_then(|(at, slot)| Some((at, slot.take()?)));
+            match kept {
+                Some((at, field)) => {
+                    origins.push(Some(at));
+                    out.push(field);
+                }
+                None => {
+                    origins.push(None);
+                    out.push(Out::new(entry));
+                }
+            }
+        }
+        for (at, field) in old.into_iter().enumerate() {
+            if let Some(field) = field
+                && field.live
+            {
+                far.withdraw(at, &field.entry);
+            }
+        }
+        self.out = out;
         self.accept_by_name.clear();
         self.accept_by_name.reserve(accept.len());
         for (idx, item) in accept.iter().enumerate() {
@@ -600,7 +628,16 @@ impl Mapped {
         self.accept = accept;
         self.publishers = publishers;
         self.max_payload = max_payload as usize;
-        Ok(())
+        Ok(origins)
+    }
+
+    /// Takes every field that goes to NT4 as not yet sent: for a new NT4 side, which has
+    /// none of them. Each is announced again with its newest sample.
+    pub fn resend_all(&mut self) {
+        for field in &mut self.out {
+            field.live = false;
+            field.seen = u64::MAX;
+        }
     }
 
     /// Withdraws all outgoing NT4 topics on `far` and all accepted internal topics.

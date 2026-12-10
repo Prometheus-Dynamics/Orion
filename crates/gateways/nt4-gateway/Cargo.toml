@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish = false
+autotests = false
 
 [dependencies]
 orion-broker = { path = "../../comm/broker" }
@@ -32,3 +33,8 @@ tokio = { workspace = true, features = ["rt", "time", "macros", "sync", "net"] }
 
 [lints]
 workspace = true
+
+# The integration tests, in one binary (tests/all.rs).
+[[test]]
+name = "all"
+path = "tests/all.rs"

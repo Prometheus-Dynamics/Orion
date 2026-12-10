@@ -8,11 +8,11 @@ use orion_msg_files::{
 };
 use orion_msg_peers::{
     CLOCK_MONOTONIC, EnrollChallenge, EnrollConfirm, EnrollHello, EnrollRole, GrantedAction,
-    HostName, HostNameAsk, HostNameSet, Nt4ConfigAsk, Nt4ConfigSet, Nt4ConfigState, Nt4Rule,
-    OperatorEnroll, OperatorEntry, OperatorList, OperatorState, OperatorWelcome, Operators,
-    PeerForgive, PeerObserved, PeerRevoke, PeerState, PeerStates, PeerStatus, PeerSync,
-    PrecheckLine, SecurityPrecheck, SecurityPrechecked, SecurityTo, SyncState, TimeOffer,
-    TimeReply, TimeRequest, TimeTurn,
+    HostName, HostNameAsk, HostNameSet, Nt4ConfigAsk, Nt4ConfigSet, Nt4ConfigState, Nt4Fragment,
+    Nt4FragmentState, Nt4FragmentStatus, Nt4Rule, OperatorEnroll, OperatorEntry, OperatorList,
+    OperatorState, OperatorWelcome, Operators, PeerForgive, PeerObserved, PeerRevoke, PeerState,
+    PeerStates, PeerStatus, PeerSync, PrecheckLine, SecurityPrecheck, SecurityPrechecked,
+    SecurityTo, SyncState, TimeOffer, TimeReply, TimeRequest, TimeTurn,
 };
 use orion_msg_records::{Changed, Get, Label, NodeRecord, Put, RecordClass, RecordEntry, Watch};
 use orion_msg_session::{
@@ -749,7 +749,39 @@ fn peers(out: &mut Vec<Sample>) {
             taken: 2,
             expired: 0,
             refused: 0,
+            skipped: 3,
+            missed: 4,
+            fragments: List::new(&[Nt4FragmentStatus {
+                owner: "addon-keys",
+                state: "active",
+                reason: "",
+                publish: 1,
+                accept: 1,
+            }]),
         }
     );
     sample!(out, Nt4ConfigAsk {});
+    let frag_pub = [Nt4Rule {
+        entry: "*addon-keys.result:json=string@/keys/json",
+    }];
+    let frag_acc = [Nt4Rule {
+        entry: "addon-keys.robot:yaw=double@/keys/yaw",
+    }];
+    sample!(
+        out,
+        Nt4Fragment {
+            owner: "addon-keys",
+            publish: List::new(&frag_pub),
+            accept: List::new(&frag_acc),
+        }
+    );
+    sample!(
+        out,
+        Nt4FragmentState {
+            request_seq: 11,
+            owner: "addon-keys",
+            state: "refused",
+            reason: "/keys/yaw is mapped by the board",
+        }
+    );
 }

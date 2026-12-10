@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use orion_config::Source;
-use orion_msg_peers::{Nt4ConfigAsk, Nt4ConfigSet, Nt4ConfigState, Nt4Rule};
+use orion_msg_peers::{Nt4ConfigAsk, Nt4ConfigSet, Nt4ConfigState, Nt4FragmentStatus, Nt4Rule};
 use orion_server::{
     Admits, Checked, Cx, Error, Incoming, Policy, Principal, Security, Service, SessionId,
     Sessions, What,
@@ -30,8 +30,12 @@ use tracing::{info, warn};
 use orion_nt4_client_gateway::{
     ClientGateway, Counters, Mapping, MappingEntry as Entry, Nt4ClientConfig, host_and_port,
 };
+#[cfg(feature = "nt4-client")]
+pub(crate) use orion_nt4_client_gateway::{FragmentStatus, Fragments};
 #[cfg(all(feature = "nt4", not(feature = "nt4-client")))]
 use orion_nt4_gateway::{Counters, Entry, Mapping};
+#[cfg(all(feature = "nt4", not(feature = "nt4-client")))]
+pub(crate) use orion_nt4_gateway::{FragmentStatus, Fragments};
 #[cfg(feature = "nt4")]
 use orion_nt4_gateway::{Gateway, Nt4Config, Nt4Listen};
 
@@ -214,7 +218,10 @@ fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-fn parse_entries(list: &List<'_, Nt4Rule<'_>>, key: &str) -> Result<Vec<Entry>, (Error, String)> {
+pub(crate) fn parse_entries(
+    list: &List<'_, Nt4Rule<'_>>,
+    key: &str,
+) -> Result<Vec<Entry>, (Error, String)> {
     let mut entries = Vec::new();
     for item in list.iter() {
         let rule = item.map_err(|_| (Error::Malformed, format!("{key}: malformed rule")))?;
@@ -272,6 +279,9 @@ pub(crate) struct Nt4Runtime {
     pub(crate) overridden: bool,
     pub(crate) uids: Vec<u32>,
     pub(crate) security: Security,
+    /// The mapping fragments programs on the board hold (`nt4_fragments`), applied after the
+    /// board's own mapping whenever there is a gateway.
+    pub(crate) fragments: Fragments,
 }
 
 impl std::fmt::Debug for Nt4Runtime {
@@ -293,13 +303,14 @@ struct Snapshot {
     publish: Vec<String>,
     accept: Vec<String>,
     counters: Counters,
+    fragments: Vec<FragmentStatus>,
 }
 
 impl Nt4Runtime {
     fn snapshot(&self) -> Snapshot {
         #[cfg(feature = "nt4")]
         if let Some(gateway) = self.server.borrow().as_ref() {
-            let mapping = gateway.mapping();
+            let mapping = self.fragments.board(&gateway.mapping());
             let server = match gateway.listen() {
                 Nt4Listen::Port(_) => gateway.local_addr().to_string(),
                 Nt4Listen::Ws => "ws".to_owned(),
@@ -315,6 +326,7 @@ impl Nt4Runtime {
                 publish: mapping.publish.iter().map(ToString::to_string).collect(),
                 accept: mapping.accept.iter().map(ToString::to_string).collect(),
                 counters: gateway.counters(),
+                fragments: self.fragments.status(),
             };
         }
         #[cfg(feature = "nt4-client")]
@@ -322,22 +334,19 @@ impl Nt4Runtime {
             && let Some(cfg) = gateway.config()
         {
             let server = format_host_port(&cfg.host, cfg.port);
+            let mapping = self.fragments.board(&cfg.mapping);
             return Snapshot {
                 mode: "client",
                 server,
                 name: cfg.name,
-                period_ms: cfg.mapping.period.as_millis() as u32,
-                max_payload: cfg.mapping.max_payload,
+                period_ms: mapping.period.as_millis() as u32,
+                max_payload: mapping.max_payload,
                 connected: gateway.connected(),
                 overridden: self.overridden,
-                publish: cfg
-                    .mapping
-                    .publish
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-                accept: cfg.mapping.accept.iter().map(ToString::to_string).collect(),
+                publish: mapping.publish.iter().map(ToString::to_string).collect(),
+                accept: mapping.accept.iter().map(ToString::to_string).collect(),
                 counters: gateway.counters(),
+                fragments: self.fragments.status(),
             };
         }
         Snapshot {
@@ -351,6 +360,7 @@ impl Nt4Runtime {
             publish: Vec::new(),
             accept: Vec::new(),
             counters: Counters::default(),
+            fragments: self.fragments.status(),
         }
     }
 
@@ -387,12 +397,38 @@ impl Nt4Runtime {
         }
     }
 
-    fn answer(&self, cx: &mut Cx<'_>) -> Result<(), Error> {
+    /// Why the caller may not change NT4 here, if it may not: with security on, a program on
+    /// the board must be root's or a user `nt4.uids` lists.
+    pub(crate) fn not_listed(&self, cx: &Cx<'_>) -> Option<String> {
+        if self.security != Security::Off
+            && let Principal::Local { uid, .. } = cx.caller().principal
+            && uid != 0
+            && !self.uids.contains(&uid)
+        {
+            return Some(format!(
+                "user {uid} may not configure NT4: it is not in nt4.uids"
+            ));
+        }
+        None
+    }
+
+    pub(crate) fn answer(&self, cx: &mut Cx<'_>) -> Result<(), Error> {
         let snap = self.snapshot();
         let pub_rules: Vec<Nt4Rule<'_>> =
             snap.publish.iter().map(|entry| Nt4Rule { entry }).collect();
         let acc_rules: Vec<Nt4Rule<'_>> =
             snap.accept.iter().map(|entry| Nt4Rule { entry }).collect();
+        let fragments: Vec<Nt4FragmentStatus<'_>> = snap
+            .fragments
+            .iter()
+            .map(|f| Nt4FragmentStatus {
+                owner: &f.owner,
+                state: f.state,
+                reason: &f.reason,
+                publish: f.publish,
+                accept: f.accept,
+            })
+            .collect();
         cx.reply(&Nt4ConfigState {
             request_seq: cx.request_seq(),
             mode: snap.mode,
@@ -408,6 +444,9 @@ impl Nt4Runtime {
             taken: snap.counters.taken,
             expired: snap.counters.expired,
             refused: snap.counters.refused,
+            skipped: snap.counters.skipped,
+            missed: snap.counters.missed,
+            fragments: List::new(&fragments),
         })
     }
 
@@ -415,9 +454,11 @@ impl Nt4Runtime {
         #[cfg(feature = "nt4")]
         if let Some(boot) = self.boot_server.clone() {
             if let Some(gateway) = self.server.borrow().as_ref() {
+                let settled = self.fragments.settled(&boot.mapping);
                 gateway
-                    .reconfigure_telling(boot.mapping, sessions)
+                    .reconfigure_telling(settled.union(&boot.mapping), sessions)
                     .map_err(io_to_refusal)?;
+                self.fragments = settled;
             }
             remove_override(&self.file)?;
             self.overridden = false;
@@ -427,11 +468,14 @@ impl Nt4Runtime {
         #[cfg(feature = "nt4-client")]
         if let Some(gateway) = &self.client {
             match self.boot_client.clone() {
-                Some(boot) => {
+                Some(mut boot) => {
                     let host = boot.host.clone();
+                    let settled = self.fragments.settled(&boot.mapping);
+                    boot.mapping = settled.union(&boot.mapping);
                     gateway
                         .reconfigure_telling(boot, sessions)
                         .map_err(io_to_refusal)?;
+                    self.fragments = settled;
                     crate::nt4_client::set_host(&self.far, Some(host));
                 }
                 None => {
@@ -475,9 +519,11 @@ impl Nt4Runtime {
                 ));
             };
             let conf = format_server_conf(&mapping);
+            let settled = self.fragments.settled(&mapping);
             gateway
-                .reconfigure_telling(mapping, sessions)
+                .reconfigure_telling(settled.union(&mapping), sessions)
                 .map_err(io_to_refusal)?;
+            self.fragments = settled;
             write_atomic(&self.file, &conf)
                 .map_err(|error| (Error::Internal, format!("nt4.conf: {error}")))?;
             self.overridden = true;
@@ -511,16 +557,19 @@ impl Nt4Runtime {
                 name.to_owned()
             };
             let mapping = build_mapping(asked)?;
-            let config = Nt4ClientConfig {
+            let mut config = Nt4ClientConfig {
                 host: host.clone(),
                 port,
                 name,
                 mapping,
             };
             let conf = format_client_conf(Some(&config));
+            let settled = self.fragments.settled(&config.mapping);
+            config.mapping = settled.union(&config.mapping);
             gateway
                 .reconfigure_telling(config, sessions)
                 .map_err(io_to_refusal)?;
+            self.fragments = settled;
             crate::nt4_client::set_host(&self.far, Some(host.clone()));
             write_atomic(&self.file, &conf)
                 .map_err(|error| (Error::Internal, format!("nt4.conf: {error}")))?;
@@ -544,7 +593,7 @@ fn remove_override(file: &Path) -> Result<(), (Error, String)> {
     }
 }
 
-fn io_to_refusal(error: std::io::Error) -> (Error, String) {
+pub(crate) fn io_to_refusal(error: std::io::Error) -> (Error, String) {
     let code = match error.kind() {
         std::io::ErrorKind::AlreadyExists => Error::AlreadyExists,
         std::io::ErrorKind::InvalidInput => Error::Malformed,
@@ -579,15 +628,8 @@ impl Service for Nt4Control {
             return runtime.answer(cx);
         }
         let asked: Nt4ConfigSet<'_> = request.body()?;
-        if runtime.security != Security::Off
-            && let Principal::Local { uid, .. } = cx.caller().principal
-            && uid != 0
-            && !runtime.uids.contains(&uid)
-        {
-            return cx.refuse(
-                Error::Denied,
-                &format!("user {uid} may not configure NT4: it is not in nt4.uids"),
-            );
+        if let Some(why) = runtime.not_listed(cx) {
+            return cx.refuse(Error::Denied, &why);
         }
         if let Err((error, why)) = runtime.apply(&asked, cx.sessions()) {
             return cx.refuse(error, &why);

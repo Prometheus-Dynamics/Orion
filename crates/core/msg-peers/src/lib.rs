@@ -418,5 +418,59 @@ body! {
         pub expired: u64,
         /// Values refused because of type or size.
         pub refused: u64,
+        ;
+        /// Samples of fields marked `*` not sent because the field went over its bound (the
+        /// newest of each period still was).
+        pub skipped: u64,
+        /// Samples of fields marked `*` written over in their ring before they were read.
+        pub missed: u64,
+        /// The mapping fragments held by programs on the board, beside the board's own
+        /// mapping (`publish`, `accept`).
+        pub fragments: List<'a, Nt4FragmentStatus<'a>>,
+    }
+}
+
+body! {
+    /// One mapping fragment, as the board's NT4 status shows it.
+    pub struct Nt4FragmentStatus<'a> {
+        /// The name the fragment was sent under.
+        pub owner: &'a str,
+        /// `"active"` or `"set aside"`.
+        pub state: &'a str,
+        /// Why it is set aside, or empty.
+        pub reason: &'a str,
+        /// How many rules send to NT4.
+        pub publish: u32,
+        /// How many rules take from NT4.
+        pub accept: u32,
+    }
+}
+
+body! {
+    /// Sets, replaces or (with no rules) removes a mapping fragment: NT4 rules held by the
+    /// session that sends them, beside the board's own mapping, which they never change. It
+    /// lasts as long as the session. Only programs on the board may send one. Answered with
+    /// [`Nt4FragmentState`].
+    pub struct Nt4Fragment<'a> = kind::NT4_FRAGMENT_SET {
+        /// The fragment's name, unique on the board: who holds it, for status and refusals.
+        pub owner: &'a str,
+        /// Rules that send to NT4 (`topic:field=type@name`, `*` for every sample).
+        pub publish: List<'a, Nt4Rule<'a>>,
+        /// Rules that take from NT4.
+        pub accept: List<'a, Nt4Rule<'a>>,
+    }
+}
+
+body! {
+    /// Answers [`Nt4Fragment`]: what became of it.
+    pub struct Nt4FragmentState<'a> = kind::NT4_FRAGMENT {
+        /// The `seq` of the [`Nt4Fragment`].
+        pub request_seq: u16,
+        /// The fragment's name.
+        pub owner: &'a str,
+        /// `"active"`, `"refused"`, `"set aside"`, or `"removed"`.
+        pub state: &'a str,
+        /// For `"refused"` and `"set aside"`: why, naming the first clash. Otherwise empty.
+        pub reason: &'a str,
     }
 }

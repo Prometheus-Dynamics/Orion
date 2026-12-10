@@ -35,6 +35,8 @@ mod network;
 mod nt4_client;
 #[cfg(any(feature = "nt4", feature = "nt4-client"))]
 mod nt4_control;
+#[cfg(any(feature = "nt4", feature = "nt4-client"))]
+mod nt4_fragments;
 #[cfg(feature = "nt4")]
 mod nt4_ws;
 #[cfg(feature = "offers")]
@@ -522,13 +524,15 @@ impl CommCore {
                 overridden: nt4_loaded.overridden,
                 uids: nt4_control::uids(&settings.nt4_uids, Path::new("/etc/passwd")),
                 security,
+                fragments: nt4_control::Fragments::default(),
             }));
             #[cfg(feature = "offers")]
             {
                 let shown = runtime.clone();
                 later.line(move || shown.borrow().line());
             }
-            comm.add_service(nt4_control::Nt4Control(runtime));
+            comm.add_service(nt4_control::Nt4Control(runtime.clone()));
+            comm.add_service(nt4_fragments::Nt4Fragments(runtime));
         }
         #[cfg(feature = "discovery")]
         let discovery = match (settings.discovery, peer_addr) {

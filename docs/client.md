@@ -270,7 +270,10 @@ needed to read it. A node below level 11 is not asked either way (`Error::Level`
 gateway configuration ([`comm.md`](comm.md), "Changing the NT4 gateway live"), persisted in
 `<state.dir>/nt4.conf` and applied without restarting the comm core. Setting or resetting needs
 `nt4.set` with security on (or root / `nt4.uids` on the board); reading needs no grant. A node
-below level 12 is not asked (`Error::Level`, `Feature::Nt4Config`).
+below level 12 is not asked (`Error::Level`, `Feature::Nt4Config`). `set_nt4_fragment(owner,
+publish, accept)` holds NT4 rules of this program's beside the board's mapping for as long as its
+session lasts ([`comm.md`](comm.md), "Mapping fragments"), answered `active`, `refused` (naming the
+first clash), `set aside` or `removed`. It needs a node at level 13 (`Feature::Nt4Fragment`).
 
 ### Embedded local Orion + NT4 server (`local-server` feature)
 

@@ -138,3 +138,67 @@ fn samples_written_over_before_a_turn_are_counted_missed() {
     assert_eq!(values, (14..=21).map(|n| n as f64).collect::<Vec<_>>());
     assert_eq!(mapped.counters().missed, 12);
 }
+
+/// An NT4 side that records which places were set and which names withdrawn.
+#[derive(Default)]
+struct Places {
+    set: Vec<(usize, String)>,
+    withdrawn: Vec<(usize, String)>,
+}
+
+impl Far for Places {
+    fn set(
+        &mut self,
+        at: usize,
+        entry: &Entry,
+        _value: orion_nt4::Value,
+        _at_ns: u64,
+        _first: bool,
+    ) -> bool {
+        self.set.push((at, entry.nt_name.clone()));
+        true
+    }
+
+    fn withdraw(&mut self, at: usize, entry: &Entry) {
+        self.withdrawn.push((at, entry.nt_name.clone()));
+    }
+}
+
+#[test]
+fn a_field_whose_rule_is_unchanged_carries_on_through_a_reconfigure() {
+    let (mut mapped, mut publisher) = mapped("src:v=double@/v", 8);
+    let rule = |text: &str| -> Entry { text.parse().expect("rule") };
+    let mut far = Places::default();
+    publish(&mut publisher, 1, 1);
+    mapped.turn(&mut far);
+    assert_eq!(far.set, [(0, "/v".to_owned())]);
+
+    // Another field goes before it: it carries on, at its new place, and is not sent again.
+    let origins = mapped
+        .reconfigure(
+            vec![rule("src:v=double@/w"), rule("src:v=double@/v")],
+            &[],
+            1024,
+            &mut far,
+            None,
+        )
+        .expect("reconfigure");
+    assert_eq!(origins, [None, Some(0)]);
+    assert!(far.withdrawn.is_empty(), "{:?}", far.withdrawn);
+    far.set.clear();
+    mapped.turn(&mut far);
+    assert_eq!(far.set, [(0, "/w".to_owned())]);
+
+    // It goes: withdrawn at the place it had; the other carries on.
+    let origins = mapped
+        .reconfigure(vec![rule("src:v=double@/w")], &[], 1024, &mut far, None)
+        .expect("reconfigure");
+    assert_eq!(origins, [Some(0)]);
+    assert_eq!(far.withdrawn, [(1, "/v".to_owned())]);
+
+    // A new NT4 side has none of them: each is sent again.
+    mapped.resend_all();
+    far.set.clear();
+    mapped.turn(&mut far);
+    assert_eq!(far.set, [(0, "/w".to_owned())]);
+}

@@ -204,6 +204,7 @@ pub(crate) struct State {
     prechecked: Option<(u16, Vec<String>)>,
     named: Option<(u16, HostNameNow)>,
     nt4: Option<(u16, Nt4ConfigNow)>,
+    fragment: Option<(u16, Nt4FragmentNow)>,
     /// Whether this program offers its clock: it answers the board's `TimeRequest`.
     offering: bool,
     /// The board's answer to the offer: its `seq`, and how often it will ask.
@@ -222,6 +223,7 @@ impl Handler for State {
             kind::SECURITY_PRECHECKED,
             kind::HOST_NAME,
             kind::NT4_CONFIG,
+            kind::NT4_FRAGMENT,
             kind::TIME_REQUEST,
             kind::TIME_TURN,
         ]
@@ -258,6 +260,8 @@ impl Handler for State {
                 said: answer.said.to_owned(),
             };
             self.named = Some((answer.request_seq, now));
+        } else if frame.kind() == kind::NT4_FRAGMENT {
+            self.fragment = Some(fragment::answered(frame.body()?));
         } else if frame.kind() == kind::NT4_CONFIG {
             let answer: Nt4ConfigState<'_> = frame.body()?;
             let now = Nt4ConfigNow {
@@ -284,6 +288,9 @@ impl Handler for State {
                 taken: answer.taken,
                 expired: answer.expired,
                 refused: answer.refused,
+                skipped: answer.skipped,
+                missed: answer.missed,
+                fragments: fragment::infos(&answer.fragments),
             };
             self.nt4 = Some((answer.request_seq, now));
         } else if frame.kind() == kind::PEER_STATES {
@@ -538,7 +545,18 @@ pub struct Nt4ConfigNow {
     pub expired: u64,
     /// Values refused because of type or size.
     pub refused: u64,
+    /// Samples of fields marked `*` not sent because the field went over its bound (0 from a
+    /// node below level 13).
+    pub skipped: u64,
+    /// Samples of fields marked `*` written over before they were read.
+    pub missed: u64,
+    /// The mapping fragments programs on the board hold, beside `publish` and `accept`.
+    pub fragments: Vec<Nt4FragmentInfo>,
 }
+
+#[path = "nt4_fragment.rs"]
+mod fragment;
+pub use fragment::{Nt4FragmentInfo, Nt4FragmentNow};
 
 pub(crate) enum Nt4Action<'a> {
     Ask,

@@ -589,6 +589,9 @@ impl LocalNt4 {
             taken: status.counters.taken,
             expired: status.counters.expired,
             refused: status.counters.refused,
+            skipped: 0,
+            missed: 0,
+            fragments: List::new(&[]),
         })
     }
 }

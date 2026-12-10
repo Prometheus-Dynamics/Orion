@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish = false
+autotests = false
 
 [dependencies]
 orion-broker = { path = "../../comm/broker" }
@@ -30,3 +31,8 @@ rustix = { version = "1", default-features = false, features = ["std", "time"] }
 
 [lints]
 workspace = true
+
+# The integration tests, in one binary (tests/all.rs).
+[[test]]
+name = "all"
+path = "tests/all.rs"

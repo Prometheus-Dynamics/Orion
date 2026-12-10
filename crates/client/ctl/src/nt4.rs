@@ -35,9 +35,21 @@ fn told(now: &Nt4ConfigNow, out: &mut dyn Write) -> Done {
     if now.mode != "off" {
         writeln!(
             out,
-            "counters    sent={} taken={} expired={} refused={}",
-            now.sent, now.taken, now.expired, now.refused
+            "counters    sent={} taken={} expired={} refused={} skipped={} missed={}",
+            now.sent, now.taken, now.expired, now.refused, now.skipped, now.missed
         )?;
+    }
+    for fragment in &now.fragments {
+        write!(
+            out,
+            "fragment    {} {} publish={} accept={}",
+            fragment.owner, fragment.state, fragment.publish, fragment.accept
+        )?;
+        if fragment.reason.is_empty() {
+            writeln!(out)?;
+        } else {
+            writeln!(out, " ({})", fragment.reason)?;
+        }
     }
     Ok(())
 }

@@ -15,11 +15,11 @@ use orion_config::Source;
 use orion_nt4::{Properties, Server, ServerConfig, ServerHandle, Value};
 use orion_scratch::Scratch;
 
-const WAIT: Duration = Duration::from_secs(15);
+pub(crate) const WAIT: Duration = Duration::from_secs(15);
 
 /// A comm core that joins the NT4 server on `port`, in a thread of its own, until dropped.
-struct Board {
-    socket: PathBuf,
+pub(crate) struct Board {
+    pub(crate) socket: PathBuf,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Last: the thread is joined before it goes, so nothing uses the directory after.
@@ -27,7 +27,7 @@ struct Board {
 }
 
 impl Board {
-    fn start(name: &str, port: u16) -> Self {
+    pub(crate) fn start(name: &str, port: u16) -> Self {
         Self::start_with(name, port, "")
     }
 
@@ -79,14 +79,14 @@ impl Drop for Board {
 }
 
 #[derive(Default)]
-struct Told {
-    stop: AtomicBool,
+pub(crate) struct Told {
+    pub(crate) stop: AtomicBool,
     alarms: AtomicU32,
 }
 
 /// The programs on the board: a tank that publishes its level all the time and an alarm
 /// when told, and a reader of `robot.state` that reports what it reads.
-fn programs(socket: &Path, told: &Told, read: &mpsc::Sender<(u16, Vec<u8>)>) {
+pub(crate) fn programs(socket: &Path, told: &Told, read: &mpsc::Sender<(u16, Vec<u8>)>) {
     let orion = Orion::connect(&Address::Local(socket.to_owned()), "tank").expect("connect");
     let mut level = orion
         .declare(&TopicDecl {
@@ -137,7 +137,7 @@ fn programs(socket: &Path, told: &Told, read: &mpsc::Sender<(u16, Vec<u8>)>) {
     }
 }
 
-async fn server(port: u16) -> Server {
+pub(crate) async fn server(port: u16) -> Server {
     let config = ServerConfig {
         bind: format!("127.0.0.1:{port}").parse().expect("addr"),
         ..ServerConfig::default()
@@ -156,7 +156,7 @@ async fn server(port: u16) -> Server {
     }
 }
 
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let tried = Instant::now();
     while !done() {
         assert!(tried.elapsed() < WAIT, "{what} never happened");

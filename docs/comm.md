@@ -428,11 +428,38 @@ be changed live over a session without restarting the comm core: `Orion::set_nt4
 - **Kept** atomically in `<state.dir>/nt4.conf` and reloaded on start so changes survive a reboot.
   `reset` removes the file and restores the boot `orion.conf` settings.
 - **Hot reload:** updating mappings on the same `nt4.server` (or in `nt4.listen` server mode)
-  unpublishes removed NT4 topics, updates subscriptions, and reuses unchanged `nt4.accept`
-  shared-memory rings without disrupting subscribers or dropping the WebSocket connection.
+  unpublishes removed NT4 topics, keeps those whose rule is unchanged announced as they were,
+  updates subscriptions, and reuses unchanged `nt4.accept` shared-memory rings without disrupting subscribers or dropping the WebSocket connection.
   Changing `nt4.server` cleanly closes the old client session, clears any stale clock offset, and
   connects to the new server (also updating the `nt4` NTP source host if configured). Invalid
   mappings or colliding topic names are refused before mutating live state.
+- **Counters:** the status has `sent`, `taken`, `expired` and `refused`, and for fields marked
+  `*`, `skipped` (over the bound) and `missed` (written over in the ring before they were read):
+  a link losing results shows there.
+
+### Mapping fragments
+
+A program on the board can hold NT4 rules of its own beside the board's mapping:
+`Orion::set_nt4_fragment(owner, publish, accept)` (`Nt4Fragment`, answered `Nt4FragmentState`,
+level 13).
+
+- **Who may:** programs on the board only; with security on, root's and those of the users
+  `nt4.uids` lists.
+- **Beside, never instead:** the gateway maps the board's rules and every active fragment's after
+  them, with the board's period and `max_payload`. A fragment never changes the board's mapping
+  or another fragment. Two layers clash when they map the same NT4 name, take from NT4 into the
+  same topic, or one sends a topic the other takes. A fragment that clashes is `refused` whole,
+  the reason naming the first clash.
+- **The board wins later:** a board mapping set live that clashes with a fragment is applied, and
+  the fragment is `set aside`, its NT4 topics withdrawn. It is active again by itself once the
+  clash is gone.
+- **Held by its session:** sending the same `owner` again from the same session replaces it; no
+  rules removes it; a name another session holds is refused. When the session ends the fragment
+  goes. Nothing keeps it: the comm core starts with none, and a program sends its fragment again
+  each time it connects.
+- **The board's topics stay:** a fragment coming, changing or going announces and withdraws only
+  its own fields. `orion nt4 show` and `Nt4ConfigState` list the board's rules and, apart, each
+  fragment with its state and rule counts.
 
 **The server's clock is a shared base.** NT4 gives each client the server's clock, in
 microseconds, and every value a time on it. That clock is not a date: on a controller it
