@@ -477,10 +477,11 @@ times on, with no date anywhere.
   know the server's clock yet, is taken as when the value was taken.
 - **The client form asks for what it accepts within 5 ms:** it subscribes with a `periodic` of
   5 ms. With none, a server sends a subscription's values every 100 ms (NT4's default), so a
-  value set there reached the board up to 100 ms later; against the desktop ntcore of the robot
-  library, set to read on the board went from p50 93 ms to 4 to 10 ms.
+  value set there reached the board up to 100 ms later: against the robot library's 2026 desktop
+  ntcore, set to read on the board went from p50 93 ms to 4 to 10 ms. Its 2027 ntcore sends at
+  its own flush whatever the `periodic` (p50 2 to 3 ms either way).
 - **A check against the robot library's own server:** `crates/testing/nt4-reference` builds
-  ntcore (pinned by sha256) into a small NT4 server driven by lines on stdin, and
+  its 2027 ntcore (2027.0.0-alpha-8, pinned by sha256) into a small NT4 server driven by lines on stdin, and
   `nt4-reference-check` runs the client form against it: the four types the robot library
   uses both ways, `*` at 120 a second stamped on the server's clock, the server restarting, and
   a fragment set and withdrawn. It is run by hand; the gate does not fetch ntcore.

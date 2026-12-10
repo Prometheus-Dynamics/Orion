@@ -1,10 +1,13 @@
-// A reference NT4 server: WPILib's desktop ntcore, standing in for the robot, driven by lines on
+// A reference NT4 server: WPILib's desktop ntcore (2027), standing in for the robot, driven by lines on
 // stdin and saying what it sees on stdout, one line each. Built by build.sh.
 //
 //   nt4-reference-server PORT [PERSIST_FILE]     serves NT4 on 127.0.0.1:PORT, then says `ready PORT`
 //
 // Commands (stdin):
-//   now                          -> `now US`: the server's clock (nt::Now), microseconds
+// Every time here is in microseconds on the server's clock, NT4's own unit on the wire. 2027's
+// ntcore counts in nanoseconds (2026's in microseconds since 1970): converted at the edge.
+//
+//   now                          -> `now US`: the server's clock
 //   set NAME TYPE VALUE          sets NAME as the server and flushes, as a robot loop does each
 //                                time round; TYPE double, double[], string, string[],
 //                                int, boolean. Arrays: items split by `|` (`1.5|2|3`, `a|b`). A
@@ -27,15 +30,21 @@
 #include <string_view>
 #include <vector>
 
-#include <networktables/GenericEntry.h>
-#include <networktables/MultiSubscriber.h>
-#include <networktables/NetworkTableInstance.h>
-#include <networktables/NetworkTableValue.h>
-#include <ntcore_cpp.h>
+#include <wpi/nt/GenericEntry.hpp>
+#include <wpi/nt/MultiSubscriber.hpp>
+#include <wpi/nt/NetworkTableInstance.hpp>
+#include <wpi/nt/NetworkTableValue.hpp>
+#include <wpi/nt/ntcore_cpp.hpp>
+
+namespace nt = wpi::nt;
 
 namespace {
 
 std::mutex out_lock;
+
+/// ntcore's time (ns) in microseconds, and back.
+int64_t micros(int64_t nanos) { return nanos / 1000; }
+int64_t nanos(int64_t micros) { return micros * 1000; }
 
 void say(const std::string& line) {
   std::lock_guard<std::mutex> guard{out_lock};
@@ -152,8 +161,8 @@ int main(int argc, char** argv) {
   unsigned int port = static_cast<unsigned int>(std::stoul(argv[1]));
   std::string persist = argc > 2 ? argv[2] : "/dev/null";
   auto inst = nt::NetworkTableInstance::Create();
-  // NT3's port is not served: 0 asks for none in use.
-  inst.StartServer(persist, "127.0.0.1", 0, port);
+  // Not announced by mDNS.
+  inst.StartServer(persist, "127.0.0.1", "", port);
   say("ready " + std::to_string(port));
 
   std::map<std::string, nt::GenericPublisher> publishers;
@@ -164,11 +173,12 @@ int main(int argc, char** argv) {
     std::string command;
     words >> command;
     if (command == "now") {
-      say("now " + std::to_string(nt::Now()));
+      say("now " + std::to_string(micros(nt::Now())));
     } else if (command == "set" || command == "setat") {
       int64_t time = 0;
       if (command == "setat") {
         words >> time;
+        time = nanos(time);
       }
       std::string name, type, value;
       words >> name >> type;
@@ -186,19 +196,20 @@ int main(int argc, char** argv) {
           inst, prefixes,
           nt::PubSubOptions{.periodic = 0.005, .sendAll = true, .keepDuplicates = true});
       inst.AddListener(
-          *subscriber, nt::EventFlags::kTopic | nt::EventFlags::kValueAll | nt::EventFlags::kImmediate,
+          *subscriber, nt::EventFlags::TOPIC | nt::EventFlags::VALUE_ALL | nt::EventFlags::IMMEDIATE,
           [](const nt::Event& event) {
             if (const auto* info = event.GetTopicInfo()) {
-              if (event.flags & nt::EventFlags::kPublish) {
+              if (event.flags & nt::EventFlags::PUBLISH) {
                 say("ann " + info->name + " " + info->type_str);
-              } else if (event.flags & nt::EventFlags::kUnpublish) {
+              } else if (event.flags & nt::EventFlags::UNPUBLISH) {
                 say("unann " + info->name);
               }
             } else if (const auto* data = event.GetValueEventData()) {
               auto info = nt::GetTopicInfo(data->topic);
               say("val " + info.name + " " + info.type_str + " " +
-                  std::to_string(data->value.time()) + " " +
-                  std::to_string(data->value.server_time()) + " " + render(data->value));
+                  std::to_string(micros(data->value.time())) + " " +
+                  std::to_string(micros(data->value.server_time())) + " " +
+                  render(data->value));
             }
           });
       watching.push_back(std::move(subscriber));
