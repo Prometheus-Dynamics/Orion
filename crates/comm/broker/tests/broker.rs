@@ -28,9 +28,9 @@ pub(crate) fn run(test: impl Future<Output = ()>) {
 }
 
 pub(crate) struct Board {
-    comm: Comm,
+    pub(crate) comm: Comm,
     connector: MemConnector,
-    topics: std::rc::Rc<std::cell::RefCell<orion_broker::Topics>>,
+    pub(crate) topics: std::rc::Rc<std::cell::RefCell<orion_broker::Topics>>,
 }
 
 pub(crate) fn board(security: Security, config: BrokerConfig) -> Board {

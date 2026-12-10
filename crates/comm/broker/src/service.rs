@@ -282,6 +282,32 @@ fn tell_publisher(
     let _ = sessions.send(publisher, &demand, Delivery::Must);
 }
 
+/// Tells a topic's publisher, which has the ring, to ring the waker `key` after each write
+/// (`present`), or no longer to. Nothing about subscribers: a waker is not one.
+pub(crate) fn tell_waker(
+    sessions: &mut Sessions,
+    publisher: SessionId,
+    topic: &Topic,
+    key: u32,
+    present: bool,
+) {
+    let bell = Bell {
+        handle: topic.id.0,
+        subscriber: key,
+        present,
+    };
+    if !present {
+        let _ = sessions.send(publisher, &bell, Delivery::Must);
+        return;
+    }
+    let Some((_, eventfd, page)) = topic.wakers.iter().find(|(k, _, _)| *k == key) else {
+        return;
+    };
+    if let (Ok(eventfd), Ok(page)) = (eventfd.try_clone(), page.try_clone()) {
+        let _ = sessions.send_with_fds(publisher, &bell, [eventfd, page], Delivery::Must);
+    }
+}
+
 /// Hands the ring of another node's topic to everyone here who subscribes to it, or, if it
 /// is the ring they already have, tells them it is live again.
 pub(crate) fn mirror_declared(topic: &Topic, resumed: bool, sessions: &mut Sessions) {
@@ -449,6 +475,11 @@ fn declare(
             false
         };
         tell_publisher(sessions, from, shared, id, count, subscription, send_bell);
+    }
+    if shared {
+        for (key, _, _) in &topic.wakers {
+            tell_waker(sessions, from, topic, *key, true);
+        }
     }
     topics.tell(id, |watcher, topic| watcher.declared(topic, sessions));
     if new {

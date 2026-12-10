@@ -451,6 +451,7 @@ impl CommCore {
                 }
                 let on = topics.clone();
                 let slot = nt4_server_slot.clone();
+                let wake_comm = comm.downgrade();
                 ways::now_or_later(
                     "the NT4 way in",
                     format!("{listen:?}"),
@@ -465,6 +466,7 @@ impl CommCore {
                         }
                     },
                     move |gateway| {
+                        gateway.wake_through(wake_comm.clone());
                         *slot.borrow_mut() = Some(Rc::clone(gateway));
                         #[cfg(feature = "ws")]
                         return incoming.map(|incoming| nt4_ws::forward(gateway, incoming));
@@ -504,6 +506,9 @@ impl CommCore {
                     None => Some(Rc::new(nt4_client::idle(&topics, far.clone()))),
                 }
             };
+            if let Some(client) = &client {
+                client.wake_through(comm.downgrade());
+            }
             (client, far)
         };
 

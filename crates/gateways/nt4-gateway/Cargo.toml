@@ -17,10 +17,11 @@ orion-nt4 = { path = "../nt4", default-features = false, features = ["server"] }
 orion-server = { path = "../../comm/server" }
 orion-ws = { path = "../../comm/ws" }
 shm-ring = { workspace = true }
+shm-ring-doorbell = { workspace = true }
 orion-types = { path = "../../core/types" }
 orion-values = { path = "../../core/values" }
 orion-wire = { path = "../../core/wire" }
-tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
 tracing.workspace = true
 
 [dev-dependencies]

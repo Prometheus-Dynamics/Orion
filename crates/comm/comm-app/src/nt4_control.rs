@@ -45,7 +45,7 @@ pub(crate) const NT4_SET: &str = "nt4.set";
 /// Filename under `state.dir` holding the persisted runtime NT4 override.
 const OVERRIDE_FILE: &str = "nt4.conf";
 
-const DEFAULT_PERIOD_MS: u32 = 20;
+const DEFAULT_PERIOD_MS: u32 = 100;
 const DEFAULT_MAX_PAYLOAD: u32 = 1024;
 #[cfg(feature = "nt4-client")]
 const DEFAULT_CLIENT_NAME: &str = "orion";

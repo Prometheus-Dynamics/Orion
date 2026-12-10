@@ -10,3 +10,5 @@ mod broker;
 mod names;
 #[path = "processes.rs"]
 mod processes;
+#[path = "wakers.rs"]
+mod wakers;

@@ -132,6 +132,13 @@ impl Comm {
         f(&mut self.core.borrow_mut().sessions)
     }
 
+    /// As [`Comm::with_sessions`], unless the sessions are in use, as they are while a
+    /// service handles a request: `None` then.
+    pub fn try_with_sessions<R>(&self, f: impl FnOnce(&mut Sessions) -> R) -> Option<R> {
+        let mut core = self.core.try_borrow_mut().ok()?;
+        Some(f(&mut core.sessions))
+    }
+
     /// The last sessions the comm core ended, oldest first, with why. A session its own
     /// program closed is not one.
     #[must_use]

@@ -25,11 +25,11 @@ use orion_nt4::{
     Client, ClientConfig, ClientEvent, ClientHandle, Publisher, SubscribeOptions, Subscription,
     TopicEvent, Value,
 };
+use orion_nt4_gateway::{CommSlot, Entry, Far, Mapped, NoFar, STAMP_WITHIN_US, Waking, taken_at};
 pub use orion_nt4_gateway::{
     Counters, Entry as MappingEntry, FragmentStatus, Fragments, Mapping, OWNER_MAX, Outcome,
 };
-use orion_nt4_gateway::{Entry, Far, Mapped, NoFar, STAMP_WITHIN_US, taken_at};
-use orion_server::Sessions;
+use orion_server::{Sessions, WeakComm};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
@@ -203,6 +203,7 @@ pub struct ClientGateway {
 struct Inner {
     mapped: Rc<RefCell<Mapped>>,
     told: Rc<dyn Fn(Option<FarClock>)>,
+    comm: CommSlot,
     live: Option<Live>,
 }
 
@@ -237,6 +238,7 @@ fn spawn_live(
     mapped: &Rc<RefCell<Mapped>>,
     config: Nt4ClientConfig,
     told: Rc<dyn Fn(Option<FarClock>)>,
+    comm: CommSlot,
 ) -> std::io::Result<Live> {
     let fields = config.mapping.publish.len();
     let mut client_config = ClientConfig::new(config.host.clone(), config.name.clone());
@@ -275,15 +277,20 @@ fn spawn_live(
     let task_pending_sub = pending_sub.clone();
     let task_period = period.clone();
     let task_wake = wake.clone();
+    let mut waking = Waking::new(mapped.borrow().topics(), comm);
     let (host, port) = (config.host.clone(), config.port);
     let task = tokio::task::spawn_local(async move {
         let mut interval = tokio::time::interval(task_period.get());
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let poll_out = task_mapped.borrow().has_outgoing();
+            waking.tell(&task_mapped.borrow());
             tokio::select! {
                 _ = interval.tick(), if poll_out => {
                     task_mapped.borrow_mut().turn(&mut *task_far.borrow_mut());
+                }
+                () = waking.due(&task_mapped), if poll_out => {
+                    task_mapped.borrow_mut().turn_marked(&mut *task_far.borrow_mut());
                 }
                 _ = task_wake.notified() => {
                     if let Some(next_sub) = task_pending_sub.borrow_mut().take() {
@@ -359,6 +366,7 @@ impl ClientGateway {
             inner: RefCell::new(Inner {
                 mapped: Rc::new(RefCell::new(Mapped::empty(topics))),
                 told: Rc::new(told),
+                comm: CommSlot::default(),
                 live: None,
             }),
         }
@@ -484,7 +492,12 @@ impl ClientGateway {
         if inner.live.take().is_some() {
             (inner.told)(None);
         }
-        let live = spawn_live(&inner.mapped, config, inner.told.clone())?;
+        let live = spawn_live(
+            &inner.mapped,
+            config,
+            inner.told.clone(),
+            inner.comm.clone(),
+        )?;
         inner.live = Some(live);
         Ok(())
     }
@@ -505,6 +518,16 @@ impl ClientGateway {
             (inner.told)(None);
         }
         inner.mapped.borrow_mut().clear(&mut NoFar, sessions);
+    }
+
+    /// Has the gateway wake when a field marked `*` gets a sample, reaching the publishers
+    /// through `comm`. Without it, those fields are sent at the period.
+    pub fn wake_through(&self, comm: WeakComm) {
+        let inner = self.inner.borrow();
+        *inner.comm.borrow_mut() = Some(comm);
+        if let Some(live) = &inner.live {
+            live.wake.notify_one();
+        }
     }
 
     /// Whether the gateway is currently configured to talk to a server.

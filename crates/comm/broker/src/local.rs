@@ -70,6 +70,9 @@ impl Writing {
                 let (eventfd, page) = subscription.bell.as_ref()?;
                 Bell::attach(eventfd.try_clone().ok()?, page.try_clone().ok()?).ok()
             })
+            .chain(topic.wakers.iter().filter_map(|(_, eventfd, page)| {
+                Bell::attach(eventfd.try_clone().ok()?, page.try_clone().ok()?).ok()
+            }))
             .collect();
         Ok(Self {
             topic: topic.id,

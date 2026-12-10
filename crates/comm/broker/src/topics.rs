@@ -123,9 +123,15 @@ pub struct Topic {
     pub internal: bool,
     /// For another node's topic: whether what carries it across has it now.
     pub mirror_live: bool,
-    /// Goes up whenever the ring, the publisher or the subscribers change. What builds on the
-    /// broker keeps its own state per topic and rebuilds it when this moves.
+    /// Goes up whenever the ring, the publisher, the subscribers or the wakers change. What
+    /// builds on the broker keeps its own state per topic and rebuilds it when this moves.
     pub epoch: u64,
+    /// Goes up whenever the topic is given another ring, or loses it. A reader whose ring is
+    /// still the topic's carries on from where it was when only [`Topic::epoch`] moves.
+    pub rings: u64,
+    /// The doorbells of the wakers that name this topic ([`Topics::add_waker`]): its publisher
+    /// rings them as it rings its subscribers', and they are not subscribers. By key.
+    pub(crate) wakers: Vec<(u32, OwnedFd, OwnedFd)>,
     /// In-process wake callback for off-board fanout (`Outbound`) so same-process writers
     /// (`BrokerProxy`, `TopicPeers`, `LocalPublisher`) wake `Outbound` with zero syscalls.
     pub(crate) offboard_wake: Option<Rc<dyn Fn()>>,
@@ -139,6 +145,7 @@ impl std::fmt::Debug for Topic {
             .field("node", &self.node)
             .field("subscribers", &self.subscribers.len())
             .field("epoch", &self.epoch)
+            .field("wakers", &self.wakers.len())
             .finish()
     }
 }
@@ -195,7 +202,24 @@ pub struct Topics {
     carries_remote: bool,
     /// Each session's watches on the names under a prefix (`names`).
     pub(crate) prefixes: Vec<(SessionId, String)>,
+    /// Doorbells rung by the publishers of the topics they name, for what is in the comm core
+    /// and reads rings itself: [`Topics::add_waker`].
+    wakers: Vec<Waker>,
 }
+
+/// A doorbell that the publishers of the topics it names ring, by name, so that a topic made
+/// again later has it too.
+#[derive(Debug)]
+struct Waker {
+    key: u32,
+    eventfd: OwnedFd,
+    page: OwnedFd,
+    names: Vec<String>,
+}
+
+/// The highest key a waker is given; keys go down from it. A session's own number is below
+/// `u16::MAX`, and `u32::MAX` stands for the off-board doorbell.
+const FIRST_WAKER: u32 = u32::MAX - 1;
 
 impl std::fmt::Debug for Topics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -221,6 +245,7 @@ impl Topics {
             offboard_wake: None,
             carries_remote: false,
             prefixes: Vec::new(),
+            wakers: Vec::new(),
         }
     }
 
@@ -393,6 +418,16 @@ impl Topics {
             internal: false,
             mirror_live: false,
             epoch: 0,
+            rings: 0,
+            wakers: match node {
+                None => self
+                    .wakers
+                    .iter()
+                    .filter(|waker| waker.names.iter().any(|n| n == name.as_str()))
+                    .filter_map(|waker| waker_fds(waker).map(|(e, p)| (waker.key, e, p)))
+                    .collect(),
+                Some(_) => Vec::new(),
+            },
             offboard_wake: self.offboard_wake.clone(),
         });
         match node {
@@ -438,6 +473,7 @@ impl Topics {
         if let Some(topic) = self.get_mut(id) {
             topic.ring = Some(ring);
             topic.epoch += 1;
+            topic.rings += 1;
         }
         Ok(())
     }
@@ -519,6 +555,7 @@ impl Topics {
             topic.ring = None;
             topic.declare.clear();
             topic.epoch += 1;
+            topic.rings += 1;
             if let Some(sessions) = sessions {
                 crate::service::mirror_lost(topic, sessions);
                 crate::names::announce(self, sessions, id, false);
@@ -577,6 +614,72 @@ impl Topics {
         crate::service::mirror_lost(topic, sessions);
     }
 
+    /// Adds a doorbell for something in the comm core that reads rings itself and wants to
+    /// wake when they are written: its eventfd and its page, read-only. Returns its key, for
+    /// [`Topics::wake_on`]. It names no topic until told to.
+    pub fn add_waker(&mut self, eventfd: OwnedFd, page: OwnedFd) -> u32 {
+        let key = (0..)
+            .map(|n| FIRST_WAKER - n)
+            .find(|key| self.wakers.iter().all(|waker| waker.key != *key))
+            .unwrap_or(FIRST_WAKER);
+        self.wakers.push(Waker {
+            key,
+            eventfd,
+            page,
+            names: Vec::new(),
+        });
+        key
+    }
+
+    /// Has the publishers of this board's topics `names`, and only those, ring the waker
+    /// `key`: each is told at once if it has the ring, and each that declares one of them
+    /// later is told as it declares. A waker is not a subscriber: it is in no count a
+    /// publisher or anyone else is told, it holds nothing, and it keeps no topic.
+    pub fn wake_on(&mut self, key: u32, names: &[&str], sessions: &mut Sessions) {
+        self.wake_on_telling(key, names, Some(sessions));
+    }
+
+    fn wake_on_telling(&mut self, key: u32, names: &[&str], mut sessions: Option<&mut Sessions>) {
+        let Some(at) = self.wakers.iter().position(|waker| waker.key == key) else {
+            return;
+        };
+        self.wakers[at].names = names.iter().map(|&name| name.to_owned()).collect();
+        let fds = || waker_fds(&self.wakers[at]);
+        let mut changes = Vec::new();
+        for topic in self.slots.iter().flatten() {
+            let wanted = topic.node.is_none() && names.contains(&topic.name.as_str());
+            let has = topic.wakers.iter().any(|(k, _, _)| *k == key);
+            if wanted != has {
+                changes.push((topic.id, wanted.then(fds).flatten()));
+            }
+        }
+        for (id, fds) in changes {
+            let Some(topic) = self.get_mut(id) else {
+                continue;
+            };
+            topic.wakers.retain(|(k, _, _)| *k != key);
+            let added = fds.is_some();
+            if let Some((eventfd, page)) = fds {
+                topic.wakers.push((key, eventfd, page));
+            }
+            topic.epoch += 1;
+            if let Some(publisher) = topic.publisher
+                && topic.publisher_shared
+                && let Some(sessions) = sessions.as_deref_mut()
+            {
+                crate::service::tell_waker(sessions, publisher, topic, key, added);
+            }
+        }
+    }
+
+    /// Takes the waker `key` off every topic it names, and away. Their publishers are told
+    /// if `sessions` is given; one that is not rings a doorbell nobody waits on: one eventfd
+    /// write at most, then a memory read each time.
+    pub fn remove_waker(&mut self, key: u32, sessions: Option<&mut Sessions>) {
+        self.wake_on_telling(key, &[], sessions);
+        self.wakers.retain(|waker| waker.key != key);
+    }
+
     /// Removes `id` if nobody publishes it and nobody subscribes to it.
     pub(crate) fn remove_if_unused(&mut self, id: TopicId) {
         let unused = self.get(id).is_some_and(|topic| {
@@ -628,4 +731,12 @@ pub(crate) fn adopt(fd: OwnedFd, spec: &Spec) -> Result<Ring, (Error, Option<Str
         return Err((Error::Malformed, None));
     }
     Ok(ring)
+}
+
+/// Copies of a waker's doorbell, for one more topic.
+fn waker_fds(waker: &Waker) -> Option<(OwnedFd, OwnedFd)> {
+    Some((
+        waker.eventfd.try_clone().ok()?,
+        waker.page.try_clone().ok()?,
+    ))
 }

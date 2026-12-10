@@ -12,7 +12,7 @@ use orion_msg_topics::{Declare, FieldType};
 use orion_server::Sessions;
 use orion_types::TopicName;
 use orion_wire::Decode;
-use shm_ring::{FieldId, Mem, ReadMap, Reader, SampleTime};
+use shm_ring::{FieldId, ReadMap, Reader, SampleTime};
 use tracing::warn;
 
 use crate::convert;
@@ -64,10 +64,12 @@ pub struct Counters {
     /// Values dropped because the types did not go together or the value did not fit.
     pub refused: u64,
     /// Samples of fields marked `*` not sent because the field went over
-    /// [`crate::EVERY_MAX_HZ`]: the newest of each period still was.
+    /// [`crate::EVERY_MAX_HZ`]: the newest still was, once the bound allowed it.
     pub skipped: u64,
     /// Samples of fields marked `*` overwritten in their ring before the gateway read them.
     pub missed: u64,
+    /// Turns of the fields marked `*` because one had a sample, between periods.
+    pub woken: u64,
 }
 
 /// One field that goes to NT4.
@@ -75,8 +77,10 @@ struct Out {
     entry: Entry,
     /// Pre-resolved NT4 binary type id for `entry.nt_type`, avoiding per-sample string matching.
     nt_type_id: Option<u8>,
-    /// The topic, once it has been seen, and its epoch then.
-    topic: Option<(TopicId, u64)>,
+    /// The topic, once it has been seen, and its ring count and epoch then: an epoch that
+    /// moved with the ring count the same moved for its subscribers or wakers only. The count
+    /// is its low 32 bits, in what would be padding.
+    topic: Option<(TopicId, u32, u64)>,
     reader: Option<Reader>,
     /// The field's place and type in the declaration the reader is for.
     field: Option<(FieldId, FieldType)>,
@@ -93,41 +97,6 @@ struct Out {
     /// carries one pointer for it.
     every: Option<Box<Every>>,
 }
-
-/// A field marked `*`: its own reader of the ring's history, and how many more samples it may
-/// send now, at [`crate::EVERY_MAX_HZ`] a second up to [`EVERY_BURST`], and when that was
-/// counted.
-struct Every {
-    reader: Option<Reader<History>>,
-    budget: f64,
-    at: Instant,
-}
-
-/// A ring's memory, read for a field's history. The same mapping as a [`ReadMap`] under a type
-/// of its own, so that reading history is code of its own: a field that sends only its newest
-/// reads it as it always did, with nothing of this in its path.
-#[derive(Debug)]
-struct History(ReadMap);
-
-impl Mem for History {
-    #[inline]
-    fn words(&self) -> usize {
-        self.0.words()
-    }
-
-    #[inline]
-    fn load(&self, index: usize, order: std::sync::atomic::Ordering) -> u64 {
-        self.0.load(index, order)
-    }
-
-    #[inline]
-    fn load_bytes(&self, start: usize, dst: &mut [u8]) {
-        self.0.load_bytes(start, dst);
-    }
-}
-
-/// The most samples of a field marked `*` sent at once after a pause: a tenth of a second's.
-const EVERY_BURST: f64 = crate::EVERY_MAX_HZ as f64 / 10.0;
 
 impl Out {
     fn new(entry: Entry) -> Self {
@@ -163,16 +132,34 @@ impl Out {
     }
 
     fn attach(&mut self, topics: &Topics) {
-        if let Some((id, epoch)) = self.topic
+        if let Some((id, _, epoch)) = self.topic
             && let Some(topic) = topics.get(id)
             && topic.epoch == epoch
             && topic.node.is_none()
         {
             return;
         }
+        self.attach_again(topics);
+    }
+
+    /// The topic's epoch moved, or it is not known yet. Out of the turn's way: its epoch moves
+    /// rarely.
+    #[cold]
+    #[inline(never)]
+    fn attach_again(&mut self, topics: &Topics) {
+        // Its subscribers or wakers changed, not its ring: what was read of it stands.
+        if let Some((id, rings, _)) = self.topic
+            && let Some(topic) = topics.get(id)
+            && topic.node.is_none()
+            && topic.rings as u32 == rings
+            && self.carries_on(topic)
+        {
+            self.topic = Some((id, rings, topic.epoch));
+            return;
+        }
         let known = self
             .topic
-            .and_then(|(id, _)| topics.get(id))
+            .and_then(|(id, _, _)| topics.get(id))
             .filter(|topic| topic.node.is_none() && topic.name == self.entry.topic);
         let topic = match known {
             Some(topic) => topic,
@@ -185,7 +172,7 @@ impl Out {
                 }
             },
         };
-        self.topic = Some((topic.id, topic.epoch));
+        self.topic = Some((topic.id, topic.rings as u32, topic.epoch));
         self.field = None;
         self.forget_reader();
         let (Some(ring), Ok(declared)) = (&topic.ring, Declare::decode(&topic.declare)) else {
@@ -215,6 +202,28 @@ impl Out {
         }
         // Another ring counts its samples from nothing again.
         self.seen = u64::MAX;
+    }
+
+    /// Whether the field is read from `topic`'s ring as it is, at the place and of the type
+    /// its declaration still gives it.
+    fn carries_on(&self, topic: &orion_broker::Topic) -> bool {
+        let reading = self.reader.is_some()
+            || self
+                .every
+                .as_deref()
+                .is_some_and(|every| every.reader.is_some());
+        let Some((at, ty)) = self.field else {
+            return false;
+        };
+        reading
+            && Declare::decode(&topic.declare).is_ok_and(|declared| {
+                declared
+                    .fields
+                    .iter()
+                    .map_while(Result::ok)
+                    .nth(usize::from(at.0))
+                    .is_some_and(|field| field.name == self.entry.field && field.ty == ty)
+            })
     }
 
     fn say(&mut self, what: &str) {
@@ -286,80 +295,6 @@ impl Out {
         );
         self.say(&what);
     }
-
-    /// For a field marked `*`: sets the NT4 topic to each sample since the last turn, in order,
-    /// each with its own time. Out of the way of a field that sends only its newest.
-    #[inline(never)]
-    fn turn_every(&mut self, at: usize, now: Instant, far: &mut impl Far, counters: &mut Counters) {
-        let Some((field, ty)) = self.field else {
-            return;
-        };
-        let Some((from, head)) = self.fresh_every(field, now, counters) else {
-            return;
-        };
-        self.seen = head;
-        self.seen_at = now;
-        for lane_seq in from..head {
-            let Some(reader) = self
-                .every
-                .as_deref_mut()
-                .and_then(|every| every.reader.as_mut())
-            else {
-                return;
-            };
-            let Some(sample) = reader.at(field, lane_seq) else {
-                // Written over before it was read: the field publishes faster than its ring's
-                // history holds between turns.
-                counters.missed += 1;
-                continue;
-            };
-            let at_ns = sample.time.as_nanos();
-            let value = self
-                .nt_type_id
-                .and_then(|nt_id| convert::to_nt4_id(ty, sample.payload, nt_id));
-            match value {
-                Some(value) => {
-                    if far.set_kept(at, &self.entry, value, at_ns, !self.live) {
-                        self.live = true;
-                        counters.sent += 1;
-                    } else {
-                        counters.refused += 1;
-                    }
-                }
-                None => self.refused(ty, counters),
-            }
-        }
-    }
-
-    /// For a field marked `*`: the samples to send this turn, `from..head`, if it has any it
-    /// has not sent: each since the last turn within the bound, over which the oldest are
-    /// skipped and the newest always goes.
-    #[inline(never)]
-    fn fresh_every(
-        &mut self,
-        field: FieldId,
-        now: Instant,
-        counters: &mut Counters,
-    ) -> Option<(u64, u64)> {
-        let every = self.every.as_deref_mut()?;
-        let head = every.reader.as_ref()?.lane_head(field);
-        if head == 0 || head == self.seen {
-            return None;
-        }
-        // After a new ring, only the newest.
-        let first = if self.seen < head {
-            self.seen
-        } else {
-            head - 1
-        };
-        let elapsed = now.duration_since(every.at).as_secs_f64();
-        every.at = now;
-        every.budget = (every.budget + elapsed * f64::from(crate::EVERY_MAX_HZ)).min(EVERY_BURST);
-        let send = (head - first).min((every.budget as u64).max(1));
-        every.budget = (every.budget - send as f64).max(0.0);
-        counters.skipped += head - first - send;
-        Some((head - send, head))
-    }
 }
 
 /// One NT4 topic whose values are published here.
@@ -399,6 +334,10 @@ impl Far for NoFar {
     fn withdraw(&mut self, _at: usize, _entry: &Entry) {}
 }
 
+#[path = "every.rs"]
+mod every;
+use every::{EVERY_BURST, Every, History};
+
 /// The mapping at work: the fields that go to NT4 and the topics that come from it.
 pub struct Mapped {
     topics: Rc<RefCell<Topics>>,
@@ -410,6 +349,10 @@ pub struct Mapped {
     payload: Vec<u8>,
     max_payload: usize,
     counters: Counters,
+    /// Where the fields marked `*` are in `out`.
+    marked: Vec<usize>,
+    /// Goes up with each reconfigure: which topics have a field marked `*` may have changed.
+    marked_generation: u64,
 }
 
 impl std::fmt::Debug for Mapped {
@@ -457,6 +400,8 @@ impl Mapped {
             payload: Vec::new(),
             max_payload: 1024,
             counters: Counters::default(),
+            marked: Vec::new(),
+            marked_generation: 0,
         }
     }
 
@@ -637,6 +582,8 @@ impl Mapped {
                 far.withdraw(at, &field.entry);
             }
         }
+        self.marked = (0..out.len()).filter(|&at| out[at].entry.every).collect();
+        self.marked_generation += 1;
         self.out = out;
         self.accept_by_name.clear();
         self.accept_by_name.reserve(accept.len());
@@ -663,6 +610,12 @@ impl Mapped {
         let _ = self.reconfigure(Vec::new(), &[], 1024, far, sessions);
     }
 
+    /// The topics it reads and declares.
+    #[must_use]
+    pub const fn topics(&self) -> &Rc<RefCell<Topics>> {
+        &self.topics
+    }
+
     /// Whether any fields are mapped outbound to NT4.
     #[must_use]
     pub fn has_outgoing(&self) -> bool {
@@ -677,6 +630,46 @@ impl Mapped {
         for (at, field) in self.out.iter_mut().enumerate() {
             field.turn(at, now, &topics, far, &mut self.counters);
         }
+    }
+
+    /// As [`Mapped::turn`], for the fields marked `*` only: a turn when one has a sample.
+    pub fn turn_marked(&mut self, far: &mut impl Far) {
+        let now = Instant::now();
+        self.counters.woken += 1;
+        let topics = self.topics.borrow();
+        for &at in &self.marked {
+            self.out[at].turn(at, now, &topics, far, &mut self.counters);
+        }
+    }
+
+    /// When a field marked `*` next has a sample it may send: now, or when its bound allows
+    /// one. `None` if none has one.
+    pub fn marked_due(&mut self, now: Instant) -> Option<Instant> {
+        let topics = self.topics.borrow();
+        let (marked, out) = (&self.marked, &mut self.out);
+        marked
+            .iter()
+            .filter_map(|&at| out[at].due(now, &topics))
+            .min()
+    }
+
+    /// The topics that have a field marked `*`, each once.
+    #[must_use]
+    pub fn marked_topics(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .marked
+            .iter()
+            .map(|&at| self.out[at].entry.topic.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Goes up whenever [`Mapped::marked_topics`] may have changed.
+    #[must_use]
+    pub const fn marked_generation(&self) -> u64 {
+        self.marked_generation
     }
 
     /// The NT4 names whose values are published here.

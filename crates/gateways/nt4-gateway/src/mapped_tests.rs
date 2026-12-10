@@ -101,7 +101,7 @@ fn the_first_turn_sends_only_the_newest_and_replays_no_history() {
 }
 
 #[test]
-fn a_burst_over_the_bound_is_skipped_and_counted_but_the_newest_goes() {
+fn a_burst_over_the_bound_is_skipped_and_counted_and_the_newest_goes_once_the_bound_allows() {
     let (mut mapped, mut publisher) = mapped("*src:v=double@/v", 64);
     let mut far = Recorded::default();
     publish(&mut publisher, 1, 1);
@@ -118,11 +118,26 @@ fn a_burst_over_the_bound_is_skipped_and_counted_but_the_newest_goes() {
     let newest: Vec<f64> = (62 - sent..=61).map(|n| n as f64).collect();
     assert_eq!(values, newest);
     assert_eq!(mapped.counters().skipped, 60 - sent);
-    // With the budget spent, the next turn at once still sends the newest.
+    // With the budget spent, a turn at once holds the newest until the bound allows one, a
+    // 250th of a second later at most: then it goes, however often turns come.
     far.0.clear();
     publish(&mut publisher, 62, 70);
     mapped.turn(&mut far);
+    assert!(
+        far.0.last().is_none_or(|sent| sent.0 == 70.0),
+        "{:?}",
+        far.0
+    );
+    if far.0.is_empty() {
+        let due = mapped
+            .marked_due(Instant::now())
+            .expect("held, and due later");
+        assert!(due <= Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        mapped.turn_marked(&mut far);
+    }
     assert_eq!(far.0.last().map(|sent| sent.0), Some(70.0));
+    assert_eq!(mapped.marked_due(Instant::now()), None);
 }
 
 #[test]
@@ -253,4 +268,28 @@ fn a_value_taken_from_nt4_is_published_with_the_time_it_is_given() {
     let mut reader = Reader::attach(ring.read_fd().expect("fd")).expect("reader");
     let sample = reader.latest(FieldId(0)).expect("sample");
     assert_eq!(sample.time, at);
+}
+
+#[test]
+fn a_change_of_subscribers_or_wakers_sends_nothing_again() {
+    for rule in ["src:v=double@/v", "*src:v=double@/v"] {
+        let (mut mapped, mut publisher) = mapped(rule, 8);
+        let mut far = Recorded::default();
+        publish(&mut publisher, 1, 3);
+        mapped.turn(&mut far);
+        let sent = far.0.len();
+        assert!(sent > 0, "{rule}: nothing sent");
+        // Someone subscribes, or a waker comes: the topic's epoch moves, its ring does not.
+        let topics = mapped.topics().clone();
+        let id = topics
+            .borrow()
+            .find(&"src".parse().expect("name"))
+            .expect("topic");
+        topics.borrow_mut().get_mut(id).expect("topic").epoch += 1;
+        mapped.turn(&mut far);
+        assert_eq!(far.0.len(), sent, "{rule}: sent again: {:?}", far.0);
+        publish(&mut publisher, 4, 4);
+        mapped.turn(&mut far);
+        assert_eq!(far.0.last().map(|sent| sent.0), Some(4.0), "{rule}");
+    }
 }

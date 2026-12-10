@@ -29,6 +29,7 @@ mod fragments;
 mod mapped;
 mod mapping;
 mod names;
+mod wake;
 
 use std::cell::{Cell, RefCell};
 use std::net::SocketAddr;
@@ -37,7 +38,7 @@ use std::time::Duration;
 
 use orion_broker::Topics;
 use orion_nt4::{Properties, Server, ServerConfig, ServerEvent, ServerHandle};
-use orion_server::Sessions;
+use orion_server::{Sessions, WeakComm};
 use shm_ring::SampleTime;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
@@ -48,6 +49,7 @@ pub use fragments::{FragmentStatus, Fragments, OWNER_MAX, Outcome};
 pub use mapped::{Counters, Far, Mapped, NoFar, STAMP_WITHIN_US, taken_at};
 pub use mapping::{EVERY_MAX_HZ, Entry, Mapping, Nt4Config, Nt4Listen, field_type};
 pub use orion_nt4::{SUBPROTOCOL_V4_0, SUBPROTOCOL_V4_1};
+pub use wake::{CommSlot, WAKE_FLOOR, Waking};
 
 /// The NT4 side of the server form: the table of the server the gateway runs.
 struct Table(ServerHandle);
@@ -117,6 +119,7 @@ pub struct Gateway {
     host: ServerHandle,
     period: Rc<Cell<Duration>>,
     wake: Rc<Notify>,
+    comm: CommSlot,
     task: JoinHandle<()>,
     /// Kept so that it serves for as long as the gateway lives.
     server: Server,
@@ -177,6 +180,8 @@ impl Gateway {
         let task_host = host.clone();
         let task_period = period_cell.clone();
         let task_wake = wake.clone();
+        let comm = CommSlot::default();
+        let mut waking = Waking::new(topics, comm.clone());
         // The server's clock less this board's sample clock. Both only go forward together:
         // the difference is read once.
         let base_us = orion_nt4::now_micros() - (SampleTime::now().as_nanos() / 1_000) as i64;
@@ -186,8 +191,12 @@ impl Gateway {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let poll_out = running.borrow().has_outgoing();
+                waking.tell(&running.borrow());
                 tokio::select! {
                     _ = interval.tick(), if poll_out => running.borrow_mut().turn(&mut table),
+                    () = waking.due(&running), if poll_out => {
+                        running.borrow_mut().turn_marked(&mut table);
+                    }
                     _ = task_wake.notified() => {
                         interval = tokio::time::interval(task_period.get());
                         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -230,9 +239,17 @@ impl Gateway {
             host,
             period: period_cell,
             wake,
+            comm,
             task,
             server,
         })
+    }
+
+    /// Has the gateway wake when a field marked `*` gets a sample, reaching the publishers
+    /// through `comm`. Without it, those fields are sent at the period.
+    pub fn wake_through(&self, comm: WeakComm) {
+        *self.comm.borrow_mut() = Some(comm);
+        self.wake.notify_one();
     }
 
     /// Replaces the live mapping (`nt4.publish`, `nt4.accept`, `nt4.period_ms`,

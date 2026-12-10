@@ -19,6 +19,10 @@
 //! samples published, the values that arrived (each value is the sample's number, so repeats
 //! and gaps are counted), the latency from sample time to arrival, and the CPU time the comm
 //! core's thread used.
+//!
+//! `NT4_RATE_CAMERAS=<n>` publishes `n` topics at the rate each, as `n` cameras would, spread
+//! evenly over each step: the second is `rate.src2:v` to `/rate/v2`, and so on. Counts and
+//! latency are over all of them.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -30,12 +34,20 @@ use orion_config::Source;
 use orion_nt4::{Server, ServerConfig, ServerEvent, Value};
 use tokio::sync::broadcast::error::RecvError;
 
-/// What the server saw.
+/// What the server saw: each camera's values, in the order they came.
 #[derive(Default)]
 struct Seen {
-    values: Vec<u64>,
-    latency_us: Vec<i64>,
+    values: Vec<Vec<u64>>,
+    latency_us: Vec<(u64, i64)>,
     lagged: u64,
+}
+
+/// The `n`th camera's topic and NT4 name, from 0.
+fn camera(n: usize) -> (String, String) {
+    match n {
+        0 => ("rate.src".to_owned(), "/rate/v".to_owned()),
+        n => (format!("rate.src{}", n + 1), format!("/rate/v{}", n + 1)),
+    }
 }
 
 #[cfg(unix)]
@@ -129,6 +141,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seconds: f64 = seconds.parse()?;
     let period: u64 = period.parse()?;
     let prefix = rest.first().map_or("", String::as_str);
+    let cameras: usize = std::env::var("NT4_RATE_CAMERAS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let names: Vec<String> = (0..cameras).map(|n| camera(n).1).collect();
 
     // The NT4 server, in a thread of its own, counting what it is sent.
     let (addr_tx, addr_rx) = mpsc::channel();
@@ -149,17 +167,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let host = server.handle();
             let mut events = host.events();
             addr_tx.send(server.local_addr()).expect("addr");
-            let mut seen = Seen::default();
+            let mut seen = Seen {
+                values: vec![Vec::new(); names.len()],
+                ..Seen::default()
+            };
             let mut stopped = server_stopped;
             loop {
                 tokio::select! {
                     _ = &mut stopped => break,
                     event = events.recv() => match event {
-                        Ok(ServerEvent::ValueChanged { name, value: Value::Double(v), timestamp_us, client: Some(_) })
-                            if name == "/rate/v" =>
-                        {
-                            seen.values.push(v as u64);
-                            seen.latency_us.push(host.now_us() - timestamp_us);
+                        Ok(ServerEvent::ValueChanged { name, value: Value::Double(v), timestamp_us, client: Some(_) }) => {
+                            if let Some(at) = names.iter().position(|n| *n == name) {
+                                seen.values[at].push(v as u64);
+                                seen.latency_us.push((v as u64, host.now_us() - timestamp_us));
+                            }
                         }
                         Ok(_) => {}
                         Err(RecvError::Lagged(missed)) => seen.lagged += missed,
@@ -173,53 +194,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = addr_rx.recv()?.port();
 
     // The comm core, joining it.
+    let rules: Vec<String> = (0..cameras)
+        .map(|n| {
+            let (topic, nt) = camera(n);
+            format!("{prefix}{topic}:v=double@{nt}")
+        })
+        .collect();
     let text = format!(
         "node.name = board\nsocket = {dir}/orion.sock\nstate.dir = {dir}/state\n\
          nt4.server = 127.0.0.1:{port}\nnt4.name = rate\nnt4.period_ms = {period}\n\
-         nt4.publish = {prefix}rate.src:v=double@/rate/v\n"
+         nt4.publish = {}\n",
+        rules.join(", ")
     );
     let settings = CommSettings::from_source(&mut Source::parse(&text, Vec::new())?)?;
     let (ready, started) = mpsc::channel();
     let (stop_core, core_stopped) = tokio::sync::oneshot::channel::<()>();
     // Asks the comm core's thread for its CPU time so far.
     let (ask_cpu, mut cpu_asked) = tokio::sync::mpsc::unbounded_channel::<mpsc::Sender<Duration>>();
-    let core = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        tokio::task::LocalSet::new().block_on(&runtime, async move {
-            let core = CommCore::start(settings)
-                .await
-                .expect("the comm core starts");
-            ready.send(core.socket().to_owned()).expect("ready");
-            let mut stopped = core_stopped;
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => break,
-                    Some(reply) = cpu_asked.recv() => { let _ = reply.send(thread_cpu()); }
+    let core = std::thread::Builder::new()
+        .name("comm-core".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            tokio::task::LocalSet::new().block_on(&runtime, async move {
+                let core = CommCore::start(settings)
+                    .await
+                    .expect("the comm core starts");
+                ready.send(core.socket().to_owned()).expect("ready");
+                let mut stopped = core_stopped;
+                loop {
+                    tokio::select! {
+                        _ = &mut stopped => break,
+                        Some(reply) = cpu_asked.recv() => { let _ = reply.send(thread_cpu()); }
+                    }
                 }
-            }
-            drop(core);
-        });
-    });
+                drop(core);
+            });
+        })?;
     let socket = started.recv()?;
 
     let orion = Orion::connect(&Address::Local(socket), "rate")?;
-    let mut source = orion.declare(&TopicDecl {
-        name: "rate.src",
-        fields: &fields![v: Float],
-        history: 64,
-        expiry_ms: 0,
-        max_payload: 8,
-        on_subscribe: Default::default(),
-    })?;
+    let topics: Vec<String> = (0..cameras).map(|n| camera(n).0).collect();
+    let mut sources = Vec::new();
+    for name in &topics {
+        sources.push(orion.declare(&TopicDecl {
+            name,
+            fields: &fields![v: Float],
+            history: 64,
+            expiry_ms: 0,
+            max_payload: 8,
+            on_subscribe: Default::default(),
+        })?);
+    }
     // Until the server has the topic: the first values go out once the gateway has joined.
     let joined = Instant::now();
     let mut warm = 0_u64;
     while joined.elapsed() < Duration::from_secs(2) {
         warm += 1;
-        source.publish(FieldId(0), SampleTime::now(), &0.0_f64.to_le_bytes())?;
+        for source in &mut sources {
+            source.publish(FieldId(0), SampleTime::now(), &0.0_f64.to_le_bytes())?;
+        }
         orion.pump(Duration::from_millis(20))?;
     }
     let _ = warm;
@@ -235,12 +271,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let count = (rate * seconds) as u64;
     let start = Instant::now();
     for n in 1..=count {
-        let due = start + step * (n as u32);
-        source.publish(FieldId(0), SampleTime::now(), &(n as f64).to_le_bytes())?;
-        orion.pump(Duration::ZERO)?;
-        let now = Instant::now();
-        if due > now {
-            std::thread::sleep(due - now);
+        for (at, source) in sources.iter_mut().enumerate() {
+            let due = start + step * (n as u32) + step * at as u32 / cameras as u32;
+            let now = Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+            source.publish(FieldId(0), SampleTime::now(), &(n as f64).to_le_bytes())?;
+            orion.pump(Duration::ZERO)?;
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
@@ -254,26 +292,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut seen = seen_rx.recv()?;
     let _ = server.join();
 
-    let run: Vec<u64> = seen.values.iter().copied().filter(|&v| v >= 1).collect();
-    let mut unique = run.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    let in_order = run.windows(2).all(|pair| pair[0] < pair[1]);
+    let (mut arrived, mut unique, mut in_order) = (0, 0, true);
+    for values in &seen.values {
+        let run: Vec<u64> = values.iter().copied().filter(|&v| v >= 1).collect();
+        let mut distinct = run.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        in_order &= run.windows(2).all(|pair| pair[0] < pair[1]);
+        arrived += run.len();
+        unique += distinct.len();
+    }
+    let count = count * cameras as u64;
     let mut latency: Vec<i64> = seen
-        .values
+        .latency_us
         .iter()
-        .zip(&seen.latency_us)
-        .filter(|(v, _)| **v >= 1)
+        .filter(|(v, _)| *v >= 1)
         .map(|(_, l)| *l)
         .collect();
     latency.sort_unstable();
     println!(
-        "prefix={prefix:?} period_ms={period} rate_hz={rate} published={count} in {elapsed:.2}s \
+        "prefix={prefix:?} cameras={cameras} period_ms={period} rate_hz={rate} published={count} in {elapsed:.2}s \
          arrived={} unique={} in_order={in_order} arrived_per_s={:.1} \
          latency_ms p50={:.2} p90={:.2} p99={:.2} max={:.2} lagged={} core_cpu_ms={:.1}",
-        run.len(),
-        unique.len(),
-        unique.len() as f64 / elapsed,
+        arrived,
+        unique,
+        unique as f64 / elapsed,
         percentile(&latency, 0.5),
         percentile(&latency, 0.9),
         percentile(&latency, 0.99),

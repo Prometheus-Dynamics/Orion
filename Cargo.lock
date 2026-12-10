@@ -1905,6 +1905,7 @@ dependencies = [
  "orion-wire",
  "orion-ws",
  "shm-ring",
+ "shm-ring-doorbell",
  "tokio",
  "tracing",
 ]

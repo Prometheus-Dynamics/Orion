@@ -17,8 +17,8 @@ use orion_types::TopicName;
 /// anything but a comma.
 ///
 /// A rule written `*topic:field=type@name` sends every sample of the field, in order, each
-/// with its own time, and not only the newest at each period: see [`EVERY_MAX_HZ`]. Only a
-/// field that goes to NT4 can be marked so.
+/// with its own time, when it is published and not at the period: see [`EVERY_MAX_HZ`] and
+/// [`crate::WAKE_FLOOR`]. Only a field that goes to NT4 can be marked so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// The topic here.
@@ -33,10 +33,10 @@ pub struct Entry {
     pub every: bool,
 }
 
-/// The most samples a second of one field marked `*` that are sent, beyond the newest at each
-/// period, which is always sent. Over it the older samples of a period are skipped and counted:
-/// a field published faster cannot fill the link or the NT4 side's queue. Above the frame
-/// rate of any camera a board drives.
+/// The most samples a second of one field marked `*` that are sent. Over it older samples are
+/// skipped and counted, and the newest goes once the bound allows it: a field published
+/// faster cannot fill the link or the NT4 side's queue. Above the frame rate of any camera a
+/// board drives.
 pub const EVERY_MAX_HZ: u32 = 250;
 
 impl fmt::Display for Entry {
@@ -107,7 +107,8 @@ pub fn field_type(nt_type: &str) -> Option<FieldType> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapping {
     /// `nt4.period_ms`: how often topics are read for NT4. NT4 carries the latest value, so
-    /// what was published and replaced within one period is never sent.
+    /// what was published and replaced within one period is never sent. Fields marked `*` go
+    /// when they are published, whatever the period.
     pub period: Duration,
     /// `nt4.publish`: the fields that go to NT4.
     pub publish: Vec<Entry>,
@@ -173,7 +174,7 @@ impl Mapping {
     /// no like here.
     pub fn from_source(source: &mut Source) -> Result<Self, ConfigError> {
         let mapping = Self {
-            period: Duration::from_millis(source.get("nt4.period_ms", 20_u64)?.max(1)),
+            period: Duration::from_millis(source.get("nt4.period_ms", 100_u64)?.max(1)),
             publish: source.list("nt4.publish")?,
             accept: source.list("nt4.accept")?,
             max_payload: source.get("nt4.max_payload", 1024_u32)?,

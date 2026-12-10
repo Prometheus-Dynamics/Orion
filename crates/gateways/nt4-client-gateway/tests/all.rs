@@ -6,3 +6,5 @@ mod client_gateway;
 mod fragments;
 #[path = "nt_time.rs"]
 mod nt_time;
+#[path = "wake.rs"]
+mod wake;

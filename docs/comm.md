@@ -366,14 +366,22 @@ the gateway, the rest stay Orion's.
   reads the ring like any other reader; a publisher pays nothing for it. The NT4 topic is
   announced with the field's first sample. Topics declared together are announced in whatever
   order their first samples are seen: the order is not defined, and a viewer should not rely on it.
-- **Every value, when marked.** A rule written with a leading `*`
+- **Every value, when marked, as it is published.** A rule written with a leading `*`
   (`*cam.result:pose=double[]@/Cam/pose`) sends every sample of the field, in order, each
   stamped on the NT4 clock with the time it was measured, and not only the newest at each
-  period. They still go out at the period: a sample waits up to one `nt4.period_ms`, so a
-  shorter period gives a smaller wait. The bound is 250 samples a second for each field,
-  with a burst of 25 after a pause. Over the bound the older samples of a turn are skipped
-  and counted, and the newest always goes. A sample overwritten in its ring before the turn
-  reads it is counted as missed; the ring's history must hold a period's samples. On the
+  period. A sample goes when it is published, not at the period: the gateway holds a
+  doorbell that the publishers of marked topics ring after a write, the same doorbell a
+  subscriber gives, so it costs a publisher a fence and a read while the gateway is awake and
+  one write when it sleeps; nothing is sent between nodes for it. The gateway is not a
+  subscriber: no count anyone is told or sees has it, it keeps no topic or publisher, and it
+  changes nothing of back-pressure. It turns its marked fields at most once a millisecond
+  (`WAKE_FLOOR`), however many are due, and counts those turns as `woken`. The bound is 250
+  samples a second for each field, with a burst of 25 after a pause. Over the bound older
+  samples are skipped and counted, and the newest goes once the bound allows one; nothing
+  waits for the period. A sample overwritten in its ring before the gateway reads it is
+  counted as missed. Nothing after the turn holds a marked value back: the session sends
+  what is queued at once, joining only frames already waiting. The period still turns the
+  marked fields too, so a value goes even where no doorbell could be given. On the
   NT4 side a marked value is never replaced by a newer one while the reader keeps up. Once
   half the connection's backlog waits, a marked topic falls back to its newest, so a slow
   reader is never dropped for it. Only a field that goes to NT4 can be marked.

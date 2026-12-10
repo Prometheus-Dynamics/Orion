@@ -6,3 +6,7 @@ mod fragments;
 mod gateway;
 #[path = "nt_time.rs"]
 mod nt_time;
+#[path = "wake.rs"]
+mod wake;
+#[path = "wake_flood.rs"]
+mod wake_flood;
