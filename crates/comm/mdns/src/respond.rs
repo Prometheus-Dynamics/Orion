@@ -15,6 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 mod alias;
+mod declare;
 pub use alias::{ASK_AGAIN, Claim};
 
 use crate::packet::{

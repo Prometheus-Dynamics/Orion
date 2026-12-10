@@ -51,11 +51,13 @@ pub enum Feature {
     Nt4Config,
     /// NT4 rules a program on the board holds beside the board's own mapping.
     Nt4Fragment,
+    /// The names and services declared for the responder, read again.
+    MdnsDeclared,
 }
 
 impl Feature {
     /// Every feature, for tables and tests.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::SubscribeFromLatest,
         Self::Shell,
         Self::SignedLink,
@@ -72,6 +74,7 @@ impl Feature {
         Self::HostName,
         Self::Nt4Config,
         Self::Nt4Fragment,
+        Self::MdnsDeclared,
     ];
 
     /// The lowest level that has it.
@@ -93,7 +96,7 @@ impl Feature {
             Self::StoppedWorkload => 10,
             Self::HostName => 11,
             Self::Nt4Config => 12,
-            Self::Nt4Fragment => 13,
+            Self::Nt4Fragment | Self::MdnsDeclared => 13,
         }
     }
 
@@ -117,6 +120,7 @@ impl Feature {
             Self::HostName => "the board's host name",
             Self::Nt4Config => "live NT4 gateway configuration",
             Self::Nt4Fragment => "NT4 rules held by a program beside the board's mapping",
+            Self::MdnsDeclared => "the responder's declared names and services read again",
         }
     }
 }

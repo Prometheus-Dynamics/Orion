@@ -1,5 +1,7 @@
 //! Names and services the image declares for the responder (`mdns.declared`, a directory,
-//! `/etc/orion/mdns.d` unless set): each `*.conf` file in it, in name order, of lines
+//! `/etc/orion/mdns.d` unless set), and those written while the board runs, as an add-on's
+//! installer does (`mdns.declared_runtime`, `/run/orion/mdns.d`): each `*.conf` file in the
+//! one and then the other, in name order, of lines
 //!
 //! ```text
 //! # The camera's web page.
@@ -113,6 +115,39 @@ fn parse(text: &str, into: &mut Declared) -> Result<(), String> {
     into.aliases.append(&mut file.aliases);
     into.services.append(&mut file.services);
     Ok(())
+}
+
+/// What the files in each of `dirs` declare, in turn. Each must be `owner`'s.
+pub(crate) fn read_all(dirs: &[&Path], owner: u32) -> Declared {
+    let mut all = Declared::default();
+    for dir in dirs {
+        let mut one = read(dir, owner);
+        all.aliases.append(&mut one.aliases);
+        all.services.append(&mut one.services);
+        all.skipped.append(&mut one.skipped);
+    }
+    let mut seen = Vec::new();
+    all.aliases.retain(|alias| {
+        let new = !seen.contains(alias);
+        seen.push(alias.clone());
+        new
+    });
+    all
+}
+
+impl Declared {
+    /// The services, as the responder announces them: on every interface.
+    pub(crate) fn announced(&self) -> Vec<orion_mdns::Service> {
+        self.services
+            .iter()
+            .map(|(kind, port, txt)| orion_mdns::Service {
+                kind: kind.clone().into(),
+                port: *port,
+                txt: txt.clone(),
+                reach: orion_mdns::Reach::everywhere(),
+            })
+            .collect()
+    }
 }
 
 /// What the files in `dir` declare; nothing if there is no `dir`. Each must be `owner`'s

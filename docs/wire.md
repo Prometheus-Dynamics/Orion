@@ -51,7 +51,7 @@ without a word.) A client ignores kinds it doesn't know.
 | `0x90` to `0x9F` | Link: a signed session on a link, and its sealed frames |
 | `0xA0` to `0xAF` | Node: what the comm core tells node logic of a session, beyond the full session range (`NODE_QUIET`) |
 | `0xB0` to `0xBF` | Security: the board's security switch (`SECURITY_PRECHECK`) |
-| `0xC0` to `0xCF` | Board: live board identity and gateway configuration (`HOST_NAME_SET`, `HOST_NAME_ASK`, `NT4_CONFIG_SET`, `NT4_CONFIG_ASK`, `NT4_FRAGMENT_SET`) |
+| `0xC0` to `0xCF` | Board: live board identity and gateway configuration (`HOST_NAME_SET`, `HOST_NAME_ASK`, `NT4_CONFIG_SET`, `NT4_CONFIG_ASK`, `NT4_FRAGMENT_SET`, `MDNS_DECLARED_RELOAD`) |
 
 ## Bodies
 
@@ -111,6 +111,7 @@ safely ignore have no level.
 | 11 | `HostName`: `HOST_NAME_SET` (`0xC0`) and `HOST_NAME_ASK` (`0xC2`), each answered `HOST_NAME` (`0xC1`) | Not answer |
 | 12 | `Nt4Config`: `NT4_CONFIG_SET` (`0xC3`) and `NT4_CONFIG_ASK` (`0xC5`), each answered `NT4_CONFIG` (`0xC4`) | Not answer |
 | 13 | `Nt4Fragment`: `NT4_FRAGMENT_SET` (`0xC6`), answered `NT4_FRAGMENT` (`0xC7`) | Not answer |
+| 13 | `MdnsDeclared`: `MDNS_DECLARED_RELOAD` (`0xC8`), answered `MDNS_DECLARED` (`0xC9`) | Not answer |
 
 **Errors have levels too.** An error code added after level 1 is told only to a session that said
 it is at that code's level or above. A session below it is told what it was told before the code

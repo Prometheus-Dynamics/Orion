@@ -205,6 +205,7 @@ pub(crate) struct State {
     named: Option<(u16, HostNameNow)>,
     nt4: Option<(u16, Nt4ConfigNow)>,
     fragment: Option<(u16, Nt4FragmentNow)>,
+    declared: Option<(u16, MdnsDeclaredNow)>,
     /// Whether this program offers its clock: it answers the board's `TimeRequest`.
     offering: bool,
     /// The board's answer to the offer: its `seq`, and how often it will ask.
@@ -224,6 +225,7 @@ impl Handler for State {
             kind::HOST_NAME,
             kind::NT4_CONFIG,
             kind::NT4_FRAGMENT,
+            kind::MDNS_DECLARED,
             kind::TIME_REQUEST,
             kind::TIME_TURN,
         ]
@@ -262,6 +264,8 @@ impl Handler for State {
             self.named = Some((answer.request_seq, now));
         } else if frame.kind() == kind::NT4_FRAGMENT {
             self.fragment = Some(fragment::answered(frame.body()?));
+        } else if frame.kind() == kind::MDNS_DECLARED {
+            self.declared = Some(declared::answered(&frame.body()?));
         } else if frame.kind() == kind::NT4_CONFIG {
             let answer: Nt4ConfigState<'_> = frame.body()?;
             let now = Nt4ConfigNow {
@@ -561,6 +565,10 @@ pub struct Nt4ConfigNow {
 #[path = "nt4_fragment.rs"]
 mod fragment;
 pub use fragment::{Nt4FragmentInfo, Nt4FragmentNow};
+
+#[path = "mdns_declared.rs"]
+mod declared;
+pub use declared::MdnsDeclaredNow;
 
 pub(crate) enum Nt4Action<'a> {
     Ask,

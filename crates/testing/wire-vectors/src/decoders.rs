@@ -144,6 +144,8 @@ decoders! {
     NT4_CONFIG_ASK => peers::Nt4ConfigAsk,
     NT4_FRAGMENT_SET => peers::Nt4Fragment,
     NT4_FRAGMENT => peers::Nt4FragmentState,
+    MDNS_DECLARED_RELOAD => peers::MdnsDeclaredReload,
+    MDNS_DECLARED => peers::MdnsDeclared,
 }
 
 /// List elements decode separately from their bodies, so they get their own turn.

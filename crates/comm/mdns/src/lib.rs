@@ -220,10 +220,11 @@ pub struct Named(
     Rc<Renaming>,
 );
 
-/// A rename asked of a running responder, and what wakes it to take it.
+/// A rename or a declaration asked of a running responder, and what wakes it to take it.
 #[derive(Debug, Default)]
 struct Renaming {
     asked: RefCell<Option<(String, Option<String>)>>,
+    declared: RefCell<Option<(Vec<Service>, Vec<String>)>>,
     wake: tokio::sync::Notify,
 }
 
@@ -244,6 +245,14 @@ impl Named {
     /// too, never given up (see [`Responder::rename`]). The last asked is taken.
     pub fn rename(&self, name: String, keep: Option<String>) {
         *self.2.asked.borrow_mut() = Some((name, keep));
+        self.2.wake.notify_one();
+    }
+
+    /// Asks the responder running with this to announce `services` in place of those
+    /// declared, and to answer to `aliases` in place of those declared (see
+    /// [`Responder::declare`]). The last asked is taken.
+    pub fn declare(&self, services: Vec<Service>, aliases: Vec<String>) {
+        *self.2.declared.borrow_mut() = Some((services, aliases));
         self.2.wake.notify_one();
     }
 }
@@ -418,6 +427,14 @@ pub async fn run(
                     info!("mDNS: renamed: {name}.local, probing");
                     wanted = name;
                     *named.0.borrow_mut() = None;
+                }
+                let declared = named.2.declared.borrow_mut().take();
+                if let Some((services, aliases)) = declared {
+                    let now = Instant::now().into_std();
+                    for send in responder.declare(services, aliases, now) {
+                        deliver(&open, &send).await;
+                    }
+                    info!("mDNS: declared again");
                 }
             }
             got = heard.recv() => {

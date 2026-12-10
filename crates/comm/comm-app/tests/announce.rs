@@ -271,7 +271,12 @@ async fn scenario() {
     let open = declared.join("open.conf");
     std::fs::write(&open, "alias other\n").expect("open.conf");
     sh(&format!("chmod 666 {}", open.display()));
-    let more = format!("{only}mdns.declared = {}\n", declared.display());
+    let runtime = dir.path().join("run.d");
+    let more = format!(
+        "{only}mdns.declared = {}\nmdns.declared_runtime = {}\n",
+        declared.display(),
+        runtime.display()
+    );
     let core = CommCore::start(settings(dir.path(), &more))
         .await
         .expect("start");
@@ -294,6 +299,46 @@ async fn scenario() {
             state.contains("open.conf: it may be written by others than root (mode 666); skipped"),
             "{state}"
         );
+    }
+
+    // An add-on's installer writes its file while the board runs, the image's web page goes,
+    // and the declared files are read again: `gauge.local` and its socket come, the web page
+    // is said goodbye to, and `camera.local` and the board's own name stay.
+    std::fs::create_dir(&runtime).expect("run.d");
+    std::fs::write(
+        runtime.join("addon-gauge.conf"),
+        "alias gauge\nservice _ws._tcp 8000 v=1\n",
+    )
+    .expect("addon-gauge.conf");
+    std::fs::write(declared.join("camera.conf"), "alias camera\n").expect("camera.conf");
+    let socket = core.socket().to_owned();
+    let now = tokio::task::spawn_blocking(move || {
+        let orion =
+            orion::Orion::connect(&orion::Address::Local(socket), "installer").expect("connect");
+        orion.reload_mdns_declared().expect("reload")
+    })
+    .await
+    .expect("reloaded");
+    assert_eq!(now.aliases, ["camera", "gauge"]);
+    assert_eq!(now.services, ["_ws._tcp 8000"]);
+    assert_eq!(now.skipped.len(), 1, "{:?}", now.skipped);
+    let gauge = answered(&question("gauge.local", A)).await;
+    assert!(
+        gauge
+            .answers
+            .iter()
+            .any(|r| r.data == Data::A([10, 79, 1, 1]))
+    );
+    let socket = answered(&question("_ws._tcp.local", PTR)).await;
+    assert_eq!(port(&socket, "cam._ws._tcp.local"), Some(8000));
+    assert!(unanswered(&question("_http._tcp.local", PTR)).await);
+    answered(&question("camera.local", A)).await;
+    assert_eq!(core.mdns_name().as_deref(), Some("cam"));
+    #[cfg(feature = "offers")]
+    {
+        let state = state(core.socket()).await;
+        assert!(state.contains("mdns: alias gauge.local held"), "{state}");
+        assert!(state.contains("mdns: alias camera.local held"), "{state}");
     }
     drop(core);
     sleep(Duration::from_millis(300)).await;

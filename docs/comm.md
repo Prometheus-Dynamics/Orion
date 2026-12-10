@@ -1514,6 +1514,23 @@ Of two boards probing for one alias at once, one holds it (RFC 6762 §8.2). Conf
 toward the responder's limit of 15 in 10 seconds, after which it waits 5 seconds to probe
 (§8.1). A held alias says goodbye with the board's other records as the comm core stops.
 
+**Declared while the board runs.** What is installed after the image, an add-on, declares
+its names and services the same way, in `mdns.declared_runtime` (`/run/orion/mdns.d` unless
+set), with the same format and the same rule: root's files, written by no one else. Both
+directories are read at start, `mdns.declared` first. Its installer writes or removes its
+file, as root, and then asks for them to be read again: `Orion::reload_mdns_declared`,
+`orion mdns reload` (`MdnsDeclaredReload`, level 13). Only root on the board may (with
+security off, any program on it).
+
+- **What went is said goodbye to, and nothing else.** A service or an alias no longer
+  declared is withdrawn with a goodbye (RFC 6762 §10.1). The board's own name and services
+  are not touched, and an alias still declared keeps its claim: nothing that stays flickers
+  on the network for another's install.
+- **What is new is announced**, and a new alias is claimed from the start, as at boot.
+- **The answer says what is declared now**, each alias and each service as `TYPE PORT`, and
+  each file skipped with why, as `orion/state` then says. A board that announces nothing
+  (`mdns = false`) refuses it `unsupported`.
+
 ### The host name, set over a session
 
 A person names a board for what it does (`left`), and finds it as `left.local`, without

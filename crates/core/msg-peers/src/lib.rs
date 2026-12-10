@@ -342,6 +342,29 @@ body! {
 }
 
 body! {
+    /// Asks the comm core to read again the names and services declared for the responder
+    /// (`mdns.declared` and `mdns.declared_runtime`) and to announce what they say now: what
+    /// went is said goodbye to, and what stays is not touched. Answered with
+    /// [`MdnsDeclared`]. Root's, on the board.
+    pub struct MdnsDeclaredReload = kind::MDNS_DECLARED_RELOAD {
+    }
+}
+
+body! {
+    /// Answers [`MdnsDeclaredReload`]: what the files declare now, and the files skipped.
+    pub struct MdnsDeclared<'a> = kind::MDNS_DECLARED {
+        /// The `seq` of the [`MdnsDeclaredReload`].
+        pub request_seq: u16,
+        /// The names the board also answers to, `NAME` each.
+        pub aliases: List<'a, PrecheckLine<'a>>,
+        /// The services announced beside the comm core's own, `TYPE PORT` each.
+        pub services: List<'a, PrecheckLine<'a>>,
+        /// Each file not taken, with why: `PATH: WHY; skipped`.
+        pub skipped: List<'a, PrecheckLine<'a>>,
+    }
+}
+
+body! {
     /// Asks for the board's host name, changing nothing. Answered with [`HostName`]. Any
     /// session may ask, as any may read `orion/state`.
     pub struct HostNameAsk = kind::HOST_NAME_ASK {

@@ -43,7 +43,7 @@ pub(super) struct Alias {
     step: Step,
     pub(super) next: Instant,
     /// Never given up: held whoever else answers.
-    kept: bool,
+    pub(super) kept: bool,
 }
 
 impl Alias {

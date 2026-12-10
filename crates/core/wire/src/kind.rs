@@ -196,6 +196,8 @@ kinds! {
         NT4_CONFIG_ASK = 0xC5,
         NT4_FRAGMENT_SET = 0xC6,
         NT4_FRAGMENT = 0xC7,
+        MDNS_DECLARED_RELOAD = 0xC8,
+        MDNS_DECLARED = 0xC9,
     }
 }
 

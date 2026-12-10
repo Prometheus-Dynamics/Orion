@@ -59,6 +59,10 @@ pub struct CommSettings {
     /// `mdns.declared`: the directory of names and services the image declares (`declared.rs`).
     #[cfg(feature = "announce")]
     pub mdns_declared: std::path::PathBuf,
+    /// `mdns.declared_runtime`: the same, written while the board runs (an add-on's), and read
+    /// again on `MdnsDeclaredReload`.
+    #[cfg(feature = "announce")]
+    pub mdns_declared_runtime: std::path::PathBuf,
     /// `name.uids`: the users, by name or number, whose programs on the board may set its
     /// host name (`host_name.rs`). Root may; operators need the grant `name.set`.
     #[cfg(feature = "announce")]
@@ -309,6 +313,9 @@ impl CommSettings {
             mdns_interfaces: source.interfaces("mdns.interface")?,
             #[cfg(feature = "announce")]
             mdns_declared: source.get("mdns.declared", "/etc/orion/mdns.d".into())?,
+            #[cfg(feature = "announce")]
+            mdns_declared_runtime: source
+                .get("mdns.declared_runtime", "/run/orion/mdns.d".into())?,
             #[cfg(feature = "announce")]
             name_uids: source.list("name.uids")?,
             #[cfg(feature = "discovery")]

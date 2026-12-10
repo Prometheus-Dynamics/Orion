@@ -17,6 +17,8 @@ mod boards;
 mod declared;
 #[path = "host_name.rs"]
 mod host_name;
+#[path = "mdns_declared.rs"]
+mod mdns_declared;
 
 /// The topic that says how many boards are heard, and moves when `orion/boards` would say
 /// something else: a program subscribes, and reads the file again when it does.
@@ -174,7 +176,17 @@ pub(crate) fn start(settings: &CommSettings, core: &mut crate::CommCore, later: 
         None,
     );
     let names = std::rc::Rc::new(std::cell::RefCell::new(names));
-    core.announcing = started(settings, core, later, &names);
+    let skipped = std::rc::Rc::default();
+    core.announcing = started(settings, core, later, &names, &skipped);
+    core.comm.add_service(mdns_declared::Reload {
+        dirs: [
+            settings.mdns_declared.clone(),
+            settings.mdns_declared_runtime.clone(),
+        ],
+        named: core.announcing.as_ref().map(|a| a.named.clone()),
+        skipped,
+        security: settings.config.security,
+    });
     if let Some(announcing) = &core.announcing {
         core.parts.push("mdns");
         names.borrow_mut().attach_named(announcing.named.clone());
@@ -206,6 +218,7 @@ fn started(
     core: &crate::CommCore,
     later: &Later,
     names: &std::rc::Rc<std::cell::RefCell<host_name::Names>>,
+    skipped: &std::rc::Rc<std::cell::RefCell<Vec<String>>>,
 ) -> Option<Announcing> {
     if !settings.mdns {
         return None;
@@ -271,19 +284,25 @@ fn started(
             }
         }
     }
-    let declared = declared::read(&settings.mdns_declared, 0);
-    for (kind, port, txt) in declared.services {
-        services.push(Service {
-            kind: kind.into(),
-            port,
-            txt,
-            reach: Reach::everywhere(),
-        });
-    }
-    for why in declared.skipped {
+    let declared = declared::read_all(
+        &[&settings.mdns_declared, &settings.mdns_declared_runtime],
+        0,
+    );
+    services.extend(declared.announced());
+    for why in &declared.skipped {
         warn!("mDNS: {why}");
-        later.line(move || format!("mdns: {why}"));
     }
+    // `orion/state` says the files skipped as they were last read, at start or on a reload.
+    *skipped.borrow_mut() = declared.skipped;
+    let shown = skipped.clone();
+    later.line(move || {
+        let lines: Vec<String> = shown
+            .borrow()
+            .iter()
+            .map(|why| format!("mdns: {why}"))
+            .collect();
+        lines.join("\n")
+    });
     if let Some((port, reach)) = ssh {
         #[cfg(feature = "ssh-sftp")]
         services.push(Service {
@@ -312,19 +331,23 @@ fn started(
         aliases: declared.aliases,
     };
     let named = Named::default();
-    // `orion/state` says where each alias is, as it is when read.
-    for (at, alias) in announce.aliases.iter().cloned().enumerate() {
-        let named = named.clone();
-        later.line(move || {
-            let claim = named.aliases().get(at).map(|(_, claim)| *claim);
-            let said = match claim {
-                Some(orion_mdns::Claim::Held) => "held",
-                Some(orion_mdns::Claim::Taken) => "not held: another board answers for it",
-                Some(orion_mdns::Claim::Probing) | None => "probing",
-            };
-            format!("mdns: alias {alias}.local {said}")
-        });
-    }
+    // `orion/state` says where each alias is, as it is when read: as declared now.
+    let shown = named.clone();
+    later.line(move || {
+        let lines: Vec<String> = shown
+            .aliases()
+            .into_iter()
+            .map(|(alias, claim)| {
+                let said = match claim {
+                    orion_mdns::Claim::Held => "held",
+                    orion_mdns::Claim::Taken => "not held: another board answers for it",
+                    orion_mdns::Claim::Probing => "probing",
+                };
+                format!("mdns: alias {alias}.local {said}")
+            })
+            .collect();
+        lines.join("\n")
+    });
     // The other boards, heard on the responder's sockets: `orion/boards`, and a topic that
     // moves when the list does.
     let boards = Boards::default();
