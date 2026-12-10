@@ -382,7 +382,7 @@ pub(super) async fn bench_nt4_server_set(iters: usize) {
     }
     println!("nt4_server_set_value avg {:.0} ns", mean_ns(&lats));
     Spread::of(lats).print("nt4_server_set_value", iters as u64, t0.elapsed(), 0);
-    if std::env::var("NT4_SET_PLAIN").is_ok_and(|v| v == "1") {
+    if std::env::var("ORION_NT4_SET_PLAIN").is_ok_and(|v| v == "1") {
         return;
     }
     let mut lats = Vec::with_capacity(iters);

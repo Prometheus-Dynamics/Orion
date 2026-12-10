@@ -20,7 +20,7 @@
 //! and gaps are counted), the latency from sample time to arrival, and the CPU time the comm
 //! core's thread used.
 //!
-//! `NT4_RATE_CAMERAS=<n>` publishes `n` topics at the rate each, as `n` cameras would, spread
+//! `ORION_NT4_RATE_CAMERAS=<n>` publishes `n` topics at the rate each, as `n` cameras would, spread
 //! evenly over each step: the second is `rate.src2:v` to `/rate/v2`, and so on. Counts and
 //! latency are over all of them.
 
@@ -141,7 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seconds: f64 = seconds.parse()?;
     let period: u64 = period.parse()?;
     let prefix = rest.first().map_or("", String::as_str);
-    let cameras: usize = std::env::var("NT4_RATE_CAMERAS")
+    let cameras: usize = std::env::var("ORION_NT4_RATE_CAMERAS")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(1)

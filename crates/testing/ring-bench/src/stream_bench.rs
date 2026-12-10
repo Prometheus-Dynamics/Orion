@@ -696,18 +696,21 @@ fn main() {
             bench_nt4_gw_take(64, 50_000);
         }
         if has("--nt4-take-only") {
-            // Only the gateway's take, NT4_TAKE_ITERS times, for counting instructions.
-            let iters = std::env::var("NT4_TAKE_ITERS").map_or(200_000, |n| n.parse().unwrap());
+            // Only the gateway's take, ORION_NT4_TAKE_ITERS times, for counting instructions.
+            let iters =
+                std::env::var("ORION_NT4_TAKE_ITERS").map_or(200_000, |n| n.parse().unwrap());
             bench_nt4_gw_take_only(iters);
         } else if has("--nt4-set-only") {
-            // Only the server's set, NT4_SET_ITERS times, for counting instructions.
-            let iters = std::env::var("NT4_SET_ITERS").map_or(200_000, |n| n.parse().unwrap());
+            // Only the server's set, ORION_NT4_SET_ITERS times, for counting instructions.
+            let iters =
+                std::env::var("ORION_NT4_SET_ITERS").map_or(200_000, |n| n.parse().unwrap());
             bench_nt4_server_set(iters).await;
         } else if has("--nt4-turn-only") {
-            // Only the turn, for counting instructions: NT4_TURN_ITERS turns, NT4_TURN_EVERY=1
+            // Only the turn, for counting instructions: ORION_NT4_TURN_ITERS turns, ORION_NT4_TURN_EVERY=1
             // for every sample.
-            let iters = std::env::var("NT4_TURN_ITERS").map_or(20_000, |n| n.parse().unwrap());
-            let every = std::env::var("NT4_TURN_EVERY").is_ok_and(|v| v == "1");
+            let iters =
+                std::env::var("ORION_NT4_TURN_ITERS").map_or(20_000, |n| n.parse().unwrap());
+            let every = std::env::var("ORION_NT4_TURN_EVERY").is_ok_and(|v| v == "1");
             bench_nt4_gw_turn(64, iters, if every { "*" } else { "" });
         } else if has("--nt4-turn") {
             for _ in 0..3 {

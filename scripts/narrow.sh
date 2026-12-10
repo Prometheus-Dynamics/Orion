@@ -93,6 +93,8 @@ step "pr list" scripts/pr-status.py --offline
 step "notes are read by no build" scripts/code-key.sh --check
 step "test files" scripts/check-test-filters.py --files
 step "libraries built for their unit tests" scripts/workspace.py lib-tests
+step "nothing built reads the gate's own variables" scripts/lane-reuse.py own-vars
+step "tests read only what their key holds" scripts/lane-reuse.py reads
 lockfile() { cargo metadata --locked --format-version 1 > /dev/null; }
 if [ "$manifests" -eq 1 ]; then
   step lockfile lockfile
