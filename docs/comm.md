@@ -519,7 +519,8 @@ times on, with no date anywhere.
   marked `*` gets every value at 120 a second in order with its time, and a view closed and
   opened again gets its values again. Run by hand, as the reference is; the two answers
   above are tested in the gate (`orion-nt4`, `dashboards`). Elastic's client needs Flutter,
-  and is checked by hand with the app.
+  and is checked by hand with the app in a board session
+  (`crates/testing/nt4-reference/dashboards/elastic.md`).
 - **Publish to robot program, timed:** `nt4-reference-check latency` runs the reference as the
   server a board joins (`--listen ADDR PORT`) or as a client of a board that serves
   (`--client HOST PORT`), and says for each topic how long its values took from their sample
