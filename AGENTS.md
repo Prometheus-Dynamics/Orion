@@ -36,7 +36,9 @@ of this one.
   `scripts/narrow.sh`: everything since the branch's upstream (commits not pushed included),
   the crates it touches with every crate that depends on them and their feature matrix, the
   size gate (reused from its keys when nothing it builds changed), the whole workspace when the root manifest, the lock file or the toolchain changed, and what
-  reads the files outside the crates; a change to notes or a licence builds nothing. It does
+  reads the files outside the crates; a change to what moves the wall clock (`orion-time`,
+  `orion-measure`) boots its tests in a virtual machine too (`scripts/clock-vm.sh`: qemu and a
+  readable `/boot/vmlinuz`); a change to notes or a licence builds nothing. It does
   not stamp a tree that changed or a HEAD that moved while it ran. The whole gate,
   `scripts/gate.sh`, is for a release. Either stamps the tree, and the commit carries its
   `Gate-Lanes:` line. A local pass is enough: CI on GitHub is not waited on while developing.

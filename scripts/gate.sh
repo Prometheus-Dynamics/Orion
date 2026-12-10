@@ -767,6 +767,14 @@ fuzz_short() {
 }
 
 # The functions a step runs in a shell of its own (`bounded`), and what they call.
+# What moves the wall clock, on a real kernel in a virtual machine, unless it passed before on
+# these files and this kernel.
+clock_vm() {
+  local inputs=()
+  mapfile -t inputs < <(scripts/clock-vm.sh --inputs)
+  once "${inputs[@]}" -- env CLOCK_VM_KERNEL="${CLOCK_VM_KERNEL:-/boot/vmlinuz-$(uname -r)}" scripts/clock-vm.sh
+}
+export -f clock_vm
 export -f seconds_since lockfile members keys_self_test tests clippy_all shipped_tests fuzz_short test_filters other_systems timed lane_item device_size
 
 # The workspace glob matches nothing until the first crate lands.
@@ -794,7 +802,8 @@ if compgen -G "crates/*/*/Cargo.toml" > /dev/null; then
   # The lane keys' self-test builds nothing: first in a short lane, off the main part's path.
   # CPU bound raised 157 -> 300: now checks 20 cross-platform crates (client + server/tcp/ws/mdns/discovery/keys/relay/gateway/nt4) across Windows & macOS.
   lane other-systems "the lane keys' self-test" 25:12 keys_self_test -- \
-    "no_std and the client on other systems" 416:300 other_systems
+    "no_std and the client on other systems" 416:300 other_systems -- \
+    "the sample clock on a real kernel" 150:150 clock_vm
   if [ -x scripts/size-gate.sh ] && [ -d crates/bins/orion-recovery ]; then
     # A new key's builds are made and measured here too, before a push: a size over its limit
     # is the gate's to see first, not CI's (I150). SIZE_GATE_CI_ONLY=1 still leaves them to

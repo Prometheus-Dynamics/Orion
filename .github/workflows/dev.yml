@@ -83,6 +83,14 @@ jobs:
       # The test of a sandbox that refuses openat2 loads its filter with bwrap, and the gate
       # fails it where it cannot run.
       - run: command -v bwrap || sudo apt-get install -y --no-install-recommends bubblewrap
+      # The sample clock's tests boot this runner's kernel in a virtual machine
+      # (scripts/clock-vm.sh), as the runner's user, who may read neither of these.
+      - if: matrix.part == 'other-systems'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 cpio
+          sudo chmod a+r "/boot/vmlinuz-$(uname -r)"
+          [ ! -e /dev/kvm ] || sudo chmod a+rw /dev/kvm
       # CI measures every size build, whatever its key says, and checks each against the record
       # its key has (scripts/size-gate.sh): the run that finds a key missing an input.
       - run: ./scripts/gate.sh --part ${{ matrix.part }}

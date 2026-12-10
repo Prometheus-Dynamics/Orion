@@ -64,5 +64,21 @@ An NT4 client keeps its best estimate of the server's clock and does not look ag
 sample clock that had changed its rate left it wrong. Now the sample clock does not move: it kept
 to within 0.001 ms of the kernel's raw clock through both kinds of correction, where before it
 had fallen 337 ms behind. `no_correction_bends_the_sample_clock` (`orion-measure`, ignored
-because it sets the clock) shows the same as root:
-`cargo test -p orion-measure --features clock --lib -- --ignored`.
+because it sets the clock) shows the same, and so does the sync itself, in
+`samples_keep_their_spacing_whatever_the_sync_does_to_the_wall_clock` (`orion-time`):
+`scripts/clock-vm.sh` runs both in a virtual machine, and the gate runs it.
+
+## The wall clock's drift between two looks at the time
+
+Measured 2026-12-10 on two CM5 boards for 110 minutes, against a PC kept by NTP, each board
+read four times a second over USB. The most `time.sync` leaves between two looks is 1024 s.
+
+| Clock | Board 1, worst over 1024 s | Board 2, worst over 1024 s |
+|---|---|---|
+| The board's crystal, corrected by nothing (what the sync leaves now) | 3.8 ms | 3.3 ms |
+| *Before:* with the kernel's own correction of its rate | it had set none | 12.2 ms |
+
+Part of that is the PC's: the two boards drifted 0.2 to 1.5 ms apart from each other over
+1024 s. So the sync neither estimates the crystal's rate nor looks more often: what the
+kernel's correction gave board 2 was a wander three times its crystal's. Both boards were
+indoors and running; a board much colder or hotter may drift more.

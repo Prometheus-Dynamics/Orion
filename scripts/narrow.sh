@@ -19,7 +19,8 @@
 #
 # The stamp holds the line the commit carries, which scripts/push.sh checks:
 # `Gate-Lanes: narrow=passed(<crates changed>+<n>-dependents) matrix=passed(<n>-crates)`, the
-# whole workspace as `narrow=passed(workspace)`, or `narrow=passed(no-crate)`.
+# whole workspace as `narrow=passed(workspace)`, or `narrow=passed(no-crate)`. It ends
+# `clock=passed` when the change reaches what moves the wall clock (scripts/clock-vm.sh).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -51,7 +52,7 @@ base="$(git merge-base HEAD "$upstream")"
 mapfile -t changed < <(git diff --no-renames --name-only "$base" "$checked_tree")
 echo "the change: ${#changed[@]} files since $(git log -1 --format=%h "$base") ($upstream)"
 
-manifests=0 scripts=0 workspace=0
+manifests=0 scripts=0 workspace=0 clock=0
 for path in ${changed[@]+"${changed[@]}"}; do
   case "$path" in
     Cargo.toml | Cargo.lock | */Cargo.toml) manifests=1 ;;
@@ -62,6 +63,10 @@ for path in ${changed[@]+"${changed[@]}"}; do
   esac
   case "$path" in
     scripts/* | .config/*) scripts=1 ;;
+  esac
+  case "$path" in
+    # What moves the wall clock: tested on a real kernel, in a virtual machine.
+    crates/comm/time/* | crates/core/measure/* | scripts/clock-vm.sh) clock=1 ;;
   esac
 done
 
@@ -156,6 +161,10 @@ if [ "$workspace" -eq 1 ] || [ "${#crates[@]}" -gt 0 ]; then
 else
   echo "no crate has a changed file: nothing to build"
   line="Gate-Lanes: narrow=passed(no-crate)"
+fi
+if [ "$clock" -eq 1 ]; then
+  step "the sample clock on a real kernel" scripts/clock-vm.sh
+  line+=" clock=passed"
 fi
 
 [ "$(tree_now)" = "$checked_tree" ] || { echo "the tree changed while the checks ran: not stamped" >&2; exit 1; }

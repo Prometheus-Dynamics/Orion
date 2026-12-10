@@ -10,7 +10,7 @@ use orion_scratch::Scratch;
 use tokio::net::UdpSocket;
 
 use crate::config::{TimeConfig, TimeMode};
-use crate::discipline::{Clock, implausible};
+use crate::discipline::{Clock, KernelClock, implausible};
 use crate::operator::OperatorTime;
 use crate::sntp::{self, ServedClock};
 use crate::sync::{FIRST_POLL, LOST_AFTER, SAVED_TIME_FILE, ServedState, Syncer, best_sample};
@@ -685,4 +685,88 @@ fn boards_with_no_time_do_not_take_each_others_and_call_it_synced() {
         let said = other.status.error.clone().unwrap_or_default();
         assert!(said.contains("not synchronized"), "{said}");
     });
+}
+
+/// The wall clock (`Realtime`) or the sample clock, less the counter no correction changes
+/// (`CLOCK_MONOTONIC_RAW`): read between two reads of it, the closest of some.
+fn against_raw(read: impl Fn() -> i64) -> i64 {
+    let raw = || {
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::MonotonicRaw);
+        now.tv_sec * S + now.tv_nsec
+    };
+    let one = || {
+        let before = raw();
+        let clock = read();
+        let after = raw();
+        (after - before, clock - before.midpoint(after))
+    };
+    let (_, apart) = (0..20).map(|_| one()).min().expect("a reading");
+    apart
+}
+
+fn wall_against_raw() -> i64 {
+    against_raw(|| i64::try_from(sntp::unix_now_ns()).expect("this century"))
+}
+
+fn samples_against_raw() -> i64 {
+    against_raw(|| i64::try_from(shm_ring::SampleTime::now().as_nanos()).expect("uptime"))
+}
+
+/// The sync with the kernel's own clock: run by `scripts/clock-vm.sh`, in a machine of its own.
+#[test]
+#[ignore = "moves this machine's clock: as root, in a virtual machine (scripts/clock-vm.sh)"]
+fn samples_keep_their_spacing_whatever_the_sync_does_to_the_wall_clock() {
+    /// More than reading two clocks is out by; the kernel's own slew of either offset below
+    /// moves the sample clock further than this in a fifth of a second.
+    const NEAR: i64 = 200_000;
+    let mut syncer = Syncer::new(
+        config(TimeMode::Discipline, Vec::new()),
+        Rc::new(KernelClock),
+        ServedState::default(),
+        None,
+        false,
+    );
+    let say = |syncer: &mut Syncer, offset_ns| {
+        let sample = sntp::Sample {
+            offset_ns,
+            delay_ns: 1_000_000,
+            stratum: 2,
+        };
+        syncer.apply(Ok(("a".to_owned(), sample)));
+    };
+    let (wall, samples) = (wall_against_raw(), samples_against_raw());
+    // Samples taken over this long, each as far from the one before as the raw counter says.
+    let held = |when: &str, ticks: u32, tick: &mut dyn FnMut()| {
+        for _ in 0..ticks {
+            tick();
+            std::thread::sleep(Duration::from_millis(10));
+            let off = samples_against_raw() - samples;
+            assert!(off.abs() < NEAR, "{when}: samples {off} ns off");
+        }
+    };
+    held("before any correction", 50, &mut || {});
+
+    say(&mut syncer, -322 * MS);
+    assert_eq!(syncer.status.last_action, "stepped", "{:?}", syncer.status);
+    let moved = wall_against_raw() - wall;
+    assert!((moved + 322 * MS).abs() < NEAR, "jumped {moved} ns");
+    let jump = syncer.status.jump.expect("a jump");
+    held("after the jump", 200, &mut || {});
+    // Told apart by the sample time of the jump: one taken now is after it.
+    assert!(shm_ring::SampleTime::now().as_nanos() > jump.at_ns);
+
+    say(&mut syncer, 100 * MS);
+    assert!(syncer.slewing(), "{:?}", syncer.status);
+    held("while the wall clock is slewed", 200, &mut || {
+        if syncer.slewing() {
+            syncer.nudge();
+        }
+    });
+    assert!(!syncer.slewing() && syncer.status.synced);
+    let moved = wall_against_raw() - wall;
+    assert!((moved + 222 * MS).abs() < NEAR, "moved {moved} ns in all");
+    println!(
+        "samples moved {} ns, and the wall clock {moved} ns, against the raw counter",
+        samples_against_raw() - samples
+    );
 }
