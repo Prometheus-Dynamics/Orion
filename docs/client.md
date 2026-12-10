@@ -329,6 +329,7 @@ session in each; sessions are cheap.
 | `publisher.publish(field, time, payload)` | One sample of a field, belonging to a time |
 | `publisher.subscribers()` | How many are listening. With none, a publisher may as well not sample |
 | `publisher.with_request(..)` | What the newest subscriber asked for |
+| `topics.declare(decl)` again, same program | The same publisher to the comm core, in the ring that is there if the declaration is the same. The earlier `Publisher` is withdrawn (`TopicError::Withdrawn`); the new one rings the subscribers' and the gateway's doorbells |
 | `publisher.withdraw()`, `topics.withdraw(name)` | Ends the topic while the session goes on: subscribers hear the publisher is gone, and it is not declared again after a reconnect. Another program may then declare it |
 | `subscriber.next()` | The next sample in the order published, or how many were lost |
 | `subscriber.latest(field)` | The newest sample of a field |

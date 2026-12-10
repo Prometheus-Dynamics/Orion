@@ -396,6 +396,58 @@ fn a_subscriber_sleeps_until_something_is_published() {
 }
 
 #[test]
+fn a_topic_declared_again_wakes_its_subscribers_from_the_new_publisher() {
+    let board = Board::start("again");
+    let reader_side = topics(&board.local(), "dashboard");
+    let mut subscriber = reader_side.subscribe("clock.tick", &[]).expect("subscribe");
+    let address = board.local();
+    let publishing = std::thread::spawn(move || {
+        let side = topics(&address, "clock");
+        let mut first = side.declare(&decl("clock.tick")).expect("declare");
+        // The same program says it again, keeping the first: the comm core takes it as the
+        // same publisher, and the newer one is the one it tells of its subscribers' doorbells.
+        let mut publisher = side.declare(&decl("clock.tick")).expect("declare again");
+        assert!(
+            first.withdrawn(),
+            "the earlier publisher still holds the topic"
+        );
+        assert!(matches!(
+            first.publish(ANGLE, SampleTime::from_nanos(9), &9.0_f64.to_le_bytes()),
+            Err(TopicError::Withdrawn)
+        ));
+        for tick in 1..=3_u64 {
+            std::thread::sleep(Duration::from_millis(60));
+            publisher.poll().expect("poll");
+            publisher
+                .publish(
+                    ANGLE,
+                    SampleTime::from_nanos(tick),
+                    &(tick as f64).to_le_bytes(),
+                )
+                .expect("publish");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    let mut woken = Vec::new();
+    let started = Instant::now();
+    while woken.len() < 3 {
+        assert!(started.elapsed() < Duration::from_secs(5), "{woken:?}");
+        let waited = Instant::now();
+        if subscriber.wait(Duration::from_secs(3)).expect("wait") {
+            assert!(
+                waited.elapsed() < Duration::from_secs(1),
+                "woken by the clock, not the doorbell"
+            );
+            while let Next::Sample(sample) = subscriber.next() {
+                woken.push(angle(sample).0);
+            }
+        }
+    }
+    assert_eq!(woken, [1.0, 2.0, 3.0]);
+    publishing.join().expect("publisher");
+}
+
+#[test]
 fn what_the_comm_core_refuses_is_an_error_where_it_was_asked() {
     let board = Board::start("refused");
     let first = topics(&board.local(), "one");

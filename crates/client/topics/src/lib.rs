@@ -159,7 +159,9 @@ impl Topics {
     }
 
     /// Declares a topic and returns its publisher. The same declaration again, from the same
-    /// program, carries on in the ring that is there.
+    /// program, carries on in the ring that is there. A topic declared again replaces its
+    /// earlier [`Publisher`], which is then withdrawn: the new one is the one its subscribers'
+    /// doorbells are rung from.
     ///
     /// # Errors
     ///

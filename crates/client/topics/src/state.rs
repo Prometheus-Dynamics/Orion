@@ -344,10 +344,41 @@ impl State {
             .find(|publisher| publisher.open && publisher.handle == handle)
     }
 
+    /// A topic this session already publishes, declared again: the comm core takes it as the
+    /// same publisher, and from now on tells the one at `at` alone what it tells a publisher
+    /// (its subscribers' and wakers' doorbells, their count). An earlier publisher still open
+    /// on the topic is done, as if withdrawn: kept, it would hold the doorbells, and the new
+    /// one would publish waking nobody.
+    fn replace_earlier(&mut self, at: usize, handle: u32) {
+        for (index, slot) in self.publishers.iter_mut().enumerate() {
+            if let Some(publisher) = slot
+                && index != at
+                && publisher.open
+                && !publisher.withdrawn
+                && publisher.handle == handle
+            {
+                publisher.withdrawn = true;
+                publisher.open = false;
+                publisher.writer = None;
+                publisher.ring = None;
+                publisher.bells.clear();
+                publisher.subscribers = 0;
+            }
+        }
+    }
+
     fn opened(&mut self, opened: &Opened, cx: &mut Cx<'_>) -> Result<(), ClientError> {
         let level = cx.level();
         // A ring comes with the answer only on the board's own socket.
         let fd = cx.take_fd(0).filter(|_| opened.shared_memory);
+        let answered = self.publishers.iter().position(|publisher| {
+            publisher.as_ref().is_some_and(|publisher| {
+                !publisher.withdrawn && publisher.seq == opened.request_seq
+            })
+        });
+        if let Some(at) = answered {
+            self.replace_earlier(at, opened.handle);
+        }
         if let Some(publisher) = self
             .publishers
             .iter_mut()
