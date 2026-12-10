@@ -1,4 +1,5 @@
-//! A comm core in client form, joined to the reference server, in a thread of its own.
+//! A comm core in client form, joined to the reference server, or in server form with the
+//! reference as its client: in a thread of its own.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -28,10 +29,20 @@ pub(crate) struct Board {
 
 impl Board {
     pub(crate) fn start(port: u16) -> Result<Self, String> {
+        Self::start_with(&format!("nt4.server = 127.0.0.1:{port}\n{MAPPING}"))
+    }
+
+    /// A comm core in server form on 127.0.0.1:`port`, sending `ref.out`'s `d`.
+    pub(crate) fn serving(port: u16) -> Result<Self, String> {
+        Self::start_with(&format!(
+            "nt4.listen = 127.0.0.1:{port}\nnt4.publish = ref.out:d=double@/Ref/out/d\n"
+        ))
+    }
+
+    fn start_with(nt4: &str) -> Result<Self, String> {
         let dir = Scratch::new("nt4-reference");
         let text = format!(
-            "node.name = board\nsocket = {0}/orion.sock\nstate.dir = {0}/state\n\
-             nt4.server = 127.0.0.1:{port}\n{MAPPING}",
+            "node.name = board\nsocket = {0}/orion.sock\nstate.dir = {0}/state\n{nt4}",
             dir.display()
         );
         let mut source = Source::parse(&text, Vec::new()).map_err(|e| e.to_string())?;

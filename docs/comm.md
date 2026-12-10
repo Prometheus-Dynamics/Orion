@@ -492,7 +492,16 @@ times on, with no date anywhere.
   its 2027 ntcore (2027.0.0-alpha-8, pinned by sha256) into a small NT4 server driven by lines on stdin, and
   `nt4-reference-check` runs the client form against it: the four types the robot library
   uses both ways, `*` at 120 a second stamped on the server's clock, the server restarting, and
-  a fragment set and withdrawn. It is run by hand; the gate does not fetch ntcore.
+  a fragment set and withdrawn; and the server form with the same ntcore as its client,
+  subscribed by prefix. It is run by hand; the gate does not fetch ntcore.
+- **A subscriber's uid may be negative:** NT4 says only that it is an integer, and ntcore
+  gives a subscriber to many topics (by prefix, as its dashboards subscribe) a negative one.
+  The server form takes any 32-bit uid, signed or not.
+- **Publish to robot program, timed:** `nt4-reference-check latency` runs the reference as the
+  server a board joins (`--listen ADDR PORT`) or as a client of a board that serves
+  (`--client HOST PORT`), and says for each topic how long its values took from their sample
+  time to ntcore's listener, at p50, p90 and p99. `orion topic publish ... --rate HZ --hold MS`
+  on the board is a steady source.
 - **The offset is said in `orion.time`:** `nt4_offset_us`, the server's clock less this board's
   sample clock (`CLOCK_MONOTONIC`), and `nt4_rtt_us`, the round trip it was measured with. A
   program adds `nt4_offset_us` to a sample time here, in microseconds, and has the time on the

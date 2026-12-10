@@ -3,6 +3,8 @@
 
 #[path = "fetch.rs"]
 mod fetch;
+#[path = "publish_rate.rs"]
+mod publish_rate;
 #[path = "stopped.rs"]
 mod stopped;
 #[path = "verbs.rs"]

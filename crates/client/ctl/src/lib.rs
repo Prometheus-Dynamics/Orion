@@ -19,7 +19,7 @@
 //! resource  show NAME                 one of them: its topics, its actions, its labels
 //! topic     read TOPIC                the newest value of each field
 //! topic     watch TOPIC [--count N] [--for MS] [--back MS]
-//! topic     publish TOPIC NAME:TYPE=VALUE... [--hold MS]
+//! topic     publish TOPIC NAME:TYPE=VALUE... [--hold MS] [--rate HZ]
 //! action    run NAME [--node N | --resource R] [--args TEXT]
 //!                    [--deadline MS [--detached]] [--for MS]
 //! action    attach CALL [--for MS]
@@ -68,7 +68,7 @@ usage: orion [--address A] [--name N] [--timeout MS] [--key FILE] <concept> <ver
                 [--max-payload BYTES] [--publish RULE]... [--accept RULE]...
   resource  list [PREFIX] | show NAME
   topic     read TOPIC | watch TOPIC [--count N] [--for MS] [--back MS]
-            publish TOPIC NAME:TYPE=VALUE... [--hold MS]
+            publish TOPIC NAME:TYPE=VALUE... [--hold MS] [--rate HZ]
   action    run NAME [--node N | --resource R] [--args TEXT]
             [--deadline MS [--detached]] [--for MS]
             attach CALL [--for MS]
@@ -525,6 +525,11 @@ fn topic_watch(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
 fn topic_publish(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
     let topic = args.word("a topic")?;
     let hold = Duration::from_millis(args.number("--hold")?.unwrap_or(0));
+    // Again at this rate for as long as it holds, each time stamped then: a steady source.
+    let rate = args.number("--rate")?;
+    if rate == Some(0) {
+        return Err(Failed::Usage("--rate needs a number above 0".into()));
+    }
     let given = args.rest();
     if given.is_empty() {
         return Err(Failed::Usage("missing fields: name:type=value".into()));
@@ -571,13 +576,27 @@ fn topic_publish(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
         }
     )?;
     // A topic lives while someone publishes or reads it. Holding gives a reader time to come.
-    let until = Instant::now() + hold;
+    let started = Instant::now();
+    let until = started + hold;
+    let mut times = 1_u64;
     while Instant::now() < until {
+        let due = rate.map(|hz| started + Duration::from_secs_f64(times as f64 / hz as f64));
+        let next = due.map_or(until, |due| due.min(until));
         orion.pump(
-            until
-                .saturating_duration_since(Instant::now())
+            next.saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(50)),
         )?;
+        let now = Instant::now();
+        if due.is_some_and(|due| now >= due) && now < until {
+            let time = SampleTime::now();
+            for (index, (.., bytes)) in parsed.iter().enumerate() {
+                publisher.publish(FieldId(index as u16), time, bytes)?;
+            }
+            times += 1;
+        }
+    }
+    if let Some(hz) = rate {
+        writeln!(out, "published {times} times, {hz} a second")?;
     }
     Ok(())
 }

@@ -21,8 +21,13 @@ pub(crate) struct Reference {
 impl Reference {
     /// Starts `binary` serving NT4 on 127.0.0.1:`port`, once it says it is ready.
     pub(crate) fn start(binary: &str, port: u16) -> Result<Self, String> {
+        Self::start_with(binary, &[&port.to_string()])
+    }
+
+    /// Starts `binary` with `args` (see `server/server.cpp`), once it says it is ready.
+    pub(crate) fn start_with(binary: &str, args: &[&str]) -> Result<Self, String> {
         let mut child = Command::new(binary)
-            .arg(port.to_string())
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -111,10 +116,17 @@ impl Drop for Reference {
 
 /// One `val` line: name, type, time, value.
 pub(crate) fn value(line: &str) -> Option<(&str, &str, i64, &str)> {
-    let mut words = line.strip_prefix("val ")?.splitn(5, ' ');
+    let (name, ty, time, _, value) = arrival(line)?;
+    Some((name, ty, time, value))
+}
+
+/// One `val` line: name, type, time, arrived, value.
+pub(crate) fn arrival(line: &str) -> Option<(&str, &str, i64, i64, &str)> {
+    let mut words = line.strip_prefix("val ")?.splitn(6, ' ');
     let name = words.next()?;
     let ty = words.next()?;
     let time = words.next()?.parse().ok()?;
     let _server_time = words.next()?;
-    Some((name, ty, time, words.next().unwrap_or("")))
+    let arrived = words.next()?.parse().ok()?;
+    Some((name, ty, time, arrived, words.next().unwrap_or("")))
 }

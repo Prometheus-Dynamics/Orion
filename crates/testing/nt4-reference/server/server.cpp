@@ -1,7 +1,12 @@
 // A reference NT4 server: WPILib's desktop ntcore (2027), standing in for the robot, driven by lines on
 // stdin and saying what it sees on stdout, one line each. Built by build.sh.
 //
-//   nt4-reference-server PORT [PERSIST_FILE]     serves NT4 on 127.0.0.1:PORT, then says `ready PORT`
+//   nt4-reference-server [--listen ADDR] PORT [PERSIST_FILE]
+//                                serves NT4 on ADDR:PORT (127.0.0.1 unless given), then says
+//                                `ready PORT`
+//   nt4-reference-server --client HOST PORT
+//                                a client of the NT4 server at HOST:PORT instead, as a robot
+//                                program of a coprocessor that serves; says `ready PORT` at once
 //
 // Commands (stdin):
 // Every time here is in microseconds on the server's clock, NT4's own unit on the wire. 2027's
@@ -15,8 +20,14 @@
 //   setat US NAME TYPE VALUE     the same, stamped US on the server's clock
 //   watch PREFIX                 from now on says every topic and value under PREFIX:
 //                                `ann NAME TYPE`, `unann NAME`,
-//                                `val NAME TYPE TIME_US SERVER_TIME_US VALUE` (arrays by `|`)
-//   clients                      -> `clients N`: connected clients
+//                                `val NAME TYPE TIME_US SERVER_TIME_US ARRIVED_US VALUE` (arrays
+//                                by `|`). TIME_US is the value's time, on this side's clock (a
+//                                client's ntcore moves it from the server's); ARRIVED_US is
+//                                this side's clock as a robot program is told of the value.
+//   watchtopic NAME              the same for the one topic NAME, subscribed alone: ntcore gives
+//                                a subscriber to one topic a uid of 0 or more, and one to many
+//                                (`watch`) a negative one
+//   clients                      -> `clients N`: connections (a client: 1 when connected)
 //   quit                         stops
 // Anything else -> `error ...`. Every reply and event is flushed at once.
 
@@ -31,6 +42,7 @@
 #include <vector>
 
 #include <wpi/nt/GenericEntry.hpp>
+#include <wpi/nt/Topic.hpp>
 #include <wpi/nt/MultiSubscriber.hpp>
 #include <wpi/nt/NetworkTableInstance.hpp>
 #include <wpi/nt/NetworkTableValue.hpp>
@@ -154,19 +166,39 @@ std::string set(nt::NetworkTableInstance& inst,
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: %s PORT [PERSIST_FILE]\n", argv[0]);
+  std::vector<std::string> args(argv + 1, argv + argc);
+  std::string listen = "127.0.0.1";
+  std::string server;
+  size_t at = 0;
+  if (args.size() >= 2 && args[0] == "--listen") {
+    listen = args[1];
+    at = 2;
+  } else if (args.size() >= 2 && args[0] == "--client") {
+    server = args[1];
+    at = 2;
+  }
+  if (args.size() <= at) {
+    std::fprintf(stderr,
+                 "usage: %s [--listen ADDR] PORT [PERSIST_FILE]\n"
+                 "       %s --client HOST PORT\n",
+                 argv[0], argv[0]);
     return 2;
   }
-  unsigned int port = static_cast<unsigned int>(std::stoul(argv[1]));
-  std::string persist = argc > 2 ? argv[2] : "/dev/null";
+  unsigned int port = static_cast<unsigned int>(std::stoul(args[at]));
+  std::string persist = args.size() > at + 1 ? args[at + 1] : "/dev/null";
   auto inst = nt::NetworkTableInstance::Create();
-  // Not announced by mDNS.
-  inst.StartServer(persist, "127.0.0.1", "", port);
+  if (server.empty()) {
+    // Not announced by mDNS.
+    inst.StartServer(persist, listen, "", port);
+  } else {
+    inst.StartClient("nt4-reference");
+    inst.SetServer(server, port);
+  }
   say("ready " + std::to_string(port));
 
   std::map<std::string, nt::GenericPublisher> publishers;
   std::vector<std::unique_ptr<nt::MultiSubscriber>> watching;
+  std::vector<std::unique_ptr<nt::GenericSubscriber>> alone;
   std::string line;
   while (std::getline(std::cin, line)) {
     std::istringstream words{line};
@@ -188,16 +220,11 @@ int main(int argc, char** argv) {
       // not at the server's next own flush (every 100 ms).
       inst.FlushLocal();
       say(said);
-    } else if (command == "watch") {
+    } else if (command == "watch" || command == "watchtopic") {
       std::string prefix;
       words >> prefix;
-      std::string_view prefixes[] = {prefix};
-      auto subscriber = std::make_unique<nt::MultiSubscriber>(
-          inst, prefixes,
-          nt::PubSubOptions{.periodic = 0.005, .sendAll = true, .keepDuplicates = true});
-      inst.AddListener(
-          *subscriber, nt::EventFlags::TOPIC | nt::EventFlags::VALUE_ALL | nt::EventFlags::IMMEDIATE,
-          [](const nt::Event& event) {
+      nt::PubSubOptions options{.periodic = 0.005, .sendAll = true, .keepDuplicates = true};
+      auto on_event = [](const nt::Event& event) {
             if (const auto* info = event.GetTopicInfo()) {
               if (event.flags & nt::EventFlags::PUBLISH) {
                 say("ann " + info->name + " " + info->type_str);
@@ -205,14 +232,27 @@ int main(int argc, char** argv) {
                 say("unann " + info->name);
               }
             } else if (const auto* data = event.GetValueEventData()) {
+              int64_t arrived = micros(nt::Now());
               auto info = nt::GetTopicInfo(data->topic);
               say("val " + info.name + " " + info.type_str + " " +
                   std::to_string(micros(data->value.time())) + " " +
                   std::to_string(micros(data->value.server_time())) + " " +
-                  render(data->value));
+                  std::to_string(arrived) + " " + render(data->value));
             }
-          });
-      watching.push_back(std::move(subscriber));
+          };
+      unsigned int mask =
+          nt::EventFlags::TOPIC | nt::EventFlags::VALUE_ALL | nt::EventFlags::IMMEDIATE;
+      if (command == "watch") {
+        std::string_view prefixes[] = {prefix};
+        auto subscriber = std::make_unique<nt::MultiSubscriber>(inst, prefixes, options);
+        inst.AddListener(*subscriber, mask, on_event);
+        watching.push_back(std::move(subscriber));
+      } else {
+        auto subscriber = std::make_unique<nt::GenericSubscriber>(
+            inst.GetTopic(prefix).GenericSubscribe(options));
+        inst.AddListener(*subscriber, mask, on_event);
+        alone.push_back(std::move(subscriber));
+      }
       say("ok");
     } else if (command == "clients") {
       say("clients " + std::to_string(inst.GetConnections().size()));
@@ -222,7 +262,11 @@ int main(int argc, char** argv) {
       say("error unknown command " + command);
     }
   }
-  inst.StopServer();
+  if (server.empty()) {
+    inst.StopServer();
+  } else {
+    inst.StopClient();
+  }
   nt::NetworkTableInstance::Destroy(inst);
   return 0;
 }

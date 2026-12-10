@@ -88,7 +88,9 @@ pub struct SubscribeOptions {
 pub struct SubscribeParams {
     /// Topic names or prefixes.
     pub topics: Vec<String>,
-    /// Subscriber uid chosen by the client.
+    /// Subscriber uid chosen by the client: any 32-bit integer, kept as its bits (WPILib's
+    /// ntcore gives its subscribers to many topics negative ones).
+    #[serde(with = "uid")]
     pub subuid: u32,
     /// Options.
     #[serde(default)]
@@ -99,7 +101,28 @@ pub struct SubscribeParams {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UnsubscribeParams {
     /// The subscriber uid from `subscribe`.
+    #[serde(with = "uid")]
     pub subuid: u32,
+}
+
+/// A uid a client chose: NT4 says only that it is an integer. Taken signed or unsigned within
+/// 32 bits and kept as the bits; said back signed, so a negative one goes back as it came.
+mod uid {
+    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn serialize<S: Serializer>(uid: &u32, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_i32(*uid as i32)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<u32, D::Error> {
+        let uid = i64::deserialize(from)?;
+        if let Ok(uid) = u32::try_from(uid) {
+            return Ok(uid);
+        }
+        i32::try_from(uid)
+            .map(|uid| uid as u32)
+            .map_err(|_| D::Error::custom(format!("uid {uid} is not a 32-bit integer")))
+    }
 }
 
 /// Parameters of `announce`.
@@ -224,5 +247,35 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_subscriber_uid_may_be_negative_as_ntcore_gives_it() {
+        let text = r#"[{"method":"subscribe","params":{"options":{"all":true,"prefix":true,"periodic":0.005},"topics":["/Cam/"],"subuid":-1}},{"method":"unsubscribe","params":{"subuid":-1}}]"#;
+        let parsed: Vec<_> = parse_text(text).expect("parse").into_iter().collect();
+        let Some(Ok(Control::Subscribe(subscribe))) = parsed.first() else {
+            panic!("{parsed:?}");
+        };
+        assert_eq!(subscribe.subuid, u32::MAX);
+        assert!(subscribe.options.prefix);
+        assert!(matches!(
+            parsed.get(1),
+            Some(Ok(Control::Unsubscribe(UnsubscribeParams {
+                subuid: u32::MAX
+            })))
+        ));
+        // Said back as it came, and an ordinary one as ever.
+        let json = serde_json::to_string(&Control::Subscribe(subscribe.clone())).expect("json");
+        assert!(json.contains(r#""subuid":-1"#), "{json}");
+        for (uid, said) in [(3_u32, "3"), (0x8000_0000, "-2147483648")] {
+            let json = serde_json::to_string(&UnsubscribeParams { subuid: uid }).expect("json");
+            assert_eq!(json, format!(r#"{{"subuid":{said}}}"#));
+        }
+        assert!(
+            parse_text(r#"[{"method":"unsubscribe","params":{"subuid":4294967296}}]"#)
+                .expect("parse")
+                .into_iter()
+                .all(|item| item.is_err())
+        );
     }
 }
