@@ -87,7 +87,7 @@ it can come back for, and what this client does with it:
 
 | Request | Called through | On busy |
 |---|---|---|
-| `FileBegin`, `FileChunk`, `FileCommit` | `files.push`, `start_push` | asked again by the push itself within its own bound ("Files") |
+| `FileBegin`, `FileChunk`, `FileCommit` | `files.push`, `start_push` | asked again by the push itself for as long as it waits ("Files") |
 | `FilePull` | `files.pull` | handed to the program |
 | `Put` | `records.put`, a provider's `Resource::write` | handed to the program; the record is not written |
 | `Get` | `records.get` | handed to the program |
@@ -630,10 +630,9 @@ with a chunk to spare. When the board has no room for a chunk yet (node logic is
 the program that receives the file is), it turns the chunk away as `busy`. The push then goes
 back to where the board last said it was and sends from there after a short wait: 20 ms,
 doubling to 320 ms, starting again once the board takes something. A `FileBegin` or
-`FileCommit` turned away as busy is asked again after 20 ms. None of it renews the push's
-bound: a board that stays busy ends the push as one that went quiet would. A client older
-than this does not read a chunk's refusal; its push stops moving, ends at its bound, and
-carries on from the board's count when pushed again. The
+`FileCommit` turned away as busy is asked again after 20 ms. None of it renews what bounds the
+push. When node logic goes while the push is under way, the push begins again by itself once it
+is back (`NodeBack`), from what the board still has. The
 file is hashed before anything is sent; the session is looked after meanwhile, however long
 that takes.
 
@@ -648,21 +647,25 @@ saying so.
 A push can be stepped. `files.start_push(destination, source, known)` begins it, and
 `pushing.step(wait)` moves it on, sending what the window has room for and taking what the board
 said. It returns `Waiting` (the board has not said how much it has), `Progress { received, size
-}`, or `Done(transfer)`. Between steps the program makes its other calls on the same session,
+}`, `Stalled { received, size, quiet }` each 5 s with nothing more taken, or `Done(transfer)`.
+Between steps the program makes its other calls on the same session,
 including other pushes. `push` is `start_push` stepped to the end.
 
-**How long a push waits for the board** follows `Options::reply` (see above), with two clocks:
+**How long a push waits for the board.** A board that is alive but behind, such as one taking
+an update while it works, answers late, and a push to it waits. Under the default
+`Reply::Timeout` it waits for every answer, its commit's among them, for as long as the node is
+heard from; silence for the node's idle time ends it as lost. What ends it on a board that is
+heard is going too long with nothing more taken: 120 `Options::timeout`s, 10 minutes by
+default, or what `pushing.give_up_after(quiet)` sets. The same status sent again is not
+progress. `orion file push` says every 5 s that it is still waiting, and takes `--give-up MS`.
 
-- *While it begins and sends*, each answer is due within the bound counted from the board's last
-  change of what it says about the transfer (in practice, its count of bytes received). Under
-  the default `Reply::Timeout` that is `Options::timeout`, 5 s. The same status sent again does
-  not restart it, so a receiver that stops answering chunks for that long ends the push with a
-  timed-out `ClientError::Io`.
-- *Once every byte is there*, the push waits for the board's check from when it sent the commit,
-  and nothing the board says meanwhile but `Committed` or `Rejected` moves that start. Under
-  `Reply::Timeout` the wait is twelve `Options::timeout`s, 60 s by default; past it the push ends
-  with a timed-out `ClientError::Io` on its own. Under `Reply::Within(bound)` it is `bound`, and
-  under `Reply::Alive { ceiling }` it lasts as long as the node is heard from, up to `ceiling`.
+A bound the program chose is kept. Under `Reply::Within(bound)` each answer is due within
+`bound`, and under `Reply::Alive { ceiling }` within `ceiling` while the node is heard: from the
+board's last change of what it says about the transfer while the push begins and sends, and
+from when the commit was sent after that, which nothing but `Committed` or `Rejected` moves.
+
+A push that waited its time ends with a timed-out `ClientError::Io` that says what it waited
+for, for how long, and how often it was turned away as busy meanwhile.
 
 **A push that nothing takes yet.** A board refuses a `FileBegin` as `unavailable` while what
 would take the file is not there: node logic still starting, or a destination the image says is
@@ -675,9 +678,8 @@ is never `is_lost()`: the board answered throughout, and its receiver never came
 not a network fault.
 
 A destination whose receiver does long work at the commit, such as writing a device image, needs
-`set_reply(Reply::Alive { ceiling })` or `Reply::Within(bound)` with a ceiling or bound above
-that work's longest time, set before the push. The receiver only has to go on pumping its session
-meanwhile.
+a bound above that work's longest time, where the program sets one. The receiver only has to go
+on pumping its session meanwhile.
 
 `files.pull(..)` asks the board to fetch the file itself from a URL, check it and put it in
 place. Only the request and the board's reports cross the connection.
@@ -1013,7 +1015,7 @@ workload  put NAME --kind K [--spec TEXT | --spec-file PATH] [--node N]
 workload  remove NAME [--force] [--for MS]
 workload  stop NAME [--for MS]
 workload  start NAME [--for MS]
-file      push DESTINATION PATH
+file      push DESTINATION PATH [--give-up MS]   waits on a board that is behind, saying so; MS with no progress ends it
 file      pull DESTINATION URL --size BYTES --sha256 HEX [--for MS]
 file      fetch NAME PATH [--bound BYTES] [--give-up MS]   a file offered on the board; goes on from what PATH holds
 file      offers                    what is offered on the board, and by whom

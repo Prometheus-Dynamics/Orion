@@ -171,7 +171,12 @@ const TIMEOUT: Duration = Duration::from_millis(400);
 /// Pushes a small file to `destination` under `reply`. Until every byte is there it waits on a
 /// generous bound, so a slow moment on a loaded machine is not what ends it: only the commit's
 /// wait is under `reply`.
-fn push_late(board: &TestBoard, destination: &str, reply: Reply) -> Result<Transfer, ClientError> {
+fn push_late(
+    board: &TestBoard,
+    destination: &str,
+    reply: Reply,
+    give_up: Option<Duration>,
+) -> Result<Transfer, ClientError> {
     let options = orion::Options {
         timeout: TIMEOUT,
         ..orion::Options::default()
@@ -182,6 +187,9 @@ fn push_late(board: &TestBoard, destination: &str, reply: Reply) -> Result<Trans
     let data = vec![7_u8; 50_000];
     let files = orion.files();
     let mut pushing = files.start_push(destination, Cursor::new(&data), None)?;
+    if let Some(give_up) = give_up {
+        pushing = pushing.give_up_after(give_up);
+    }
     loop {
         match pushing.step(Duration::from_millis(50))? {
             Step::Done(transfer) => return Ok(transfer),
@@ -194,7 +202,7 @@ fn push_late(board: &TestBoard, destination: &str, reply: Reply) -> Result<Trans
 }
 
 #[test]
-fn a_commit_answered_after_twelve_timeouts_ends_committed_under_alive_and_timed_out_otherwise() {
+fn a_late_commit_is_waited_for_while_the_board_is_heard_unless_a_bound_is_set() {
     let board = TestBoard::start_with(
         "held",
         Options {
@@ -202,29 +210,52 @@ fn a_commit_answered_after_twelve_timeouts_ends_committed_under_alive_and_timed_
             ..Options::default()
         },
     );
-    // Later than the commit's wait under the default: twelve timeouts.
-    let hold = TIMEOUT * 12 + Duration::from_millis(1500);
+    // Later than many of the client's timeouts, and than both bounds set below.
+    let bound = TIMEOUT * 12;
+    let hold = bound + Duration::from_millis(1500);
     let held = board.hold_commits("slots/", hold);
     let began = Instant::now();
-    let (timed, alive) = std::thread::scope(|scope| {
-        let timed = scope.spawn(|| push_late(&board, "slots/a.img", Reply::Timeout));
-        let alive = scope.spawn(|| {
-            push_late(
-                &board,
-                "slots/b.img",
-                Reply::Alive {
-                    ceiling: Some(Duration::from_secs(30)),
-                },
-            )
-        });
-        (timed.join().expect("a push"), alive.join().expect("a push"))
+    let alive = Reply::Alive {
+        ceiling: Some(Duration::from_secs(30)),
+    };
+    let ended = std::thread::scope(|scope| {
+        [
+            ("slots/a.img", Reply::Timeout, None),
+            ("slots/b.img", alive, None),
+            ("slots/c.img", Reply::Within(bound), None),
+            ("slots/d.img", Reply::Timeout, Some(bound)),
+        ]
+        .map(|(to, reply, give_up)| {
+            let board = &board;
+            scope.spawn(move || push_late(board, to, reply, give_up))
+        })
+        .map(|push| push.join().expect("a push"))
     });
-    match timed {
-        Err(ClientError::Io(error)) => assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}"),
-        other => panic!("under Reply::Timeout the late commit times the push out: {other:?}"),
+    let [default, alive, within, gave_up] = ended;
+    for (under, ended) in [("Timeout", default), ("Alive", alive)] {
+        let ended = ended.unwrap_or_else(|error| {
+            panic!("under Reply::{under} the push waits for the late commit: {error}")
+        });
+        assert_eq!(ended.state, FileState::Committed, "{}", ended.detail);
     }
-    let alive = alive.expect("under Reply::Alive the push waits for the late commit");
-    assert_eq!(alive.state, FileState::Committed, "{}", alive.detail);
+    // A bound that runs out says what was waited for, and how long.
+    for (ended, what) in [
+        (within, "no answer to its commit for 4."),
+        (gave_up, "no more of it taken for 4."),
+    ] {
+        match ended {
+            Err(ClientError::Io(error)) => {
+                assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+                let words = error.to_string();
+                assert!(
+                    words.contains(what)
+                        && words.ends_with("turned away as busy 0 times meanwhile"),
+                    "{words}"
+                );
+            }
+            other => panic!("a bound set on the push ends it: {other:?}"),
+        }
+    }
     assert!(
         began.elapsed() >= hold,
         "the commit was answered late: {:?}",
@@ -456,6 +487,85 @@ fn a_put_while_node_logic_is_behind_is_busy_and_node_logic_stays() {
         .expect("node logic answers");
     assert!(late.is_empty(), "a put turned away is not written");
     assert!(board.node_runs());
+}
+
+#[test]
+fn a_push_to_a_board_behind_longer_than_its_reply_bound_waits_and_commits() {
+    use std::sync::atomic::Ordering;
+
+    // A board that is alive but behind (node logic slow, its outbox full) answers a push late.
+    // The push waits while the board is heard, for longer than the client's bound on one
+    // answer. Node logic here takes so long over each frame that the comm core's write
+    // deadline (`comm.write_ms`) closes it at 5 s, and the push's begin, passed to it and not
+    // read, is forgotten: the push hears a new one come, and begins again.
+    let board = TestBoard::start_with(
+        "busypush",
+        Options {
+            name: "busypush".to_owned(),
+            conf: "comm.outbox_bytes = 70000".to_owned(),
+            ..Options::default()
+        },
+    );
+    let (delay, filler) = slow_and_full(&board, "busypush");
+    let data = vec![5_u8; 300_000];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let behind = Duration::from_secs(7);
+    std::thread::scope(|scope| {
+        let push = scope.spawn(|| push_by(&board, "files/busy.img", &data, deadline));
+        // Node logic stays behind past the push's 5 s bound on an unanswered request.
+        let from = Instant::now();
+        while from.elapsed() < behind && !push.is_finished() {
+            filler.client().drain().expect("the filler's session");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(filler);
+        delay.store(0, Ordering::Relaxed);
+        let transfer = push
+            .join()
+            .expect("a push")
+            .unwrap_or_else(|why| panic!("a push to a board behind: {why}"));
+        assert_eq!(transfer.state, FileState::Committed, "{}", transfer.detail);
+        assert!(
+            from.elapsed() >= behind,
+            "the push ended while node logic was still behind"
+        );
+    });
+    assert!(board.node_runs());
+}
+
+#[test]
+fn a_push_goes_on_when_node_logic_goes_and_comes_back() {
+    let mut board = TestBoard::start("restarted-push");
+    let pusher = board.connect("pusher").expect("connect");
+    let files = pusher.files();
+    let data = vec![3_u8; 8_000_000];
+    let mut pushing = files
+        .start_push("files/whole.img", Cursor::new(&data), None)
+        .expect("begun");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut restarted = false;
+    let transfer = loop {
+        assert!(Instant::now() < deadline, "the push never ended");
+        match pushing.step(Duration::from_millis(50)).expect("a step") {
+            Step::Done(transfer) => break transfer,
+            Step::Progress { received, size } if !restarted && received > size / 4 => {
+                // Gone for a while, the push going on: what it sends is refused meanwhile.
+                board.stop_node();
+                let gone = Instant::now();
+                while gone.elapsed() < Duration::from_millis(500) {
+                    pushing
+                        .step(Duration::from_millis(50))
+                        .expect("node logic away is waited out");
+                }
+                board.start_node();
+                restarted = true;
+            }
+            _ => {}
+        }
+    };
+    assert!(restarted, "the push ended before node logic went");
+    assert_eq!(transfer.state, FileState::Committed, "{}", transfer.detail);
+    assert_eq!(transfer.received, data.len() as u64);
 }
 
 #[test]

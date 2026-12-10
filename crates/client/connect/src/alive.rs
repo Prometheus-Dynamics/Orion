@@ -96,6 +96,32 @@ impl Session {
         Ok(left)
     }
 
+    /// As [`Session::reply_left`], for a request a node may be slow to answer while it is busy,
+    /// such as a step of a file push: under [`Reply::Timeout`] the wait goes on while the node
+    /// is heard, as under [`Reply::Alive`] with no ceiling. A [`Reply::Within`] or
+    /// [`Reply::Alive`] the program chose is kept. Over the board's own socket, which says when
+    /// the comm core's end closes, it waits however long the comm core is busy.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Lost`] if the node has been silent for its idle time, and what
+    /// [`Session::reply_left`] gives under a bound the program chose.
+    pub fn heard_left(&self, since: Instant) -> Result<Duration, ClientError> {
+        if self.options.reply != Reply::Timeout {
+            return self.reply_left(since);
+        }
+        match self.silent_at() {
+            Some(silent) => {
+                let left = silent.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(ClientError::Lost);
+                }
+                Ok(left)
+            }
+            None => Ok(Duration::MAX),
+        }
+    }
+
     /// When the comm core will have been silent too long, if silence ends this session.
     fn silent_at(&self) -> Option<Instant> {
         (!self.transport.is_local()).then(|| self.last_heard + self.welcomed.idle)

@@ -12,10 +12,32 @@ use crate::{Done, Failed, value, wait_option};
 pub(crate) fn push(orion: &Orion, args: &mut Args, out: &mut dyn Write) -> Done {
     let destination = args.word("a destination")?;
     let path = args.word("a file")?;
+    let give_up = args.number("--give-up")?;
     args.done()?;
-    let mut file =
+    let file =
         std::fs::File::open(&path).map_err(|error| Failed::Usage(format!("{path}: {error}")))?;
-    let ended = orion.files().push(&destination, &mut file, |_, _| {})?;
+    let mut pushing = orion.files().start_push(&destination, file, None)?;
+    if let Some(give_up) = give_up {
+        pushing = pushing.give_up_after(Duration::from_millis(give_up));
+    }
+    let ended = loop {
+        match pushing.step(Duration::from_millis(200))? {
+            Step::Done(ended) => break ended,
+            Step::Stalled {
+                received,
+                size,
+                quiet,
+            } => {
+                let of = size.map_or_else(String::new, |size| format!(" of {size}"));
+                writeln!(
+                    out,
+                    "{destination}: no progress for {} s, {received}{of} bytes there; still waiting",
+                    quiet.as_secs()
+                )?;
+            }
+            Step::Waiting | Step::Progress { .. } => {}
+        }
+    };
     finished_transfer(&destination, &ended, out)
 }
 

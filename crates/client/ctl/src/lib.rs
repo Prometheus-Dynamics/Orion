@@ -28,7 +28,7 @@
 //! workload  remove NAME [--force] [--for MS]
 //! workload  stop NAME [--for MS]
 //! workload  start NAME [--for MS]
-//! file      push DESTINATION PATH
+//! file      push DESTINATION PATH [--give-up MS]
 //! file      pull DESTINATION URL --size BYTES --sha256 HEX [--for MS]
 //! ```
 //!
@@ -79,7 +79,7 @@ usage: orion [--address A] [--name N] [--timeout MS] [--key FILE] <concept> <ver
             remove NAME [--force] [--for MS]
             stop NAME [--for MS]
             start NAME [--for MS]
-  file      push DESTINATION PATH
+  file      push DESTINATION PATH [--give-up MS]
             pull DESTINATION URL --size BYTES --sha256 HEX [--for MS]
             fetch NAME PATH [--bound BYTES] [--give-up MS]   (goes on from what PATH holds)
             offers

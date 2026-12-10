@@ -136,11 +136,22 @@ pub struct Shared {
     pub acks_faulted_rx: AtomicU32,
     pub peer3_is_faulted: AtomicBool,
     pub peer_tags_ok: [AtomicU32; 4],
+    /// How many triggers each peer has heard: the coordinator holds the clock for them.
+    pub peer_trigs_heard: [AtomicU32; 4],
 }
 
 impl Shared {
     pub fn all_ready(&self) -> bool {
         self.ready.iter().all(|f| f.load(Ordering::Acquire))
+    }
+
+    /// How many triggers every peer has heard.
+    pub fn min_trigs_heard(&self) -> u32 {
+        self.peer_trigs_heard
+            .iter()
+            .map(|c| c.load(Ordering::Acquire))
+            .min()
+            .unwrap_or(0)
     }
 
     pub fn min_tags_ok(&self) -> u32 {
@@ -203,6 +214,7 @@ pub fn spawn_mcu0_coordinator(
         let mut next_trig_us = 0_u64;
         let mut next_tag_us = 0_u64;
         let mut last_cmd_seen = 0_u32;
+        let mut triggers = 0_u32;
         let mut fault_seq = 0_u16;
 
         while !sh.stop.load(Ordering::Acquire) {
@@ -276,6 +288,7 @@ pub fn spawn_mcu0_coordinator(
                                 gain_q8: GAIN_INITIAL_Q8,
                                 flags: TRIG_FLAGS,
                             });
+                            triggers += 2;
                         }
                         2 => {
                             fault_seq += 1;
@@ -303,6 +316,7 @@ pub fn spawn_mcu0_coordinator(
                 }
                 if clk_us >= next_trig_us {
                     let _ = sched.schedule_next(clk_us);
+                    triggers += 1;
                     next_trig_us = clk_us.saturating_add(TRIG_PERIOD_US);
                 }
 
@@ -350,7 +364,13 @@ pub fn spawn_mcu0_coordinator(
                     })
                 });
             }
-            clk.checkpoint();
+            // The comm core that carries a trigger has no turn in the clock's barrier: starved on
+            // a loaded machine while the MCUs' threads run, it would have the clock pass the
+            // trigger's target while the trigger is still on its way, and a peer rightly drop
+            // it as late. So the clock waits until every peer has heard every trigger.
+            if sh.min_trigs_heard() >= triggers {
+                clk.checkpoint();
+            }
             std::thread::sleep(Duration::from_micros(250));
         }
 
@@ -406,6 +426,7 @@ pub fn spawn_tcp_trig_peer(
                             {
                                 capture_skew_us.push(u64::from(ev.skew_us.unsigned_abs()));
                             }
+                            sh.peer_trigs_heard[peer_idx].fetch_add(1, Ordering::AcqRel);
                         }
                         1 => {
                             if let Ok(fault) = McuFaultFrame::decode(s.payload) {
@@ -497,6 +518,7 @@ pub fn spawn_pty_trig_peer(
                             {
                                 capture_skew_us.push(u64::from(ev.skew_us.unsigned_abs()));
                             }
+                            sh.peer_trigs_heard[peer_idx].fetch_add(1, Ordering::AcqRel);
                         }
                         1 => {
                             if let Ok(fault) = McuFaultFrame::decode(s.payload) {

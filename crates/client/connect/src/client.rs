@@ -49,6 +49,8 @@ pub(crate) struct Inner {
     /// pre-reconnect refusals and cached identity payloads are cleared so they cannot collide
     /// with the new session's reset sequence numbers.
     last_reconnects: Cell<u64>,
+    /// How many times node logic has come back ([`Client::node_backs`]).
+    node_backs: Cell<u32>,
     /// Whether a handler added for kinds another has was warned of.
     warned: Cell<bool>,
 }
@@ -76,6 +78,7 @@ impl Client {
             handlers: RefCell::new(Vec::new()),
             dispatch: RefCell::new([None; 256]),
             refusals: RefCell::new(std::array::from_fn(|_| None)),
+            node_backs: Cell::new(0),
             next_refusal: Cell::new(0),
             asking: Cell::new(false),
             identity: RefCell::new(None),
@@ -198,6 +201,11 @@ impl Client {
             self.0.next_refusal.set((at + 1) % REFUSALS);
             return Ok(true);
         }
+        if frame.kind() == kind::NODE_BACK {
+            self.0
+                .node_backs
+                .set(self.0.node_backs.get().wrapping_add(1));
+        }
         if frame.kind() == kind::IDENTITY && self.0.asking.get() {
             self.0.identity.replace(Some(frame.payload().to_vec()));
             return Ok(true);
@@ -219,6 +227,13 @@ impl Client {
     pub fn drain(&self) -> Result<(), ClientError> {
         while self.pump(Duration::ZERO)? {}
         Ok(())
+    }
+
+    /// How many times the node has said its node logic is new ([`kind::NODE_BACK`]): a count
+    /// that moved means requests passed to the one before may be forgotten, unanswered.
+    #[must_use]
+    pub fn node_backs(&self) -> u32 {
+        self.0.node_backs.get()
     }
 
     /// The refusal of the request sent as `seq`, if one came, as a
@@ -277,6 +292,15 @@ impl Client {
     /// As [`Session::reply_left`].
     pub fn reply_left(&self, since: Instant) -> Result<Duration, ClientError> {
         self.0.session.borrow().reply_left(since)
+    }
+
+    /// As [`Session::heard_left`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::heard_left`].
+    pub fn heard_left(&self, since: Instant) -> Result<Duration, ClientError> {
+        self.0.session.borrow().heard_left(since)
     }
 
     /// Does something with the session itself. Not from inside a handler.

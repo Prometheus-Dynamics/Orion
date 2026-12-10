@@ -86,8 +86,8 @@ struct Passing {
     /// The frames that wait for it, as kind and body.
     waiting: VecDeque<(u8, Vec<u8>)>,
     waiting_bytes: usize,
-    /// For a receiver that takes any chunk: from where the receiver last said it was (or the
-    /// first chunk sent since the transfer began) to the end of the last chunk sent.
+    /// For a receiver that takes any chunk: from where the receiver last said it was to the
+    /// end of the last chunk sent. `None` until it has answered the begin.
     on_way: Option<(u64, u64)>,
 }
 
@@ -291,9 +291,11 @@ impl Sinks {
                 if matches!(status.state, FileState::Committed | FileState::Rejected) {
                     self.passing.remove(&status.transfer);
                 } else {
-                    if let Some((from, _)) = &mut passing.on_way {
-                        *from = (*from).max(status.received);
-                    }
+                    // The first answer is where the file goes on from: the next chunk is the
+                    // one there, and one after it is out of turn.
+                    let (from, to) = passing.on_way.get_or_insert((0, 0));
+                    *from = (*from).max(status.received);
+                    *to = (*to).max(*from);
                     passing.answer_owed = false;
                     passing.feed(out);
                 }
@@ -376,16 +378,19 @@ impl Sinks {
             None
         };
         if let Some((offset, end)) = chunk {
-            if let Some((from, to)) = passing.on_way {
-                if offset >= from && end <= to {
-                    // On its way already: the sender went back after a refusal.
-                    return Ok(true);
-                }
-                if offset > to {
-                    // One before it was turned away: what is on its way stays in order, and
-                    // the sender goes back.
-                    return Err(Error::Busy);
-                }
+            let Some((from, to)) = passing.on_way else {
+                // The receiver has not said where the file goes on from.
+                return Err(Error::Busy);
+            };
+            if offset >= from && end <= to {
+                // On its way already: the sender went back after a refusal.
+                return Ok(true);
+            }
+            if offset > to {
+                // One before it was turned away, here or on its way here: what is on its way
+                // stays in order, and the sender goes back. The receiver would throw this one
+                // away, and it would then be taken for one on its way for ever.
+                return Err(Error::Busy);
             }
             let unanswered: u64 = self
                 .passing
@@ -401,8 +406,7 @@ impl Sinks {
         // Whoever sent this is who is told next: a sender that came back in a new session.
         passing.sender = asked.session;
         if passing.max_chunk == 0 {
-            if let Some((offset, end)) = chunk {
-                let (from, to) = passing.on_way.get_or_insert((offset, offset));
+            if let Some(((offset, end), (from, to))) = chunk.zip(passing.on_way.as_mut()) {
                 *from = (*from).min(offset);
                 *to = (*to).max(end);
             }

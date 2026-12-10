@@ -35,14 +35,15 @@ pub enum Step {
         /// The file's size.
         size: u64,
     },
-    /// A fetch the program has given nothing more of for `quiet`, [`crate::NO_PROGRESS`] or
-    /// what the fetch was set to: it keeps waiting. Said once each time that much passes.
+    /// A push the board has taken nothing more of, or a fetch the program has given nothing
+    /// more of, for `quiet`: [`crate::NO_PROGRESS`], or what the fetch was set to. It keeps
+    /// waiting. Said once each time that much passes.
     Stalled {
-        /// Bytes here, in order from the start.
+        /// Bytes there, or here for a fetch, in order from the start.
         received: u64,
         /// The file's size, once the program said it.
         size: Option<u64>,
-        /// How long since the program last gave anything.
+        /// How long since it last moved.
         quiet: Duration,
     },
     /// Over: committed, or rejected with why, or aborted by the program giving it, with why.
@@ -77,8 +78,12 @@ pub struct Pushing<S> {
     /// When the board was last heard about this transfer.
     last_heard: Instant,
     timeout: Duration,
-    /// Since when the board has said nothing takes the file yet.
+    /// Since when the board has said nothing takes the file yet, with no more of it taken.
     absent: Option<Instant>,
+    /// What the push waits under.
+    pace: Pace,
+    /// The client's count of node logics come back, when the push last began.
+    node_backs: u32,
     /// The file, and its size and change time when the push began, to be the same at the end.
     unchanged: Option<(PathBuf, (u64, SystemTime))>,
 }
@@ -134,6 +139,7 @@ impl Files {
         let transfer = number(&known.digest, destination);
         self.follow(transfer, known.digest);
         let nothing = self.status(transfer);
+        let node_backs = self.client.node_backs();
         let seq = self.client.send(&FileBegin {
             transfer,
             destination: name.clone(),
@@ -162,6 +168,8 @@ impl Files {
             last_heard: Instant::now(),
             timeout: self.client.session(|session| session.timeout()),
             absent: None,
+            pace: Pace::new(),
+            node_backs,
             unchanged: None,
         })
     }
@@ -245,15 +253,88 @@ impl<S: Read + Seek> Pushing<S> {
     ///
     /// # Errors
     ///
-    /// If the source can't be read, the board refuses the transfer or goes quiet for the
-    /// session's timeout, or the connection broke. The push is then over.
+    /// If the source can't be read, the board refuses the transfer, the connection broke or
+    /// the board went silent, or the push waited as long as it may: for what the session's
+    /// [`Reply`] allows, or, under [`Reply::Timeout`], for as long as the board is heard, up
+    /// to [`Pushing::give_up_after`]. The push is then over.
     pub fn step(&mut self, wait: Duration) -> Result<Step, ClientError> {
-        let result = self.step_once(wait);
+        let result = self.step_once(wait).and_then(|step| self.paced(step));
         if matches!(result, Err(_) | Ok(Step::Done(_))) {
             self.phase = Phase::Over;
             self.files.forget(self.transfer);
         }
         result
+    }
+
+    /// Ends the push once the board has taken nothing more of it for `quiet` at a stretch.
+    /// Without it, a push under [`Reply::Timeout`] waits 120 of the session's timeouts (10
+    /// minutes by default), and one under a bound of the program's own waits that.
+    #[must_use]
+    pub const fn give_up_after(mut self, quiet: Duration) -> Self {
+        self.pace.give_up = Some(quiet);
+        self
+    }
+
+    /// What `step` is after a step: a stall, if nothing has moved for a while.
+    fn paced(&mut self, step: Step) -> Result<Step, ClientError> {
+        let received = match step {
+            Step::Progress { received, .. } => received,
+            Step::Waiting => 0,
+            Step::Stalled { .. } | Step::Done(_) => return Ok(step),
+        };
+        if matches!(step, Step::Progress { .. }) && self.pace.had.is_none_or(|had| received > had) {
+            self.pace.moved();
+            self.pace.had = Some(received);
+            self.absent = None;
+            return Ok(step);
+        }
+        let quiet = self.pace.since.elapsed();
+        let give_up = self.pace.give_up.or_else(|| {
+            (self.files.client.reply() == Reply::Timeout).then(|| self.timeout * GIVE_UP)
+        });
+        if give_up.is_some_and(|give_up| quiet >= give_up) {
+            return Err(self.pace.ran_out("more of it taken", quiet));
+        }
+        if self.pace.said.elapsed() >= crate::NO_PROGRESS {
+            self.pace.said = Instant::now();
+            return Ok(Step::Stalled {
+                received,
+                size: Some(self.known.size),
+                quiet,
+            });
+        }
+        Ok(step)
+    }
+
+    /// Asks the board to begin the file, or to go on with it.
+    fn begin(&self) -> Result<u16, ClientError> {
+        self.files.client.send(&FileBegin {
+            transfer: self.transfer,
+            destination: self.destination.clone(),
+            size: self.known.size,
+            digest: self.known.digest,
+        })
+    }
+
+    /// Nothing takes the file now, as `error` says: waits a moment before it is asked again,
+    /// for at most twelve timeouts with none of it taken.
+    fn absent(&mut self, error: &ClientError, wait: Duration) -> Result<(), ClientError> {
+        let bound = self.timeout * 12;
+        if self.absent.get_or_insert_with(Instant::now).elapsed() >= bound {
+            return Err(never_taken(&self.destination, bound, error));
+        }
+        self.files.client.pump(BUSY_MOST.min(wait))?;
+        Ok(())
+    }
+
+    /// Begins again what the board may have forgotten, to go on from what it still has.
+    fn begin_again(&mut self) -> Result<Step, ClientError> {
+        self.files.follow(self.transfer, self.known.digest);
+        let nothing = self.files.status(self.transfer);
+        let seq = self.begin()?;
+        self.last_heard = Instant::now();
+        self.phase = Phase::Begin { seq, nothing };
+        Ok(Step::Waiting)
     }
 
     /// Steps until the push is over, telling `progress` as the board's count moves.
@@ -286,6 +367,13 @@ impl<S: Read + Seek> Pushing<S> {
 
     fn step_once(&mut self, wait: Duration) -> Result<Step, ClientError> {
         let size = self.known.size;
+        let backs = self.files.client.node_backs();
+        if backs != self.node_backs && !matches!(self.phase, Phase::Over) {
+            // Node logic is new: what the one before was passed of this push is forgotten,
+            // and nothing would ever answer it.
+            self.node_backs = backs;
+            return self.begin_again();
+        }
         match &mut self.phase {
             Phase::Over => Err(ClientError::Protocol("a push that is over")),
             Phase::Begin { seq, nothing } => {
@@ -304,33 +392,33 @@ impl<S: Read + Seek> Pushing<S> {
                     return Ok(self.progress(received));
                 }
                 if let Some(error) = self.files.client.refusal(*seq) {
-                    if error.refusal() == Some(orion_types::Error::Unavailable) {
+                    if unavailable(&error) {
                         // Nothing takes it yet: the program that receives it, or node logic,
-                        // is still starting. Asked again, for as long as a commit may take.
-                        let bound = self.timeout * 12;
-                        if self.absent.get_or_insert_with(Instant::now).elapsed() >= bound {
-                            return Err(never_taken(&self.destination, bound, &error));
-                        }
-                        self.files.client.pump(BUSY_MOST.min(wait))?;
+                        // is still starting.
+                        let nothing = nothing.clone();
+                        self.absent(&error, wait)?;
+                        let seq = self.begin()?;
+                        self.phase = Phase::Begin { seq, nothing };
                         // The board answered: the wait for its next answer starts now.
                         self.last_heard = Instant::now();
+                        return Ok(Step::Waiting);
                     } else if busy(&error) {
                         // Not taken yet: asked again after a moment, within the same bound.
-                        self.files.client.reply_left(self.last_heard)?;
+                        self.pace.turned_away += 1;
+                        self.pace
+                            .left(&self.files.client, self.last_heard, "its begin")?;
                         self.files.client.pump(BUSY_FIRST.min(wait))?;
                     } else {
                         return Err(error);
                     }
-                    *seq = self.files.client.send(&FileBegin {
-                        transfer: self.transfer,
-                        destination: self.destination.clone(),
-                        size: self.known.size,
-                        digest: self.known.digest,
-                    })?;
+                    let nothing = nothing.clone();
+                    let seq = self.begin()?;
+                    self.phase = Phase::Begin { seq, nothing };
                     return Ok(Step::Waiting);
                 }
                 // Heard about the transfer last then: a wait for an answer since.
-                self.files.client.reply_left(self.last_heard)?;
+                self.pace
+                    .left(&self.files.client, self.last_heard, "its begin")?;
                 self.files.client.pump(wait)?;
                 Ok(Step::Waiting)
             }
@@ -365,8 +453,15 @@ impl<S: Read + Seek> Pushing<S> {
                     until.saturating_duration_since(Instant::now())
                 });
                 self.files.client.pump(wait.min(paused))?;
-                if let Some(error) = busy.refused(&self.files.client) {
-                    return Err(error);
+                match busy.refused(&self.files.client) {
+                    Ok(false) => {}
+                    Ok(true) => self.pace.turned_away += 1,
+                    Err(error) if unavailable(&error) => {
+                        // What took the file went, and may be on its way back.
+                        self.absent(&error, wait)?;
+                        return self.begin_again();
+                    }
+                    Err(error) => return Err(error),
                 }
                 if busy.until.is_some() {
                     // Turned away as busy: go back to where the board last said it was.
@@ -387,7 +482,8 @@ impl<S: Read + Seek> Pushing<S> {
                     *status = now;
                     self.last_heard = Instant::now();
                 } else {
-                    self.files.client.reply_left(self.last_heard)?;
+                    self.pace
+                        .left(&self.files.client, self.last_heard, "its chunks")?;
                 }
                 let received = status.received;
                 Ok(self.progress(received))
@@ -401,24 +497,16 @@ impl<S: Read + Seek> Pushing<S> {
                 if let Some(error) = &refused
                     && !busy(error)
                 {
+                    if unavailable(error) {
+                        self.absent(error, wait)?;
+                        return self.begin_again();
+                    }
                     return Err(refused.expect("just matched"));
                 }
-                // Checking the digest of a large file takes the board a while: twelve
-                // timeouts, or whatever bound the caller set.
-                let left = match self.files.client.reply() {
-                    Reply::Timeout => {
-                        let left =
-                            (*since + self.timeout * 12).saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            return Err(ClientError::Io(std::io::ErrorKind::TimedOut.into()));
-                        }
-                        left
-                    }
-                    Reply::Alive { .. } | Reply::Within(_) => {
-                        self.files.client.reply_left(*since)?
-                    }
-                };
+                // Checking the digest of a large file takes the board a while.
+                let left = self.pace.left(&self.files.client, *since, "its commit")?;
                 if refused.is_some() {
+                    self.pace.turned_away += 1;
                     // Not taken yet: asked again after a moment, within the same bound.
                     self.files.client.pump(left.min(wait).min(BUSY_FIRST))?;
                     *seq = self.files.client.send(&FileCommit {
@@ -444,6 +532,7 @@ impl<S: Read + Seek> Pushing<S> {
         let seq = self.files.client.send(&FileCommit {
             transfer: self.transfer,
         })?;
+        self.pace.moved();
         self.phase = Phase::Commit {
             seq,
             since: Instant::now(),
@@ -473,6 +562,75 @@ struct Busy {
     /// How long to wait after the next one: doubles each time, and starts again once the
     /// board takes something.
     backoff: Duration,
+}
+
+/// How many of the session's timeouts a push under [`Reply::Timeout`] goes without the board
+/// taking any more of it before it gives up, on a board that is heard all along.
+const GIVE_UP: u32 = 120;
+
+/// How a push waits on a board that answers late.
+struct Pace {
+    /// The most the board has said it has.
+    had: Option<u64>,
+    /// When that last grew, or the push moved on to its commit.
+    since: Instant,
+    /// When a stall was last said.
+    said: Instant,
+    /// How many times the board turned the push away as busy since then.
+    turned_away: u32,
+    /// The bound set on going without more taken.
+    give_up: Option<Duration>,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            had: None,
+            since: Instant::now(),
+            said: Instant::now(),
+            turned_away: 0,
+            give_up: None,
+        }
+    }
+
+    fn moved(&mut self) {
+        (self.since, self.said) = (Instant::now(), Instant::now());
+        self.turned_away = 0;
+    }
+
+    /// How much longer to wait for the answer to `what`, last heard of at `since`: while the
+    /// board is heard, unless the program chose a bound of its own.
+    fn left(
+        &self,
+        client: &orion_connect::Client,
+        since: Instant,
+        what: &str,
+    ) -> Result<Duration, ClientError> {
+        client.heard_left(since).map_err(|error| match error {
+            ClientError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => {
+                self.ran_out(&format!("answer to {what}"), since.elapsed())
+            }
+            other => other,
+        })
+    }
+
+    /// A wait for `what` that has had its time: what it waited for, how long, and how often
+    /// the board turned the push away meanwhile.
+    fn ran_out(&self, what: &str, waited: Duration) -> ClientError {
+        ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "timed out: no {what} for {:.1} s, turned away as busy {} times meanwhile",
+                waited.as_secs_f64(),
+                self.turned_away
+            ),
+        ))
+    }
+}
+
+/// Whether the board said nothing takes the file now.
+fn unavailable(error: &ClientError) -> bool {
+    error.refusal() == Some(orion_types::Error::Unavailable)
 }
 
 /// Whether the board turned a request away only for now: its comm core, or the program that
@@ -513,14 +671,14 @@ const BUSY_FIRST: Duration = Duration::from_millis(20);
 const BUSY_MOST: Duration = Duration::from_millis(320);
 
 impl Busy {
-    /// The refusal of a chunk on its way that is not busy, which ends the push. A busy one
-    /// sets the wait, and forgets every chunk on its way: they are sent again.
-    fn refused(&mut self, client: &orion_connect::Client) -> Option<ClientError> {
+    /// Whether a chunk on its way was turned away as busy, which sets the wait and forgets
+    /// every chunk on its way: they are sent again. Any other refusal is the error.
+    fn refused(&mut self, client: &orion_connect::Client) -> Result<bool, ClientError> {
         let mut busy = false;
         for (seq, _) in &self.on_way {
             match client.refusal(*seq) {
                 Some(error) if self::busy(&error) => busy = true,
-                Some(error) => return Some(error),
+                Some(error) => return Err(error),
                 None => {}
             }
         }
@@ -529,7 +687,7 @@ impl Busy {
             self.backoff = (self.backoff * 2).clamp(BUSY_FIRST, BUSY_MOST);
             self.until = Some(Instant::now() + self.backoff);
         }
-        None
+        Ok(busy)
     }
 
     /// The board has `received` bytes: the chunks before that are not waited on any more.

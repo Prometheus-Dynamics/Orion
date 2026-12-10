@@ -192,6 +192,47 @@ fn a_file_under_a_receivers_prefix_passes_through_as_it_came() {
     assert_eq!(bench.pass(SENDER, &FileCommit { transfer: 1 }), Ok(false));
 }
 
+/// The chunk of transfer 1 at `offset`, as [`Bench::pass`] answers it, and what the receiver
+/// was sent of it.
+fn chunk_at(bench: &mut Bench, offset: u64) -> (Result<bool, Error>, Vec<u64>) {
+    let answer = bench.pass(
+        SENDER,
+        &FileChunk {
+            transfer: 1,
+            offset,
+            data: Bytes(&[9_u8; 100]),
+        },
+    );
+    let sent = bench.sent.frames.drain(..);
+    let offsets = sent.map(|(_, _, payload)| FileChunk::decode(&payload).expect("chunk").offset);
+    (answer, offsets.collect())
+}
+
+/// The comm core turned the first chunk away as busy on its way here, and had room for the
+/// next. Passed on, the next was thrown away by the receiver, which had nothing before it, and
+/// was then taken for one already on its way each time the sender sent it again: the push
+/// stood still for good, and what it was thought to have on its way held every other's back.
+#[test]
+fn a_chunk_after_a_first_one_turned_away_before_it_came_is_turned_away_too() {
+    // From the start, and for a push that goes on from what the receiver has.
+    for has in [0, 500] {
+        let mut bench = Bench::with_sink();
+        bench.begin(SENDER, 1, "slots/b.img").expect("begin");
+        bench.sent.frames.clear();
+        // Where it goes on from is the receiver's to say, and it has not.
+        assert_eq!(chunk_at(&mut bench, has), (Err(Error::Busy), vec![]));
+        bench
+            .status(MANAGER, 1, has, FileState::Receiving)
+            .expect("status");
+        bench.sent.frames.clear();
+        assert_eq!(chunk_at(&mut bench, has + 100), (Err(Error::Busy), vec![]));
+        // The sender goes back, and both get there, once each.
+        assert_eq!(chunk_at(&mut bench, has), (Ok(true), vec![has]));
+        assert_eq!(chunk_at(&mut bench, has + 100), (Ok(true), vec![has + 100]));
+        assert_eq!(chunk_at(&mut bench, has), (Ok(true), vec![]));
+    }
+}
+
 #[test]
 fn a_file_under_no_receivers_prefix_is_the_stores() {
     let mut bench = Bench::with_sink();
@@ -455,6 +496,9 @@ fn what_is_still_on_its_way_to_a_receiver_that_went_is_refused_until_it_is_begun
     );
     bench.sink(OTHER, "slots/").expect("sink");
     assert_eq!(bench.begin(SENDER, 1, "slots/b.img"), Ok(true));
+    bench
+        .status(OTHER, 1, 0, FileState::Receiving)
+        .expect("status");
     assert_eq!(bench.pass(SENDER, &chunk), Ok(true));
 
     // Without the image's word, a transfer whose receiver went starts over in the store.
