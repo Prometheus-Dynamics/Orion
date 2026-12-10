@@ -292,6 +292,12 @@ impl ClientHandle {
             }
         })
     }
+
+    /// As [`ClientHandle::send`] for a set that a later set does not replace while the
+    /// session keeps up ([`mailbox::Sender::push_kept`]). Never full.
+    fn push_kept(&self, command: Command, key: u32) -> Result<()> {
+        self.tx.push_kept(command, key).map_err(|_| Error::Closed)
+    }
 }
 
 /// A published topic. Cheap to clone and to call [`Publisher::set`] on from any thread: a set is
@@ -342,6 +348,28 @@ impl Publisher {
             timestamp_us,
             value,
         })
+    }
+
+    /// As [`Publisher::set_at`], and this value is sent even if another is set before it goes:
+    /// for a topic whose every value counts, not only its newest. While half the client's
+    /// backlog waits, a value set here replaces the one of this topic still waiting, so a
+    /// flood is held to the newest and never fills the backlog.
+    pub fn set_at_kept(&self, value: Value, timestamp_us: Option<i64>) -> Result<()> {
+        if value.type_id() != self.type_id {
+            return Err(Error::TypeMismatch {
+                topic: self.name.to_string(),
+                expected: self.type_name.to_string(),
+                got: value.default_type_name(),
+            });
+        }
+        self.handle.push_kept(
+            Command::Set {
+                pubuid: self.pubuid,
+                timestamp_us,
+                value,
+            },
+            self.pubuid,
+        )
     }
 
     /// Stops publishing the topic.

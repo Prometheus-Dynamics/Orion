@@ -131,6 +131,39 @@ where
         Ok(())
     }
 
+    /// Queues an item that is not to be replaced by a later one with the same key, while fewer
+    /// than half the control cap of such items wait. Past that the consumer is behind, and the
+    /// item is queued as keyed instead, at the end, replacing any keyed one still waiting: the
+    /// consumer then gets the newest, in order, and the control messages keep their room.
+    pub(crate) fn push_kept(&self, item: T, key: K) -> Result<(), PushError<T>> {
+        let mut inner = self.shared.lock();
+        if inner.receiver_gone || inner.aborted {
+            return Err(PushError::Closed(item));
+        }
+        let behind = inner.control >= self.shared.control_cap / 2;
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        let key = if behind {
+            // The one waiting with this key is older: this replaces it, at the end.
+            if let Some(waiting) = inner.pending.insert(key.clone(), seq)
+                && let Ok(index) = inner.queue.binary_search_by_key(&waiting, |e| e.seq)
+            {
+                inner.queue.remove(index);
+            }
+            Some(key)
+        } else {
+            inner.control += 1;
+            None
+        };
+        let was_empty = inner.queue.is_empty();
+        inner.queue.push_back(Entry { seq, key, item });
+        drop(inner);
+        if was_empty {
+            self.shared.ready.notify_one();
+        }
+        Ok(())
+    }
+
     /// Removes the pending keyed item for `key`, if any (for example a value for a topic that was
     /// just unannounced, so the consumer never sees a value before its announce or after its
     /// removal).
@@ -311,6 +344,22 @@ mod tests {
         // Taken items are not coalesced into again.
         tx.push("a4", Some(1)).unwrap();
         assert_eq!(rx.recv().await, Some("a4"));
+    }
+
+    #[tokio::test]
+    async fn kept_items_all_arrive_until_half_the_cap_then_only_the_newest() {
+        let (tx, mut rx) = channel::<u32, u32>(8);
+        for value in 1..=10 {
+            tx.push_kept(value, 7).unwrap();
+        }
+        // Four kept (half of 8), then the newest of the rest, in order.
+        for want in [1, 2, 3, 4, 10] {
+            assert_eq!(rx.recv().await, Some(want));
+        }
+        // Control messages still had room.
+        for value in 0..4 {
+            tx.push(100 + value, None).unwrap();
+        }
     }
 
     #[tokio::test]

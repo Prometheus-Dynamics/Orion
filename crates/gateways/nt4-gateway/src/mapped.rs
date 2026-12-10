@@ -12,7 +12,7 @@ use orion_msg_topics::{Declare, FieldType};
 use orion_server::Sessions;
 use orion_types::TopicName;
 use orion_wire::Decode;
-use shm_ring::{FieldId, Reader, SampleTime};
+use shm_ring::{FieldId, Mem, ReadMap, Reader, SampleTime};
 use tracing::warn;
 
 use crate::convert;
@@ -33,6 +33,20 @@ pub trait Far {
         first: bool,
     ) -> bool;
 
+    /// As [`Far::set`] for a field marked `*`: the value is to reach NT4, stamped `at_ns`,
+    /// even when another is set before it goes. An NT4 side that cannot keep it sets it as
+    /// the newest.
+    fn set_kept(
+        &mut self,
+        at: usize,
+        entry: &Entry,
+        value: orion_nt4::Value,
+        at_ns: u64,
+        first: bool,
+    ) -> bool {
+        self.set(at, entry, value, at_ns, first)
+    }
+
     /// Withdraws the NT4 topic of `entry`: its value expired.
     fn withdraw(&mut self, at: usize, entry: &Entry);
 }
@@ -48,6 +62,11 @@ pub struct Counters {
     pub expired: u64,
     /// Values dropped because the types did not go together or the value did not fit.
     pub refused: u64,
+    /// Samples of fields marked `*` not sent because the field went over
+    /// [`crate::EVERY_MAX_HZ`]: the newest of each period still was.
+    pub skipped: u64,
+    /// Samples of fields marked `*` overwritten in their ring before the gateway read them.
+    pub missed: u64,
 }
 
 /// One field that goes to NT4.
@@ -69,11 +88,50 @@ struct Out {
     live: bool,
     /// Whether a refusal has been said.
     said: bool,
+    /// For a field marked `*`, what bounds it; boxed so a field sending only its newest
+    /// carries one pointer for it.
+    every: Option<Box<Every>>,
 }
+
+/// A field marked `*`: its own reader of the ring's history, and how many more samples it may
+/// send now, at [`crate::EVERY_MAX_HZ`] a second up to [`EVERY_BURST`], and when that was
+/// counted.
+struct Every {
+    reader: Option<Reader<History>>,
+    budget: f64,
+    at: Instant,
+}
+
+/// A ring's memory, read for a field's history. The same mapping as a [`ReadMap`] under a type
+/// of its own, so that reading history is code of its own: a field that sends only its newest
+/// reads it as it always did, with nothing of this in its path.
+#[derive(Debug)]
+struct History(ReadMap);
+
+impl Mem for History {
+    #[inline]
+    fn words(&self) -> usize {
+        self.0.words()
+    }
+
+    #[inline]
+    fn load(&self, index: usize, order: std::sync::atomic::Ordering) -> u64 {
+        self.0.load(index, order)
+    }
+
+    #[inline]
+    fn load_bytes(&self, start: usize, dst: &mut [u8]) {
+        self.0.load_bytes(start, dst);
+    }
+}
+
+/// The most samples of a field marked `*` sent at once after a pause: a tenth of a second's.
+const EVERY_BURST: f64 = crate::EVERY_MAX_HZ as f64 / 10.0;
 
 impl Out {
     fn new(entry: Entry) -> Self {
         let nt_type_id = orion_nt4::type_id_for_name(&entry.nt_type);
+        let entry_every = entry.every;
         Self {
             entry,
             nt_type_id,
@@ -85,10 +143,24 @@ impl Out {
             seen_at: Instant::now(),
             live: false,
             said: false,
+            every: entry_every.then(|| {
+                Box::new(Every {
+                    reader: None,
+                    budget: EVERY_BURST,
+                    at: Instant::now(),
+                })
+            }),
         }
     }
 
     /// Finds the topic and, if it is not the one last read, starts reading it.
+    fn forget_reader(&mut self) {
+        self.reader = None;
+        if let Some(every) = self.every.as_deref_mut() {
+            every.reader = None;
+        }
+    }
+
     fn attach(&mut self, topics: &Topics) {
         if let Some((id, epoch)) = self.topic
             && let Some(topic) = topics.get(id)
@@ -106,13 +178,15 @@ impl Out {
             None => match topics.find(&self.entry.topic).and_then(|id| topics.get(id)) {
                 Some(topic) => topic,
                 None => {
-                    (self.topic, self.reader, self.field) = (None, None, None);
+                    (self.topic, self.field) = (None, None);
+                    self.forget_reader();
                     return;
                 }
             },
         };
         self.topic = Some((topic.id, topic.epoch));
-        (self.reader, self.field) = (None, None);
+        self.field = None;
+        self.forget_reader();
         let (Some(ring), Ok(declared)) = (&topic.ring, Declare::decode(&topic.declare)) else {
             return;
         };
@@ -129,7 +203,15 @@ impl Out {
         };
         self.field = Some((FieldId(at as u16), field.ty));
         self.expiry = Duration::from_millis(u64::from(declared.expiry_ms));
-        self.reader = ring.read_fd().ok().and_then(|fd| Reader::attach(fd).ok());
+        let fd = ring.read_fd().ok();
+        match self.every.as_deref_mut() {
+            Some(every) => {
+                every.reader = fd
+                    .and_then(|fd| ReadMap::new(fd).ok())
+                    .and_then(|map| Reader::over(History(map)).ok());
+            }
+            None => self.reader = fd.and_then(|fd| Reader::attach(fd).ok()),
+        }
         // Another ring counts its samples from nothing again.
         self.seen = u64::MAX;
     }
@@ -143,8 +225,9 @@ impl Out {
         }
     }
 
-    /// Sets the NT4 topic to the field's newest sample if it has a newer one, and withdraws
-    /// it if its value has expired.
+    /// Sets the NT4 topic to the field's newest sample if it has a newer one, or, for a field
+    /// marked `*`, to each sample since the last turn in order, and withdraws it if its value
+    /// has expired.
     fn turn(
         &mut self,
         at: usize,
@@ -154,7 +237,9 @@ impl Out {
         counters: &mut Counters,
     ) {
         self.attach(topics);
-        if let (Some(reader), Some((field, ty))) = (&mut self.reader, self.field) {
+        if self.every.is_some() {
+            self.turn_every(at, now, far, counters);
+        } else if let (Some(reader), Some((field, ty))) = (&mut self.reader, self.field) {
             let head = reader.lane_head(field);
             if head != 0 && head != self.seen {
                 self.seen = head;
@@ -189,6 +274,90 @@ impl Out {
             self.live = false;
             counters.expired += 1;
         }
+    }
+
+    /// A value that could not be made: says so once.
+    fn refused(&mut self, ty: FieldType, counters: &mut Counters) {
+        counters.refused += 1;
+        let what = format!(
+            "field {} ({ty:?}) is not a {}",
+            self.entry.field, self.entry.nt_type
+        );
+        self.say(&what);
+    }
+
+    /// For a field marked `*`: sets the NT4 topic to each sample since the last turn, in order,
+    /// each with its own time. Out of the way of a field that sends only its newest.
+    #[inline(never)]
+    fn turn_every(&mut self, at: usize, now: Instant, far: &mut impl Far, counters: &mut Counters) {
+        let Some((field, ty)) = self.field else {
+            return;
+        };
+        let Some((from, head)) = self.fresh_every(field, now, counters) else {
+            return;
+        };
+        self.seen = head;
+        self.seen_at = now;
+        for lane_seq in from..head {
+            let Some(reader) = self
+                .every
+                .as_deref_mut()
+                .and_then(|every| every.reader.as_mut())
+            else {
+                return;
+            };
+            let Some(sample) = reader.at(field, lane_seq) else {
+                // Written over before it was read: the field publishes faster than its ring's
+                // history holds between turns.
+                counters.missed += 1;
+                continue;
+            };
+            let at_ns = sample.time.as_nanos();
+            let value = self
+                .nt_type_id
+                .and_then(|nt_id| convert::to_nt4_id(ty, sample.payload, nt_id));
+            match value {
+                Some(value) => {
+                    if far.set_kept(at, &self.entry, value, at_ns, !self.live) {
+                        self.live = true;
+                        counters.sent += 1;
+                    } else {
+                        counters.refused += 1;
+                    }
+                }
+                None => self.refused(ty, counters),
+            }
+        }
+    }
+
+    /// For a field marked `*`: the samples to send this turn, `from..head`, if it has any it
+    /// has not sent: each since the last turn within the bound, over which the oldest are
+    /// skipped and the newest always goes.
+    #[inline(never)]
+    fn fresh_every(
+        &mut self,
+        field: FieldId,
+        now: Instant,
+        counters: &mut Counters,
+    ) -> Option<(u64, u64)> {
+        let every = self.every.as_deref_mut()?;
+        let head = every.reader.as_ref()?.lane_head(field);
+        if head == 0 || head == self.seen {
+            return None;
+        }
+        // After a new ring, only the newest.
+        let first = if self.seen < head {
+            self.seen
+        } else {
+            head - 1
+        };
+        let elapsed = now.duration_since(every.at).as_secs_f64();
+        every.at = now;
+        every.budget = (every.budget + elapsed * f64::from(crate::EVERY_MAX_HZ)).min(EVERY_BURST);
+        let send = (head - first).min((every.budget as u64).max(1));
+        every.budget = (every.budget - send as f64).max(0.0);
+        counters.skipped += head - first - send;
+        Some((head - send, head))
     }
 }
 
@@ -494,3 +663,7 @@ impl Mapped {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mapped_tests.rs"]
+mod tests;

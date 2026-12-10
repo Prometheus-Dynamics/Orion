@@ -358,7 +358,48 @@ impl ServerHandle {
                 Owner::Local,
             )?;
         }
-        state.store_value(name, value, None)
+        state.store_value::<false>(name, value, now_micros(), None)
+    }
+
+    /// As [`ServerHandle::set_value`], stamped `timestamp_us` on this server's clock
+    /// ([`ServerHandle::now_us`]): when the value was measured. If `keep`, every subscribed
+    /// client is sent this value even if a newer one follows before it is sent; otherwise a
+    /// client that falls behind gets only the newest.
+    pub fn set_value_at(
+        &self,
+        name: &str,
+        value: Value,
+        timestamp_us: i64,
+        keep: bool,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        Self::ready_for(&mut state, name, &value)?;
+        if keep {
+            state.store_value::<true>(name, value, timestamp_us, None)
+        } else {
+            state.store_value::<false>(name, value, timestamp_us, None)
+        }
+    }
+
+    /// Checks `value` against topic `name`'s type, creating the topic if it does not exist.
+    fn ready_for(state: &mut State, name: &str, value: &Value) -> Result<()> {
+        if let Some(topic) = state.topics.get(name) {
+            if topic.type_id != value.type_id() {
+                return Err(Error::TypeMismatch {
+                    topic: name.to_owned(),
+                    expected: topic.type_name.clone(),
+                    got: value.default_type_name(),
+                });
+            }
+        } else {
+            state.publish(
+                name,
+                value.default_type_name(),
+                Properties::new(),
+                Owner::Local,
+            )?;
+        }
+        Ok(())
     }
 
     /// Merges into a topic's properties (`null` removes a key).

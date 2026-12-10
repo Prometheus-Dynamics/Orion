@@ -200,11 +200,10 @@ pub(super) fn bench_nt4_gw_take(count: usize, iters: usize) {
         },
     )));
     let accepted: Vec<Entry> = (0..count)
-        .map(|i| Entry {
-            topic: format!("nt4.in.t{i}").parse().unwrap(),
-            field: "val".to_owned(),
-            nt_type: "double[]".to_owned(),
-            nt_name: format!("/robot/in/t{i}"),
+        .map(|i| {
+            format!("nt4.in.t{i}:val=double[]@/robot/in/t{i}")
+                .parse()
+                .unwrap()
         })
         .collect();
     let mut mapped = Mapped::new(&topics, Vec::new(), &accepted, 1024).unwrap();
@@ -225,4 +224,167 @@ pub(super) fn bench_nt4_gw_take(count: usize, iters: usize) {
     let elapsed = t0.elapsed();
     let allocs = thread_counts().allocs.saturating_sub(before.allocs);
     Spread::of(lats).print("nt4_gw_take_64", (iters * 64) as u64, elapsed, allocs);
+}
+
+/// The gateway's turn over `count` mapped topics, each with a new sample every turn: the
+/// newest of each (`prefix` empty), or every sample (`prefix` `*`).
+pub(super) fn bench_nt4_gw_turn(count: usize, iters: usize, prefix: &str) {
+    use orion_broker::LocalPublisher;
+    use orion_msg_topics::FieldType;
+    use orion_nt4_gateway::{Entry, Far, Mapped};
+    use shm_ring::{FieldId, SampleTime};
+
+    let node: NodeName = "board".parse().unwrap();
+    let topics = std::rc::Rc::new(std::cell::RefCell::new(Topics::new(
+        node,
+        BrokerConfig {
+            max_bytes: 32 << 20,
+            ..BrokerConfig::default()
+        },
+    )));
+    let mut publishers: Vec<LocalPublisher> = (0..count)
+        .map(|i| {
+            let name = format!("out.t{i}");
+            LocalPublisher::declare(&topics, &name, &[("v", FieldType::Float, "")], 64, 8).unwrap()
+        })
+        .collect();
+    let Ok(rules) = (0..count)
+        .map(|i| format!("{prefix}out.t{i}:v=double@/robot/out/t{i}").parse())
+        .collect::<Result<Vec<Entry>, String>>()
+    else {
+        println!("nt4_gw_turn_{count}{prefix}: rule not understood here");
+        return;
+    };
+    /// Takes every value, as an NT4 side does, and keeps none.
+    struct Sink;
+    impl Far for Sink {
+        fn set(
+            &mut self,
+            _at: usize,
+            _entry: &Entry,
+            value: orion_nt4::Value,
+            at_ns: u64,
+            _first: bool,
+        ) -> bool {
+            black_box((value, at_ns));
+            true
+        }
+
+        fn withdraw(&mut self, _at: usize, _entry: &Entry) {}
+    }
+    /// The other NT4 side: a board's binary has both gateway forms, so the turn is built for
+    /// two, as there.
+    struct Other(u64);
+    impl Far for Other {
+        fn set(
+            &mut self,
+            _at: usize,
+            _entry: &Entry,
+            value: orion_nt4::Value,
+            at_ns: u64,
+            _first: bool,
+        ) -> bool {
+            self.0 += at_ns;
+            black_box(value);
+            true
+        }
+
+        fn withdraw(&mut self, _at: usize, _entry: &Entry) {}
+    }
+
+    let mut mapped = Mapped::new(&topics, rules, &[], 1024).unwrap();
+    let mut n = 0_u64;
+    let mut round = |publishers: &mut Vec<LocalPublisher>| {
+        n += 1;
+        let bytes = (n as f64).to_le_bytes();
+        for publisher in publishers.iter_mut() {
+            publisher
+                .publish(SampleTime::now(), &[(FieldId(0), &bytes)])
+                .unwrap();
+        }
+    };
+    for _ in 0..64 {
+        round(&mut publishers);
+        mapped.turn(&mut Sink);
+    }
+    let mut other = Other(0);
+    round(&mut publishers);
+    mapped.turn(&mut other);
+    black_box(other.0);
+    let mut lats = Vec::with_capacity(iters);
+    let before = thread_counts();
+    let mut busy = Duration::ZERO;
+    for _ in 0..iters {
+        round(&mut publishers);
+        let f0 = Instant::now();
+        mapped.turn(&mut Sink);
+        let took = f0.elapsed();
+        busy += took;
+        lats.push(took.as_nanos() as u64);
+    }
+    let allocs = thread_counts().allocs.saturating_sub(before.allocs);
+    let label = format!(
+        "nt4_gw_turn_{count}{}",
+        if prefix.is_empty() { "" } else { "_every" }
+    );
+    println!(
+        "{label} avg {:.0} ns a turn, {:.1} ns a topic",
+        mean_ns(&lats),
+        mean_ns(&lats) / count as f64
+    );
+    Spread::of(lats).print(&label, (iters * count) as u64, busy, allocs);
+}
+
+/// The server form's set of one value: as it was (`set_value`, stamped when set) and as it
+/// is (stamped when measured, from the sample's time).
+pub(super) async fn bench_nt4_server_set(iters: usize) {
+    use orion_nt4::{Properties, Server, ServerConfig, Value};
+    use shm_ring::SampleTime;
+
+    let server = Server::start(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        persist_path: None,
+        emit_local_values: false,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let host = server.handle();
+    host.publish("/set/v", "double", Properties::new()).unwrap();
+    let mut lats = Vec::with_capacity(iters);
+    let t0 = Instant::now();
+    for i in 0..iters {
+        let f0 = Instant::now();
+        host.set_value("/set/v", Value::Double(i as f64)).unwrap();
+        lats.push(f0.elapsed().as_nanos() as u64);
+    }
+    println!("nt4_server_set_value avg {:.0} ns", mean_ns(&lats));
+    Spread::of(lats).print("nt4_server_set_value", iters as u64, t0.elapsed(), 0);
+    if std::env::var("NT4_SET_PLAIN").is_ok_and(|v| v == "1") {
+        return;
+    }
+    let mut lats = Vec::with_capacity(iters);
+    let t0 = Instant::now();
+    for i in 0..iters {
+        let at_ns = SampleTime::now().as_nanos();
+        let f0 = Instant::now();
+        // As the server form's set does it.
+        let now_us = host.now_us();
+        let now_ns = SampleTime::now().as_nanos();
+        let age_us = i64::try_from(now_ns.saturating_sub(at_ns) / 1_000).unwrap_or(i64::MAX);
+        let stamp = if at_ns <= now_ns && age_us < 60_000_000 {
+            now_us - age_us
+        } else {
+            now_us
+        };
+        host.set_value_at("/set/v", Value::Double(i as f64), black_box(stamp), false)
+            .unwrap();
+        lats.push(f0.elapsed().as_nanos() as u64);
+    }
+    println!("nt4_server_set_value_at avg {:.0} ns", mean_ns(&lats));
+    Spread::of(lats).print("nt4_server_set_value_at", iters as u64, t0.elapsed(), 0);
+}
+
+fn mean_ns(lats: &[u64]) -> f64 {
+    lats.iter().sum::<u64>() as f64 / lats.len().max(1) as f64
 }

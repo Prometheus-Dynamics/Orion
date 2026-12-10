@@ -15,6 +15,10 @@ use orion_types::TopicName;
 /// `type` is the NT4 type string that is announced, such as `double`, `int[]` or
 /// `struct:Pose2d`. `name` is the NT4 topic's name and runs to the end, so it may hold
 /// anything but a comma.
+///
+/// A rule written `*topic:field=type@name` sends every sample of the field, in order, each
+/// with its own time, and not only the newest at each period: see [`EVERY_MAX_HZ`]. Only a
+/// field that goes to NT4 can be marked so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// The topic here.
@@ -25,14 +29,26 @@ pub struct Entry {
     pub nt_type: String,
     /// The NT4 topic's name.
     pub nt_name: String,
+    /// Whether every sample is sent (`*`), not only the newest at each period.
+    pub every: bool,
 }
+
+/// The most samples a second of one field marked `*` that are sent, beyond the newest at each
+/// period, which is always sent. Over it the older samples of a period are skipped and counted:
+/// a field published faster cannot fill the link or the NT4 side's queue. Above the frame
+/// rate of any camera a board drives.
+pub const EVERY_MAX_HZ: u32 = 250;
 
 impl fmt::Display for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}:{}={}@{}",
-            self.topic, self.field, self.nt_type, self.nt_name
+            "{}{}:{}={}@{}",
+            if self.every { "*" } else { "" },
+            self.topic,
+            self.field,
+            self.nt_type,
+            self.nt_name
         )
     }
 }
@@ -42,6 +58,11 @@ impl FromStr for Entry {
 
     fn from_str(text: &str) -> Result<Self, String> {
         let shape = || format!("{text:?} is not topic:field=type@name");
+        let trimmed = text.trim_start();
+        let (every, text) = match trimmed.strip_prefix('*') {
+            Some(rest) => (true, rest),
+            None => (false, trimmed),
+        };
         let (ours, theirs) = text.split_once('=').ok_or_else(shape)?;
         let (topic, field) = ours.split_once(':').ok_or_else(shape)?;
         let (nt_type, nt_name) = theirs.split_once('@').ok_or_else(shape)?;
@@ -60,6 +81,7 @@ impl FromStr for Entry {
             field: field.to_owned(),
             nt_type: nt_type.to_owned(),
             nt_name: nt_name.to_owned(),
+            every,
         })
     }
 }
@@ -181,6 +203,14 @@ impl Mapping {
             names.push(&entry.nt_name);
         }
         for (at, entry) in self.accept.iter().enumerate() {
+            if entry.every {
+                return Err(wrong(
+                    "nt4.accept",
+                    format!(
+                        "{entry}: `*` marks a field that goes to NT4, not one that comes from it"
+                    ),
+                ));
+            }
             if field_type(&entry.nt_type).is_none() {
                 return Err(wrong(
                     "nt4.accept",
@@ -209,5 +239,33 @@ impl Mapping {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_marked_every_reads_and_writes_back_the_same() {
+        let entry: Entry = "*cam.result:v=double@/a/v".parse().expect("rule");
+        assert!(entry.every);
+        assert_eq!(entry.topic.as_str(), "cam.result");
+        assert_eq!(entry.to_string(), "*cam.result:v=double@/a/v");
+        let plain: Entry = "cam.result:v=double@/a/v".parse().expect("rule");
+        assert!(!plain.every);
+        assert_eq!(plain.to_string(), "cam.result:v=double@/a/v");
+    }
+
+    #[test]
+    fn every_is_refused_on_a_field_that_comes_from_nt4() {
+        let mapping = Mapping {
+            period: Duration::from_millis(20),
+            publish: Vec::new(),
+            accept: vec!["*robot.in:v=double@/r/v".parse().expect("rule")],
+            max_payload: 1024,
+        };
+        let error = mapping.check().expect_err("refused");
+        assert!(error.message.contains('*'), "{}", error.message);
     }
 }

@@ -244,6 +244,14 @@ impl State {
         }
     }
 
+    /// Queues a value a client is to get even if a newer one follows ([`mailbox::Sender::push_kept`]).
+    fn queue_kept(&mut self, client: u64, item: Outgoing, key: i32) {
+        if let Some(entry) = self.clients.get(&client) {
+            // Never full: past half the cap it is queued as the newest only.
+            let _ = entry.tx.push_kept(item, key);
+        }
+    }
+
     /// Creates or takes over a topic. Clients that knew the old definition get a fresh announce.
     pub fn publish(
         &mut self,
@@ -377,20 +385,21 @@ impl State {
                 got: value.default_type_name(),
             });
         }
-        self.store_value(&name, value, Some((client, timestamp_us)))
+        self.store_value::<false>(&name, value, timestamp_us, Some(client))
     }
 
-    /// Stores a value and fans it out to every client that wants it. A client's value keeps
-    /// the time the client gave it, whatever that is (zero, or ahead of this clock), as ntcore
-    /// keeps it: it is when the value was measured. One set here is stamped now.
-    pub fn store_value(
+    /// Stores a value, stamped `timestamp_us` on this server's clock, and fans it out to every
+    /// client that wants it. A client's value keeps the time the client gave it, whatever that
+    /// is (zero, or ahead of this clock), as ntcore keeps it: it is when the value was
+    /// measured. If `KEEP`, every client is sent this value even if a newer one follows before
+    /// the client takes it; otherwise a client that falls behind gets only the newest.
+    pub fn store_value<const KEEP: bool>(
         &mut self,
         name: &str,
         value: Value,
-        from_client: Option<(u64, i64)>,
+        timestamp_us: i64,
+        from_client: Option<u64>,
     ) -> Result<()> {
-        let timestamp_us = from_client.map_or_else(now_micros, |(_, at)| at);
-        let from_client = from_client.map(|(client, _)| client);
         let (id, owner, persistent) = {
             let topic = self
                 .topics
@@ -418,7 +427,11 @@ impl State {
         if !targets.is_empty() {
             let frame = encode_frame_shared(id, timestamp_us, &value)?;
             for &cid in &targets {
-                self.queue(cid, Outgoing::Binary(frame.clone()), Some(id));
+                if KEEP {
+                    self.queue_kept(cid, Outgoing::Binary(frame.clone()), id);
+                } else {
+                    self.queue(cid, Outgoing::Binary(frame.clone()), Some(id));
+                }
             }
         }
         self.fanout = targets;

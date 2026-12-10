@@ -152,6 +152,32 @@ impl Far for Publications {
             .is_some_and(|publisher| publisher.set_at(value, stamp).is_ok())
     }
 
+    // As `set`, with the value kept: the same steps, so that `set` stays as it was.
+    fn set_kept(
+        &mut self,
+        at: usize,
+        entry: &Entry,
+        value: Value,
+        at_ns: u64,
+        first: bool,
+    ) -> bool {
+        let Some(slot) = self.published.get_mut(at) else {
+            return false;
+        };
+        if first || slot.is_none() {
+            *slot = self.handle.publish(&entry.nt_name, &entry.nt_type).ok();
+        }
+        let (at_us, now_us) = ((at_ns / 1_000) as i64, sample_clock_us());
+        let at_us = if (0..STAMP_WITHIN_US).contains(&(now_us - at_us)) {
+            at_us
+        } else {
+            now_us
+        };
+        let stamp = self.base_us.get().map(|base| at_us + base);
+        slot.as_ref()
+            .is_some_and(|publisher| publisher.set_at_kept(value, stamp).is_ok())
+    }
+
     fn withdraw(&mut self, at: usize, _entry: &Entry) {
         if let Some(publisher) = self.published.get_mut(at).and_then(Option::take) {
             let _ = publisher.unpublish();

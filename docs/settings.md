@@ -96,7 +96,7 @@ The name in brackets is the cargo feature that carries the part.
 | `nt4.server` | off | the NT4 server to join as a client, `host` or `host:port` (`nt4-client`) |
 | `nt4.name` | `orion` | what the board calls itself on that server |
 | `nt4.period_ms` | 20 | how often mapped topics are read for NT4 |
-| `nt4.publish` | none | the fields that go to NT4, each `topic:field=type@name` |
+| `nt4.publish` | none | the fields that go to NT4, each `topic:field=type@name`; a leading `*` sends every sample, not only the newest |
 | `nt4.accept` | none | the NT4 topics whose values are published here, in the same form |
 | `nt4.max_payload` | 1024 | the longest text, bytes or array taken from NT4 |
 | `nt4.uids` | none | the users, by name or number, whose programs on the board may reconfigure the NT4 gateway live (`orion nt4 set`; `docs/comm.md`, "Changing the NT4 gateway live"). Root always may; an operator needs the grant `nt4.set` |

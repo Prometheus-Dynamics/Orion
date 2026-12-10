@@ -366,6 +366,17 @@ the gateway, the rest stay Orion's.
   reads the ring like any other reader; a publisher pays nothing for it. The NT4 topic is
   announced with the field's first sample. Topics declared together are announced in whatever
   order their first samples are seen: the order is not defined, and a viewer should not rely on it.
+- **Every value, when marked.** A rule written with a leading `*`
+  (`*cam.result:pose=double[]@/Cam/pose`) sends every sample of the field, in order, each
+  stamped on the NT4 clock with the time it was measured, and not only the newest at each
+  period. They still go out at the period: a sample waits up to one `nt4.period_ms`, so a
+  shorter period gives a smaller wait. The bound is 250 samples a second for each field,
+  with a burst of 25 after a pause. Over the bound the older samples of a turn are skipped
+  and counted, and the newest always goes. A sample overwritten in its ring before the turn
+  reads it is counted as missed; the ring's history must hold a period's samples. On the
+  NT4 side a marked value is never replaced by a newer one while the reader keeps up. Once
+  half the connection's backlog waits, a marked topic falls back to its newest, so a slow
+  reader is never dropped for it. Only a field that goes to NT4 can be marked.
 - **Types.** `Bool` is `boolean`; `Int` is `int` (or `double`, `float`); `Float` is `double`
   or `float`; `Text` is `string` or `json`; `Bytes` and `Structured` are `raw` and every NT4
   type that is bytes (`struct:…`, `proto:…`); `FloatArray` is `double[]` or `float[]`;

@@ -36,17 +36,21 @@ use std::time::Duration;
 use orion_broker::Topics;
 use orion_nt4::{Properties, Server, ServerConfig, ServerEvent, ServerHandle};
 use orion_server::Sessions;
+use shm_ring::SampleTime;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
 pub use mapped::{Counters, Far, Mapped, NoFar};
-pub use mapping::{Entry, Mapping, Nt4Config, Nt4Listen, field_type};
+pub use mapping::{EVERY_MAX_HZ, Entry, Mapping, Nt4Config, Nt4Listen, field_type};
 pub use orion_nt4::{SUBPROTOCOL_V4_0, SUBPROTOCOL_V4_1};
 
 /// The NT4 side of the server form: the table of the server the gateway runs.
 struct Table(ServerHandle);
+
+/// How long before now a sample's time may be and still be taken as when it was measured.
+const STAMP_WITHIN_US: i64 = 60_000_000;
 
 impl Far for Table {
     fn set(
@@ -66,6 +70,37 @@ impl Far for Table {
             }
         }
         self.0.set_value(&entry.nt_name, value).is_ok()
+    }
+
+    fn set_kept(
+        &mut self,
+        _at: usize,
+        entry: &Entry,
+        value: orion_nt4::Value,
+        at_ns: u64,
+        first: bool,
+    ) -> bool {
+        if first {
+            let made = self
+                .0
+                .publish(&entry.nt_name, &entry.nt_type, Properties::new());
+            if made.is_err() {
+                return false;
+            }
+        }
+        // Every value: on this server's clock, when the sample was measured. A sample whose
+        // time is not on this board's clock (ahead of now, or long before) is stamped as sent.
+        let now_us = self.0.now_us();
+        let now_ns = SampleTime::now().as_nanos();
+        let age_us = i64::try_from(now_ns.saturating_sub(at_ns) / 1_000).unwrap_or(i64::MAX);
+        let stamp = if at_ns <= now_ns && age_us < STAMP_WITHIN_US {
+            now_us - age_us
+        } else {
+            now_us
+        };
+        self.0
+            .set_value_at(&entry.nt_name, value, stamp, true)
+            .is_ok()
     }
 
     fn withdraw(&mut self, _at: usize, entry: &Entry) {

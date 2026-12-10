@@ -215,6 +215,138 @@ async fn slow_subscriber_gets_the_latest_value_not_every_value() {
     );
 }
 
+/// A raw connection subscribed to `topic`, once the server holds the subscription: what it
+/// reads is what the server sent, with nothing coalesced on the way.
+async fn raw_subscriber(server: &Server, topic: &str) -> orion_ws::WsSocket {
+    let mut raw = orion_ws::connect(
+        server.local_addr(),
+        "/nt/raw",
+        orion_nt4::SUBPROTOCOL_V4_1,
+        None,
+    )
+    .await
+    .unwrap();
+    let subscribe = format!(
+        r#"[{{"method":"subscribe","params":{{"topics":["{topic}"],"subuid":1,"options":{{}}}}}}]"#
+    );
+    raw.write.send_text(&subscribe).await.unwrap();
+    timeout(WAIT, async {
+        while !server
+            .handle()
+            .clients()
+            .iter()
+            .any(|c| c.subscriptions == 1)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("subscription never arrived");
+    raw
+}
+
+/// The int values (and their times) the raw connection reads until it reads `last`.
+async fn read_until(raw: &mut orion_ws::WsSocket, last: i64) -> Vec<(i64, i64)> {
+    let mut buf = vec![0_u8; 1 << 20];
+    let mut values = Vec::new();
+    timeout(WAIT, async {
+        while values.last().map(|v: &(i64, i64)| v.0) != Some(last) {
+            let message = raw.read.recv(&mut buf).await.unwrap().expect("closed");
+            if let orion_ws::Message::Binary(len) = message {
+                let (frames, error) = orion_nt4::decode_frames(&buf[..len]);
+                assert!(error.is_none(), "{error:?}");
+                for frame in frames {
+                    if let Value::Int(n) = frame.value {
+                        values.push((n, frame.timestamp_us));
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the last value never came");
+    values
+}
+
+#[tokio::test]
+async fn a_slow_subscriber_gets_every_kept_value_in_order_with_its_time() {
+    let server = start_server().await;
+    let host = server.handle();
+    host.publish("/kept/n", "int", Properties::new()).unwrap();
+    let mut raw = raw_subscriber(&server, "/kept/n").await;
+
+    // This loop never yields, so nothing is sent until it ends: every value waits queued,
+    // each stamped with its own time.
+    let base = host.now_us() - 1_000_000;
+    for i in 0..1000 {
+        host.set_value_at("/kept/n", Value::Int(i), base + i, true)
+            .unwrap();
+    }
+    let want: Vec<(i64, i64)> = (0..1000).map(|i| (i, base + i)).collect();
+    assert_eq!(read_until(&mut raw, 999).await, want);
+}
+
+#[tokio::test]
+async fn kept_values_past_half_the_backlog_fall_back_to_the_newest() {
+    let server = start_server().await;
+    let host = server.handle();
+    host.publish("/kept/m", "int", Properties::new()).unwrap();
+    let mut raw = raw_subscriber(&server, "/kept/m").await;
+
+    // More than the control backlog, unsent: the subscriber stays connected, gets the
+    // newest last, and never a value out of order.
+    let now = host.now_us();
+    for i in 0..6000 {
+        host.set_value_at("/kept/m", Value::Int(i), now, true)
+            .unwrap();
+    }
+    assert_eq!(host.clients().len(), 1, "the subscriber was dropped");
+    let values: Vec<i64> = read_until(&mut raw, 5999)
+        .await
+        .iter()
+        .map(|v| v.0)
+        .collect();
+    assert!(values.windows(2).all(|w| w[0] < w[1]), "out of order");
+    assert!(values.len() < 6000, "{} values kept", values.len());
+    assert!(values.len() >= 2048, "only {} values kept", values.len());
+}
+
+#[tokio::test]
+async fn kept_client_values_all_reach_the_server() {
+    let server = start_server().await;
+    let mut events = server.handle().events();
+    let publisher = connect(&server, "pub").await;
+    let count = publisher.handle().publish("/kept/c", "int").unwrap();
+    // Before the clocks agree a client holds only its newest value: wait for them.
+    timeout(WAIT, async {
+        while publisher.handle().time_offset_us().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the clocks never agreed");
+    // Fewer than the server's event channel holds, so the test sees every one.
+    for i in 0..200 {
+        count.set_at_kept(Value::Int(i), None).unwrap();
+    }
+    let mut values = Vec::new();
+    timeout(WAIT, async {
+        while values.last() != Some(&199) {
+            match events.recv().await.expect("events") {
+                orion_nt4::ServerEvent::ValueChanged {
+                    name,
+                    value: Value::Int(n),
+                    ..
+                } if name == "/kept/c" => values.push(n),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the last value never came");
+    assert_eq!(values, (0..200).collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn client_that_never_reads_its_control_messages_is_disconnected() {
     let server = start_server().await;

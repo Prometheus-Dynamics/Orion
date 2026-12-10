@@ -29,7 +29,10 @@ mod local;
 mod nt4;
 
 use local::{bench_connect_tcp_drain, bench_shm_buffers};
-use nt4::{bench_nt4_codec, bench_nt4_gw_take, bench_nt4_server_fanout};
+use nt4::{
+    bench_nt4_codec, bench_nt4_gw_take, bench_nt4_gw_turn, bench_nt4_server_fanout,
+    bench_nt4_server_set,
+};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::system();
@@ -691,6 +694,23 @@ fn main() {
             bench_nt4_codec(5_000);
             bench_nt4_server_fanout(20, 200, 3).await;
             bench_nt4_gw_take(64, 50_000);
+        }
+        if has("--nt4-set-only") {
+            // Only the server's set, NT4_SET_ITERS times, for counting instructions.
+            let iters = std::env::var("NT4_SET_ITERS").map_or(200_000, |n| n.parse().unwrap());
+            bench_nt4_server_set(iters).await;
+        } else if has("--nt4-turn-only") {
+            // Only the turn, for counting instructions: NT4_TURN_ITERS turns, NT4_TURN_EVERY=1
+            // for every sample.
+            let iters = std::env::var("NT4_TURN_ITERS").map_or(20_000, |n| n.parse().unwrap());
+            let every = std::env::var("NT4_TURN_EVERY").is_ok_and(|v| v == "1");
+            bench_nt4_gw_turn(64, iters, if every { "*" } else { "" });
+        } else if has("--nt4-turn") {
+            for _ in 0..3 {
+                bench_nt4_gw_turn(64, 20_000, "");
+                bench_nt4_gw_turn(64, 20_000, "*");
+                bench_nt4_server_set(200_000).await;
+            }
         }
     });
 }

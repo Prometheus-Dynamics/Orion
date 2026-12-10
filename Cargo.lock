@@ -1882,6 +1882,7 @@ dependencies = [
  "orion-nt4-gateway",
  "orion-scratch",
  "orion-server",
+ "rustix",
  "shm-ring",
  "tokio",
  "tracing",
