@@ -10,7 +10,9 @@
 //! `string`, `string[]`) both ways; a value from the server keeping its time; a field marked `*`
 //! at 120 a second, every sample in order, each stamped on the server's clock; the server
 //! going away and coming back; a mapping fragment set and withdrawn while joined; and the
-//! gateway in server form, with the reference as its client subscribed by prefix.
+//! gateway in server form, with the reference as its client subscribed in each way clients
+//! do: by prefix, to everything, to topics only beside one topic's values, several
+//! subscriptions at once, and a topic unsubscribed and subscribed again ([`served`]).
 //!
 //! The reference server alone, for other tests: `nt4-reference-server PORT` serves NT4 on
 //! 127.0.0.1:PORT and takes commands on stdin (see `server/server.cpp`).
@@ -30,6 +32,8 @@ mod board;
 mod checks;
 #[cfg(target_os = "linux")]
 mod latency;
+#[cfg(target_os = "linux")]
+mod served;
 #[cfg(target_os = "linux")]
 mod server;
 

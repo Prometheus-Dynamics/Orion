@@ -495,7 +495,11 @@ times on, with no date anywhere.
   `nt4-reference-check` runs the client form against it: the four types the robot library
   uses both ways, `*` at 120 a second stamped on the server's clock, the server restarting, and
   a fragment set and withdrawn; and the server form with the same ntcore as its client,
-  subscribed by prefix. It is run by hand; the gate does not fetch ntcore.
+  each on a connection of its own, subscribed in each way clients subscribe: by prefix; to
+  everything (the empty prefix); to announcements only under a prefix beside one topic's
+  values, with no value sent to the rest; several subscriptions at once, each kept going;
+  and a topic unsubscribed and subscribed again, its values back on the period. It is run
+  by hand; the gate does not fetch ntcore.
 - **A subscriber's uid may be negative:** NT4 says only that it is an integer, and ntcore
   gives a subscriber to many topics (by prefix, as its dashboards subscribe) a negative one.
   The server form takes any 32-bit uid, signed or not.

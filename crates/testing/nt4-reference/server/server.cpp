@@ -27,6 +27,10 @@
 //   watchtopic NAME              the same for the one topic NAME, subscribed alone: ntcore gives
 //                                a subscriber to one topic a uid of 0 or more, and one to many
 //                                (`watch`) a negative one
+//   watchall                     the same for every topic: the empty prefix
+//   watchtopics PREFIX           announces under PREFIX and no values (`topicsonly`); a `val`
+//                                line here is a value the server should not have sent
+//   unwatch N                    unsubscribes the Nth watch (from 0, every kind counted in turn)
 //   clients                      -> `clients N`: connections (a client: 1 when connected)
 //   quit                         stops
 // Anything else -> `error ...`. Every reply and event is flushed at once.
@@ -197,8 +201,13 @@ int main(int argc, char** argv) {
   say("ready " + std::to_string(port));
 
   std::map<std::string, nt::GenericPublisher> publishers;
-  std::vector<std::unique_ptr<nt::MultiSubscriber>> watching;
-  std::vector<std::unique_ptr<nt::GenericSubscriber>> alone;
+  // Each watch in turn: its listener and its subscriber, one kind or the other.
+  struct Watch {
+    NT_Listener listener = 0;
+    std::unique_ptr<nt::MultiSubscriber> many;
+    std::unique_ptr<nt::GenericSubscriber> one;
+  };
+  std::vector<Watch> watches;
   std::string line;
   while (std::getline(std::cin, line)) {
     std::istringstream words{line};
@@ -220,10 +229,14 @@ int main(int argc, char** argv) {
       // not at the server's next own flush (every 100 ms).
       inst.FlushLocal();
       say(said);
-    } else if (command == "watch" || command == "watchtopic") {
+    } else if (command == "watch" || command == "watchtopic" || command == "watchall" ||
+               command == "watchtopics") {
       std::string prefix;
       words >> prefix;
-      nt::PubSubOptions options{.periodic = 0.005, .sendAll = true, .keepDuplicates = true};
+      nt::PubSubOptions options{.periodic = 0.005,
+                                .sendAll = true,
+                                .topicsOnly = command == "watchtopics",
+                                .keepDuplicates = true};
       auto on_event = [](const nt::Event& event) {
             if (const auto* info = event.GetTopicInfo()) {
               if (event.flags & nt::EventFlags::PUBLISH) {
@@ -242,17 +255,29 @@ int main(int argc, char** argv) {
           };
       unsigned int mask =
           nt::EventFlags::TOPIC | nt::EventFlags::VALUE_ALL | nt::EventFlags::IMMEDIATE;
-      if (command == "watch") {
-        std::string_view prefixes[] = {prefix};
-        auto subscriber = std::make_unique<nt::MultiSubscriber>(inst, prefixes, options);
-        inst.AddListener(*subscriber, mask, on_event);
-        watching.push_back(std::move(subscriber));
-      } else {
-        auto subscriber = std::make_unique<nt::GenericSubscriber>(
+      Watch watch;
+      if (command == "watchtopic") {
+        watch.one = std::make_unique<nt::GenericSubscriber>(
             inst.GetTopic(prefix).GenericSubscribe(options));
-        inst.AddListener(*subscriber, mask, on_event);
-        alone.push_back(std::move(subscriber));
+        watch.listener = inst.AddListener(*watch.one, mask, on_event);
+      } else {
+        std::string_view prefixes[] = {command == "watchall" ? std::string_view{} : prefix};
+        watch.many = std::make_unique<nt::MultiSubscriber>(inst, prefixes, options);
+        watch.listener = inst.AddListener(*watch.many, mask, on_event);
       }
+      watches.push_back(std::move(watch));
+      say("ok");
+    } else if (command == "unwatch") {
+      size_t index = watches.size();
+      words >> index;
+      if (index >= watches.size() || watches[index].listener == 0) {
+        say("error no watch " + std::to_string(index));
+        continue;
+      }
+      nt::NetworkTableInstance::RemoveListener(watches[index].listener);
+      watches[index] = Watch{};
+      // The unsubscribe goes now, not at the next flush.
+      inst.Flush();
       say("ok");
     } else if (command == "clients") {
       say("clients " + std::to_string(inst.GetConnections().size()));

@@ -11,7 +11,7 @@ use orion::{Address, Orion, fields};
 use crate::board::Board;
 use crate::server::{Reference, WAIT, value};
 
-type Outcome = Result<String, String>;
+pub(crate) type Outcome = Result<String, String>;
 
 /// Runs every check; how many failed.
 pub(crate) fn run(binary: &str) -> usize {
@@ -73,37 +73,10 @@ pub(crate) fn run(binary: &str) -> usize {
     stop.store(true, Ordering::Relaxed);
     let _ = out.join();
     drop((orion, board, reference));
-    report("a client of the server form", served(binary));
+    for (name, outcome) in crate::served::run(binary) {
+        report(name, outcome);
+    }
     failed
-}
-
-/// The board serves and the reference is its client, subscribed by prefix as ntcore's
-/// subscriber to many topics is, with a negative uid: the board's values reach it.
-fn served(binary: &str) -> Outcome {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .map_err(|error| error.to_string())?
-        .port();
-    let board = Board::serving(port)?;
-    let local = Address::Local(board.socket.clone());
-    let stop = Arc::new(AtomicBool::new(false));
-    let out = {
-        let (local, stop) = (local.clone(), stop.clone());
-        std::thread::spawn(move || publish_out(&local, &stop))
-    };
-    let mut reference =
-        Reference::start_with(binary, &["--client", "127.0.0.1", &port.to_string()])?;
-    let seen = reference.ok("watch /Ref/").and_then(|()| {
-        reference.until("a value of the board's at the client", |line| {
-            value(line)
-                .filter(|(name, ty, ..)| *name == "/Ref/out/d" && *ty == "double")
-                .map(|(.., text)| text.to_owned())
-        })
-    });
-    stop.store(true, Ordering::Relaxed);
-    let _ = out.join();
-    drop((reference, board));
-    seen.map(|text| format!("/Ref/out/d = {text}, subscribed by prefix"))
 }
 
 fn fail(name: &str, why: &str) -> usize {
@@ -112,7 +85,7 @@ fn fail(name: &str, why: &str) -> usize {
 }
 
 /// The board's program: `ref.out` every 20 ms, `d` counting up by a quarter.
-fn publish_out(local: &Address, stop: &AtomicBool) {
+pub(crate) fn publish_out(local: &Address, stop: &AtomicBool) {
     let Ok(orion) = Orion::connect(local, "ref-out") else {
         return;
     };
