@@ -33,10 +33,12 @@ of this one.
   written in [`docs/lock.md`](docs/lock.md) in the change that makes it. The repositories that
   use it catch up afterward.
 - A change lands when its checks pass on the tree to be committed. While developing that is
-  `scripts/narrow.sh`: the crates the change touches, and what reads the files outside the
-  crates; a change to notes, a licence or a manifest's words builds nothing. Name as arguments
-  the crates a change reaches beyond its own (a pin moved: the crates that use it). The whole
-  gate, `scripts/gate.sh`, is for a release. Either stamps the tree, and the commit carries its
+  `scripts/narrow.sh`: everything since the branch's upstream (commits not pushed included),
+  the crates it touches with every crate that depends on them and their feature matrix, the
+  whole workspace when the root manifest, the lock file or the toolchain changed, and what
+  reads the files outside the crates; a change to notes or a licence builds nothing. It does
+  not stamp a tree that changed or a HEAD that moved while it ran. The whole gate,
+  `scripts/gate.sh`, is for a release. Either stamps the tree, and the commit carries its
   `Gate-Lanes:` line. A local pass is enough: CI on GitHub is not waited on while developing.
 - A run that would be long is said to the coordinator before it starts. In the whole gate,
   `--drop LANE:WHY` leaves out a lane the change does not touch.

@@ -2,8 +2,8 @@
 # The gate's own checks, for the crates a change touched and every workspace crate that depends
 # on them: format, clippy, the tests and doctests, and the feature matrix. For the inner loop.
 # A subset of scripts/gate.sh. It stamps nothing: scripts/narrow.sh is the check that stamps a
-# tree for scripts/push.sh while developing (the crates a change touches, without those that
-# depend on them), and the whole gate is for a release.
+# tree for scripts/push.sh while developing (the same crates, measured from the upstream rather
+# than HEAD), and the whole gate is for a release.
 #
 #   scripts/check-changed.sh            the crates with files changed against HEAD
 #   scripts/check-changed.sh CRATE...   those crates
