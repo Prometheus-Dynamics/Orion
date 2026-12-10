@@ -689,6 +689,16 @@ were read.
   and that it cannot go back, and then becomes the account's shell. The comm core does not
   start it: the login helper does (below), and a comm core with none (`login.helper` unset)
   can let in any account only if it runs as root, and otherwise only the account it runs as.
+- **A connection turned away is told why.** When the login helper refuses a connection's
+  child (the SSH way in is off), when none can be started, or when as many connections as
+  `ssh.max_connections` allows already are, the comm core sends the client its
+  identification line and one DISCONNECT, the plain packet that goes before any key
+  exchange, with code 7 and "the SSH way in is off", 11 and "the board cannot take this
+  connection now", or 12 and "too many connections". It reads nothing the client sent. It
+  keeps the connection until the client goes, for up to 2 s and for 16 connections at once,
+  seen without reading: closed with the client's bytes unread, the kernel resets it, and a
+  client still writing sees the reset and not the reason. OpenSSH says `Received disconnect
+  ...: 7: the SSH way in is off` and ends.
 - **What a session is.** A login shell or a command, on a terminal if the client asks for
   one, with its window size, input, output, errors apart, exit code, and the signal that
   ended it as a shell would report it. Its environment is `HOME`, `USER`, `LOGNAME`, `SHELL`,

@@ -337,22 +337,64 @@ impl LoginClient {
     ///
     /// # Errors
     ///
-    /// If the helper is not there, or refused: its words.
-    pub fn sandbox(&self, client: OwnedFd, socket: OwnedFd) -> std::io::Result<(u32, OwnedFd)> {
-        match self.ask(&Ask::Sandbox, &[client, socket])? {
-            (Answer::Sandbox(pid), fds) => fds
-                .into_iter()
-                .next()
-                .map(|status| (pid, status))
-                .ok_or_else(|| std::io::Error::other("the status socket is missing")),
-            (Answer::Refused(why), _) => Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("the login helper refused: {why}"),
+    /// If the helper is not there, or refused: its words, and `client` back, still the
+    /// caller's to answer.
+    pub fn sandbox(&self, client: OwnedFd, socket: OwnedFd) -> Result<(u32, OwnedFd), NoChild> {
+        let fds = [client, socket];
+        let asked = self.ask(&Ask::Sandbox, &fds);
+        let [client, _] = fds;
+        let no = |error, refused| NoChild {
+            error,
+            refused,
+            client,
+        };
+        match asked {
+            Ok((Answer::Sandbox(pid), fds)) => match fds.into_iter().next() {
+                Some(status) => Ok((pid, status)),
+                None => Err(no(
+                    std::io::Error::other("the status socket is missing"),
+                    None,
+                )),
+            },
+            Ok((Answer::Refused(why), _)) => Err(no(
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("the login helper refused: {why}"),
+                ),
+                Some(why),
             )),
-            _ => Err(std::io::Error::other("not a child")),
+            Ok(_) => Err(no(std::io::Error::other("not a child"), None)),
+            Err(error) => Err(no(error, None)),
         }
     }
 }
+
+/// No child for a connection: why, what the helper said if it refused, and the client's
+/// connection, which nobody has read from.
+#[derive(Debug)]
+pub struct NoChild {
+    /// Why, as an error.
+    pub error: std::io::Error,
+    /// The helper's refusal, such as [`SSH_OFF`]; `None` if it did not answer one.
+    pub refused: Option<String>,
+    /// The client's connection.
+    pub client: OwnedFd,
+}
+
+impl std::fmt::Display for NoChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl From<NoChild> for std::io::Error {
+    fn from(no: NoChild) -> Self {
+        no.error
+    }
+}
+
+/// The helper's refusal while the SSH way in is off.
+pub const SSH_OFF: &str = "the SSH way in is off";
 
 /// What the helper is told, from the same settings file as the comm core.
 #[derive(Clone, Debug)]
@@ -482,7 +524,7 @@ fn answer(
             let (ssh, keys) = if recovery {
                 (config.recovery.ssh.clone(), recovery_trust(config)?)
             } else {
-                let ssh = config.ssh.clone().ok_or("the SSH way in is off")?;
+                let ssh = config.ssh.clone().ok_or(SSH_OFF)?;
                 (ssh, trust(config, security)?)
             };
             let keeper = Keeper::new(ssh, security, keys, local);
@@ -628,7 +670,7 @@ fn sandbox(
     fds: Vec<OwnedFd>,
     running: &Arc<AtomicUsize>,
 ) -> Result<(Answer, Vec<OwnedFd>), String> {
-    let ssh = config.ssh.as_ref().ok_or("the SSH way in is off")?;
+    let ssh = config.ssh.as_ref().ok_or(SSH_OFF)?;
     let mut fds = fds.into_iter();
     let (Some(client), Some(socket), None) = (fds.next(), fds.next(), fds.next()) else {
         return Err(

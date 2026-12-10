@@ -26,6 +26,7 @@
 pub mod child;
 pub mod monitor;
 pub mod protocol;
+mod refuse;
 
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
@@ -37,10 +38,12 @@ use orion_check::Security;
 use orion_keys::SharedKeys;
 use orion_ssh::{Keeper, Places, SshConfig, users};
 use russh::keys::ssh_key::LineEnding;
+use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use protocol::Hello;
+use refuse::Refusal;
 
 /// What the sandbox is told, beside what the SSH server is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,15 +95,31 @@ impl Drop for SandboxedSsh {
     }
 }
 
-/// One connection: starts its child and answers it until it is gone.
-fn connection(shared: &Arc<Shared>, client: OwnedFd, peer: SocketAddr) -> std::io::Result<()> {
+/// One connection: starts its child and answers it until it is gone. One that has no child
+/// is told why, as SSH tells it, holding its place while it is.
+fn connection(
+    shared: &Arc<Shared>,
+    client: OwnedFd,
+    peer: SocketAddr,
+    runtime: &Handle,
+) -> std::io::Result<()> {
     let Some((place, waiting)) = shared.places.take() else {
         debug!("ssh: {peer} turned away: too many connections");
+        refuse::refuse(runtime, client, Refusal::Full);
         return Ok(());
     };
     let (ours, theirs) = UnixStream::pair()?;
     let config = shared.keeper.config();
-    let child = Child::start(shared, config, client, theirs)?;
+    let child = match Child::start(shared, config, client, theirs) {
+        Ok(child) => child,
+        Err(unstarted) => {
+            if let Some(client) = unstarted.client {
+                refuse::refuse(runtime, client, unstarted.refusal);
+            }
+            drop((place, waiting));
+            return Err(unstarted.error);
+        }
+    };
     let pid = child.id();
     let children = |with: &dyn Fn(&mut Vec<u32>)| {
         with(
@@ -129,6 +148,14 @@ fn connection(shared: &Arc<Shared>, client: OwnedFd, peer: SocketAddr) -> std::i
     Ok(())
 }
 
+/// No child for a connection: why, the client's connection if it is still here, and what
+/// to tell it.
+struct Unstarted {
+    error: std::io::Error,
+    client: Option<OwnedFd>,
+    refusal: Refusal,
+}
+
 /// A connection's child: started here, or by the login helper and held by its status socket.
 enum Child {
     Here(std::process::Child),
@@ -143,11 +170,21 @@ impl Child {
         config: &orion_ssh::SshConfig,
         client: OwnedFd,
         socket: UnixStream,
-    ) -> std::io::Result<Self> {
+    ) -> Result<Self, Unstarted> {
         #[cfg(feature = "login-helper")]
         if let Some(helper) = &shared.helper {
-            let (pid, status) = helper.sandbox(client, socket.into())?;
-            return Ok(Self::Helper(pid, status));
+            return helper
+                .sandbox(client, socket.into())
+                .map(|(pid, status)| Self::Helper(pid, status))
+                .map_err(|no| Unstarted {
+                    refusal: if no.refused.as_deref() == Some(orion_ssh::login::SSH_OFF) {
+                        Refusal::Off
+                    } else {
+                        Refusal::Unable
+                    },
+                    error: no.error,
+                    client: Some(no.client),
+                });
         }
         #[cfg(not(feature = "login-helper"))]
         let _ = shared;
@@ -158,6 +195,11 @@ impl Child {
             .stdout(Stdio::from(OwnedFd::from(socket)))
             .spawn()
             .map(Self::Here)
+            .map_err(|error| Unstarted {
+                error,
+                client: None,
+                refusal: Refusal::Unable,
+            })
     }
 
     fn id(&self) -> u32 {
@@ -242,6 +284,7 @@ impl SandboxedSsh {
             children: Mutex::new(Vec::new()),
         });
         let accepting = shared.clone();
+        let runtime = Handle::current();
         let task = tokio::spawn(async move {
             loop {
                 let Some((stream, peer)) = listeners.accept().await else {
@@ -252,12 +295,13 @@ impl SandboxedSsh {
                     continue;
                 };
                 let shared = accepting.clone();
+                let runtime = runtime.clone();
                 // A thread for the connection: answering blocks, and one that is stuck
                 // holds up nobody else.
                 let started = std::thread::Builder::new()
                     .name("ssh-keeper".to_owned())
                     .spawn(move || {
-                        if let Err(error) = connection(&shared, client, peer) {
+                        if let Err(error) = connection(&shared, client, peer, &runtime) {
                             warn!("ssh: {peer}: a child could not be started: {error}");
                         }
                     });

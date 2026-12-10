@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "orion-ssh-sandbox"
 description = "The SSH way in with everything a client sends read in a child process that has no rights."
 edition.workspace = true
@@ -34,6 +35,10 @@ tracing.workspace = true
 orion-scratch = { path = "../../testing/scratch" }
 orion-types = { path = "../../core/types" }
 tokio = { workspace = true, features = ["rt", "macros", "time", "net", "sync"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
 
 [lints]
 workspace = true

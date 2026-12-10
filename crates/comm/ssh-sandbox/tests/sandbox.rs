@@ -22,6 +22,7 @@ use orion_types::KeyId;
 /// A test's name in this binary, for running the binary again on that test alone: the file's
 /// module path in the test crate, then the name (`actions::provider_process` where the crate's
 /// test files share one binary; `provider_process` where this file is a binary of its own).
+#[cfg(feature = "login-helper")]
 fn own_test(name: &str) -> String {
     match module_path!().split_once("::") {
         Some((_, module)) => format!("{module}::{name}"),
@@ -29,9 +30,9 @@ fn own_test(name: &str) -> String {
     }
 }
 
-const WAIT: Duration = Duration::from_secs(15);
+pub(crate) const WAIT: Duration = Duration::from_secs(15);
 
-fn installed() -> bool {
+pub(crate) fn installed() -> bool {
     let there = |program: &str| {
         Command::new(program)
             .arg("-V")
@@ -48,16 +49,16 @@ fn installed() -> bool {
     both
 }
 
-fn temp(name: &str) -> Scratch {
+pub(crate) fn temp(name: &str) -> Scratch {
     Scratch::new(&format!("sandbox-{name}"))
 }
 
-fn me() -> users::User {
+pub(crate) fn me() -> users::User {
     users::lookup_uid(Path::new("/etc"), rustix::process::getuid().as_raw())
         .expect("the user running the tests has an account")
 }
 
-fn config(dir: &Path) -> SshConfig {
+pub(crate) fn config(dir: &Path) -> SshConfig {
     SshConfig {
         listen: "127.0.0.1:0".parse().expect("addr"),
         interfaces: Vec::new(),
@@ -77,7 +78,7 @@ fn config(dir: &Path) -> SshConfig {
 }
 
 /// A trust store with security on and one operator, `key`, trusted with everything.
-fn trust(key: [u8; 32]) -> SharedKeys {
+pub(crate) fn trust(key: [u8; 32]) -> SharedKeys {
     let mut keys = Keys::open(KeysConfig::in_memory("lab"), Security::On).expect("keys");
     keys.approve_operator(key, "admin").expect("enroll");
     keys.grant(&KeyId(key), true, Vec::new(), true)
@@ -85,7 +86,7 @@ fn trust(key: [u8; 32]) -> SharedKeys {
     SharedKeys::new(keys)
 }
 
-fn keygen(dir: &Path, name: &str) -> (PathBuf, [u8; 32]) {
+pub(crate) fn keygen(dir: &Path, name: &str) -> (PathBuf, [u8; 32]) {
     let path = dir.join(name);
     let made = Command::new("ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -99,10 +100,10 @@ fn keygen(dir: &Path, name: &str) -> (PathBuf, [u8; 32]) {
 }
 
 /// The sandboxed server in a thread of its own, until dropped.
-struct Server {
-    addr: SocketAddr,
-    dir: PathBuf,
-    key: PathBuf,
+pub(crate) struct Server {
+    pub(crate) addr: SocketAddr,
+    pub(crate) dir: PathBuf,
+    pub(crate) key: PathBuf,
     user: String,
     ssh: Arc<Mutex<Option<SandboxedSsh>>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -115,7 +116,7 @@ impl Server {
         Self::start_with(config(dir), key, trust(public), SandboxConfig::default())
     }
 
-    fn start_with(
+    pub(crate) fn start_with(
         config: SshConfig,
         key: PathBuf,
         keys: SharedKeys,
@@ -152,7 +153,7 @@ impl Server {
         }
     }
 
-    fn children(&self) -> Vec<u32> {
+    pub(crate) fn children(&self) -> Vec<u32> {
         self.ssh
             .lock()
             .expect("lock")
@@ -160,7 +161,7 @@ impl Server {
             .map_or_else(Vec::new, SandboxedSsh::children)
     }
 
-    fn connections(&self) -> usize {
+    pub(crate) fn connections(&self) -> usize {
         self.ssh
             .lock()
             .expect("lock")
@@ -214,11 +215,11 @@ impl Drop for Server {
     }
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(crate) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let began = Instant::now();
     while !done() {
         assert!(began.elapsed() < WAIT, "{what} never happened");
@@ -550,6 +551,7 @@ fn with_a_login_helper_the_helper_starts_the_children_and_the_sessions() {
 }
 
 /// Set when the test runs again inside its own user namespace.
+#[cfg(feature = "login-helper")]
 const INSIDE: &str = "ORION_SANDBOX_RIGHTS_INSIDE";
 
 /// What each kind of session holds, read from the kernel and not from `id -u`: a root login
@@ -614,6 +616,7 @@ fn each_kind_of_session_holds_what_it_should_and_no_more() {
 
 /// Says why what sessions hold could not be tried here. Where `NAMESPACE_TESTS=required` is
 /// set, as the gate sets it, that fails the test: there it must run.
+#[cfg(feature = "login-helper")]
 fn not_tried(why: &str) {
     assert!(
         std::env::var_os("NAMESPACE_TESTS").is_none_or(|said| said != "required"),
@@ -623,6 +626,7 @@ fn not_tried(why: &str) {
 }
 
 /// A process's `Uid`, `CapPrm`, `CapEff`, `CapBnd` and `NoNewPrivs`, from its status.
+#[cfg(feature = "login-helper")]
 fn rights(status: &str) -> [String; 5] {
     ["Uid", "CapPrm", "CapEff", "CapBnd", "NoNewPrivs"].map(|name| {
         status

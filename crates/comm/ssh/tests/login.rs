@@ -295,9 +295,11 @@ fn a_connections_child_is_never_an_account_with_rights() {
     let (socket, _) = std::os::unix::net::UnixStream::pair().expect("pair");
     let asked = LoginClient::new(&path).sandbox(client.into(), socket.into());
     assert!(
-        asked
-            .as_ref()
-            .is_err_and(|error| error.to_string().contains("not an account without rights")),
+        asked.as_ref().is_err_and(|no| no
+            .error
+            .to_string()
+            .contains("not an account without rights")
+            && no.refused.is_some()),
         "{asked:?}"
     );
 }
