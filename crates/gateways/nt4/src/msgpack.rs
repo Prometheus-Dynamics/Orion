@@ -177,6 +177,14 @@ pub(crate) fn read_f32(bytes: &mut &[u8]) -> Result<f32, Bad> {
     }
 }
 
+/// A number in any form, as a float: an integer too.
+pub(crate) fn read_number(bytes: &mut &[u8]) -> Result<f64, Bad> {
+    match bytes.first() {
+        Some(0xCA | 0xCB) => read_float(bytes),
+        _ => read_int(bytes).map(|whole| whole as f64),
+    }
+}
+
 pub(crate) fn read_str<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, Bad> {
     let len = match marker(bytes)? {
         short @ 0xA0..=0xBF => usize::from(short & 0x1F),

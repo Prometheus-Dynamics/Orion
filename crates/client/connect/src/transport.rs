@@ -581,6 +581,11 @@ impl Transport {
                 }
                 Err(RecvError::Io(error)) => Err(error.into()),
                 Err(RecvError::TooLarge { .. }) => Err(ClientError::TooLarge),
+                // As many as a frame may carry are taken, so some were lost for want of room in
+                // this program: the kernel drops what it cannot open here.
+                Err(RecvError::TruncatedControl) => Err(ClientError::Protocol(
+                    "descriptors sent to this program were lost: it has too many files open",
+                )),
                 Err(_) => Err(ClientError::Protocol("a frame arrived damaged")),
             },
             Self::Network {

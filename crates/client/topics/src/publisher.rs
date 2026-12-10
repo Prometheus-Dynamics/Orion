@@ -24,16 +24,27 @@ pub(crate) fn withdraw(
         if publisher.withdrawn {
             return Ok(());
         }
-        publisher.withdrawn = true;
-        publisher.writer = None;
-        publisher.bells.clear();
-        publisher.subscribers = 0;
-        (publisher.handle, std::mem::take(&mut publisher.open))
+        let open = publisher.open;
+        publisher.end();
+        (publisher.handle, open)
     };
     // Not declared on this connection yet, after a reconnect: not declaring it is enough.
-    if !open {
-        return Ok(());
-    }
+    let ended = if open {
+        tell(client, state, index, handle)
+    } else {
+        Ok(())
+    };
+    state.borrow_mut().forget_ended(index);
+    ended
+}
+
+/// Tells the comm core that the publisher at `index` is withdrawn, and hears its answer.
+fn tell(
+    client: &Client,
+    state: &Rc<RefCell<State>>,
+    index: usize,
+    handle: u32,
+) -> Result<(), ClientError> {
     let seq = client.send(&TopicWithdraw { handle })?;
     state.borrow_mut().publisher_mut(index).withdrawing = Some(seq);
     let answered = client.answered(seq, || {
@@ -53,6 +64,16 @@ pub struct Publisher {
 impl fmt::Debug for Publisher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Publisher({})", self.index)
+    }
+}
+
+impl Drop for Publisher {
+    /// The topic stays declared, unless it was withdrawn: then nothing is kept of it.
+    fn drop(&mut self) {
+        // Held by whoever is dropping this inside a look at the state: its place is kept.
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.let_go(self.index);
+        }
     }
 }
 

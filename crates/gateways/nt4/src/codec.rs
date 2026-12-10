@@ -144,6 +144,23 @@ fn items<T>(
     Ok(out)
 }
 
+/// A value of floats, by `floats`; or, when it is not all floats, by `numbers`, which takes
+/// integers as well. A client in JavaScript has one kind of number, so it sends 43.0 as the
+/// integer 43, alone or among others: Elastic's web build and AdvantageScope do, and WPILib's
+/// own server takes it. Apart, so that floats cost what they would if all clients sent them.
+fn floats_or_numbers<T>(
+    bytes: &mut &[u8],
+    floats: impl FnOnce(&mut &[u8]) -> Result<T>,
+    numbers: impl FnOnce(&mut &[u8]) -> Result<T>,
+) -> Result<T> {
+    let mut ahead = *bytes;
+    if let Ok(value) = floats(&mut ahead) {
+        *bytes = ahead;
+        return Ok(value);
+    }
+    numbers(bytes)
+}
+
 /// One message from the front of `bytes`, which advances past it.
 fn decode_one(bytes: &mut &[u8]) -> Result<Frame> {
     let len = mp::read_array_len(bytes).map_err(rd)?;
@@ -162,7 +179,11 @@ fn decode_one(bytes: &mut &[u8]) -> Result<Frame> {
     let wrong = |_| mismatch(type_id);
     let value = match type_id {
         value::BOOLEAN => Value::Boolean(mp::read_bool(bytes).map_err(wrong)?),
-        value::DOUBLE => Value::Double(mp::read_float(bytes).map_err(wrong)?),
+        value::DOUBLE => Value::Double(floats_or_numbers(
+            bytes,
+            |bytes| mp::read_float(bytes).map_err(wrong),
+            |bytes| mp::read_number(bytes).map_err(wrong),
+        )?),
         value::INT => Value::Int(mp::read_int(bytes).map_err(|e| {
             if e == "integer out of i64 range" {
                 dec("int value out of i64 range".into())
@@ -170,13 +191,25 @@ fn decode_one(bytes: &mut &[u8]) -> Result<Frame> {
                 mismatch(type_id)
             }
         })?),
-        value::FLOAT => Value::Float(mp::read_f32(bytes).map_err(wrong)?),
+        value::FLOAT => Value::Float(floats_or_numbers(
+            bytes,
+            |bytes| mp::read_f32(bytes).map_err(wrong),
+            |bytes| mp::read_number(bytes).map(|v| v as f32).map_err(wrong),
+        )?),
         value::STRING => Value::String(mp::read_str(bytes).map_err(rd)?.to_owned()),
         value::RAW => Value::Raw(mp::read_bin(bytes).map_err(wrong)?.to_vec()),
         value::BOOLEAN_ARRAY => Value::BooleanArray(items(bytes, mp::read_bool)?),
-        value::DOUBLE_ARRAY => Value::DoubleArray(items(bytes, mp::read_float)?),
+        value::DOUBLE_ARRAY => Value::DoubleArray(floats_or_numbers(
+            bytes,
+            |bytes| items(bytes, mp::read_float),
+            |bytes| items(bytes, mp::read_number),
+        )?),
         value::INT_ARRAY => Value::IntArray(items(bytes, mp::read_int)?),
-        value::FLOAT_ARRAY => Value::FloatArray(items(bytes, mp::read_f32)?),
+        value::FLOAT_ARRAY => Value::FloatArray(floats_or_numbers(
+            bytes,
+            |bytes| items(bytes, mp::read_f32),
+            |bytes| items(bytes, |bytes| mp::read_number(bytes).map(|v| v as f32)),
+        )?),
         value::STRING_ARRAY => Value::StringArray(items(bytes, |bytes| {
             mp::read_str(bytes).map(str::to_owned)
         })?),
@@ -298,6 +331,38 @@ mod tests {
         // [-1, 0, 2, 5] with the int as uint8 (0xcc 0x05): accepted for the int type.
         let bytes = [0x94, 0xff, 0x00, 0x02, 0xcc, 0x05];
         assert_eq!(decode_frame(&bytes).unwrap().value, Value::Int(5));
+    }
+
+    #[test]
+    fn whole_numbers_from_a_javascript_client_decode_as_floats() {
+        // What the Elastic dashboard's web build sends for 43 typed into a `double` topic, as
+        // captured: its language has one kind of number, so a whole one goes as an integer.
+        let elastic = [
+            0x94, 0xce, 0x00, 0x44, 0x2d, 0xff, 0xce, 0x01, 0x95, 0x10, 0x4b, 0x01, 0x2b,
+        ];
+        let frame = decode_frame(&elastic).unwrap();
+        assert_eq!(frame.value, Value::Double(43.0));
+        let value = |type_id: u8, rest: &[u8]| {
+            let mut bytes = vec![0x94, 0x00, 0x00, type_id];
+            bytes.extend_from_slice(rest);
+            decode_frame(&bytes).map(|frame| frame.value)
+        };
+        assert_eq!(value(3, &[0x2b]).unwrap(), Value::Float(43.0));
+        assert_eq!(value(1, &[0xd0, 0x9c]).unwrap(), Value::Double(-100.0));
+        // [1, 2.5, -3] in either kind of array.
+        let mixed = [0x93, 0x01, 0xcb, 0x40, 0x04, 0, 0, 0, 0, 0, 0, 0xfd];
+        assert_eq!(
+            value(17, &mixed).unwrap(),
+            Value::DoubleArray(vec![1.0, 2.5, -3.0])
+        );
+        assert_eq!(
+            value(19, &mixed).unwrap(),
+            Value::FloatArray(vec![1.0, 2.5, -3.0])
+        );
+        // An integer topic still takes no float, and a float topic nothing but numbers.
+        assert!(value(2, &[0xcb, 0x40, 0x45, 0x80, 0, 0, 0, 0, 0]).is_err());
+        assert!(value(1, &[0xc3]).is_err());
+        assert!(value(3, &[0xa1, b'x']).is_err());
     }
 
     #[test]

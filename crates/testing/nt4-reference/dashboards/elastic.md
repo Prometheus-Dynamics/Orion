@@ -35,6 +35,8 @@ The source read is `lib/services/nt4_client.dart` at 11386715 (sha256 d5cf27a5â€
     unless that port is 5810.
 - **Elastic:** v2026.1.2, the latest release (`Elastic-Linux.zip` or the build for the
   laptop). Record its sha256 in `downloads.md`.
+  - `Elastic-Web.zip` is the same app in a browser: serve its files on localhost and open the
+    page. It differs in one way on the wire: it sends a whole number as an integer.
   - In its settings, set the address to the board's address rather than a team number.
   - Leave the port at 5810.
 
@@ -74,12 +76,11 @@ orion topic publish ref.burst n:float=7 --rate 120 --hold 1800000
 ```
 
 ```bash
-for i in $(seq 1 3000); do orion topic publish ref.wave n:float=$i; sleep 0.1; done
+i=0; while :; do i=$((i+1)); orion topic publish ref.wave n:float=$i --hold 200; done
 ```
 
-```bash
-orion topic watch ref.in
-```
+The last one needs its `--hold`: a program that ends as it publishes is gone before the
+gateway next reads, and its value with it.
 
 ### 4. Start Elastic and check each point
 
@@ -91,10 +92,10 @@ Record pass or fail and what was seen for each.
 | 2 | RTT | Its log says `RTT protocol connected on ADDRESS` once. There is no repeated `Failed to connect to RTT`. |
 | 3 | Topic tree | Adding a widget lists `/Ref/out/d`, `/Ref/out/s`, `/Ref/burst` and `/Ref/wave`. |
 | 4 | Values | A text display shows `/Ref/out/s` = `hello`, and a number display shows `/Ref/out/d` = 1.5. |
-| 5 | Steady stream | A graph of `/Ref/wave` climbs by about 10 a second with no flat steps longer than a second. |
+| 5 | Steady stream | A graph of `/Ref/wave` climbs by about 5 a second with no flat steps longer than a second. |
 | 6 | Fast field | A graph of `/Ref/burst` stays live. On the board, the `woken` counter in `orion nt4 show` goes up between two runs a few seconds apart. |
 | 7 | Close and reopen | Remove the `/Ref/wave` graph, wait 5 s, add it again: it climbs again from the current value. |
-| 8 | Write back | Bind a number entry to `/Ref/in/v` and enter 42: `orion topic watch ref.in` shows 42. `taken` in `orion nt4 show` goes up. |
+| 8 | Write back | Bind a number entry to `/Ref/in/v` and enter 42: `orion topic read ref.in` shows 42: what Elastic shows is only what it sent. `taken` in `orion nt4 show` goes up. |
 | 9 | Board restart | Restart the comm core (or the board): Elastic reconnects on its own, the values come back, and nothing needs touching in Elastic. |
 | 10 | Two windows | A second Elastic on another laptop connects too, and both show values. Both are named `Elastic`, which is fine. |
 

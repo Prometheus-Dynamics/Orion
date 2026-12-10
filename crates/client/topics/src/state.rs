@@ -56,6 +56,35 @@ pub(crate) struct PublisherState {
     pub(crate) withdrawn: bool,
     /// The `seq` of the withdrawal, until the comm core answers it.
     pub(crate) withdrawing: Option<u16>,
+    /// The program still has its [`crate::Publisher`], which names its place here.
+    pub(crate) held: bool,
+}
+
+impl PublisherState {
+    /// Publishes no more, and lets go of everything that was open for it: the ring and the
+    /// copy of it kept for a comm core that restarts, and the subscribers' doorbells.
+    pub(crate) fn end(&mut self) {
+        self.withdrawn = true;
+        self.open = false;
+        self.writer = None;
+        self.ring = None;
+        self.bells = Vec::new();
+        self.subscribers = 0;
+    }
+}
+
+/// Puts `value` in the first empty place, so that a program whose topics come and go for as
+/// long as it runs needs no more places than it had at once. Where it is.
+fn put<T>(places: &mut Vec<Option<T>>, value: T) -> usize {
+    let at = places
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or(places.len());
+    if at == places.len() {
+        places.push(None);
+    }
+    places[at] = Some(value);
+    at
 }
 
 /// What a subscription was made with, to make it again after a reconnect.
@@ -166,10 +195,11 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn add_publisher(&mut self, seq: u16, name: String, declaration: Vec<u8>) -> usize {
-        self.publishers.push(Some(PublisherState {
+        let publisher = PublisherState {
             name,
             withdrawn: false,
             withdrawing: None,
+            held: true,
             seq,
             handle: 0,
             open: false,
@@ -180,8 +210,27 @@ impl State {
             bells: Vec::new(),
             subscribers: 0,
             request: Vec::new(),
-        }));
-        self.publishers.len() - 1
+        };
+        put(&mut self.publishers, publisher)
+    }
+
+    /// The program dropped the publisher at `index`. Its topic stays as it is; one that is
+    /// withdrawn has no more use for its place.
+    pub(crate) fn let_go(&mut self, index: usize) {
+        if let Some(publisher) = self.publishers[index].as_mut() {
+            publisher.held = false;
+        }
+        self.forget_ended(index);
+    }
+
+    /// Empties the place of a publisher that is withdrawn, if nothing names it any more.
+    pub(crate) fn forget_ended(&mut self, index: usize) {
+        if self.publishers[index]
+            .as_ref()
+            .is_some_and(|publisher| publisher.withdrawn && !publisher.held)
+        {
+            self.publishers[index] = None;
+        }
     }
 
     pub(crate) fn drop_publisher(&mut self, index: usize) {
@@ -207,7 +256,7 @@ impl State {
     }
 
     pub(crate) fn add_subscriber(&mut self, seq: u16, asked: Asked) -> usize {
-        self.subscribers.push(Some(SubscriberState {
+        let subscriber = SubscriberState {
             seq,
             handle: None,
             asked,
@@ -219,8 +268,8 @@ impl State {
             mirror: None,
             backfill: None,
             place: Place::default(),
-        }));
-        self.subscribers.len() - 1
+        };
+        put(&mut self.subscribers, subscriber)
     }
 
     /// The publisher of `name` that has not been withdrawn, by index.
@@ -351,19 +400,15 @@ impl State {
     /// on the topic is done, as if withdrawn: kept, it would hold the doorbells, and the new
     /// one would publish waking nobody.
     fn replace_earlier(&mut self, at: usize, handle: u32) {
-        for (index, slot) in self.publishers.iter_mut().enumerate() {
-            if let Some(publisher) = slot
+        for index in 0..self.publishers.len() {
+            if let Some(publisher) = &mut self.publishers[index]
                 && index != at
                 && publisher.open
                 && !publisher.withdrawn
                 && publisher.handle == handle
             {
-                publisher.withdrawn = true;
-                publisher.open = false;
-                publisher.writer = None;
-                publisher.ring = None;
-                publisher.bells.clear();
-                publisher.subscribers = 0;
+                publisher.end();
+                self.forget_ended(index);
             }
         }
     }
