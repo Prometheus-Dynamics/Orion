@@ -1,0 +1,23 @@
+[package]
+name = "orion-nt4-reference"
+description = "The NT4 gateway in client form against WPILib's desktop ntcore as the server: a check run by hand, and the reference server other tests reuse."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "nt4-reference-check"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+orion = { path = "../../client/orion" }
+orion-comm-app = { path = "../../comm/comm-app" }
+orion-config = { path = "../../core/config" }
+orion-scratch = { path = "../scratch" }
+tokio = { workspace = true, features = ["rt", "time", "macros", "sync", "net"] }
+
+[lints]
+workspace = true

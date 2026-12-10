@@ -124,6 +124,17 @@ pub struct FarClock {
     pub rtt_us: i64,
 }
 
+/// How the accepted topics are subscribed to: sent within 5 ms of being set. Without a
+/// `periodic` a server sends them every 100 ms (NT4's default), so a robot writing every 20 ms
+/// would reach the board one value in five, up to 100 ms late. 5 ms is the shortest a common
+/// server sends at.
+fn accepting() -> SubscribeOptions {
+    SubscribeOptions {
+        periodic: Some(0.005),
+        ..SubscribeOptions::default()
+    }
+}
+
 /// This board's sample clock, in microseconds.
 fn sample_clock_us() -> i64 {
     (shm_ring::SampleTime::now().as_nanos() / 1_000) as i64
@@ -243,7 +254,7 @@ fn spawn_live(
     } else {
         Some(
             handle
-                .subscribe(&names, SubscribeOptions::default())
+                .subscribe(&names, accepting())
                 .map_err(std::io::Error::other)?,
         )
     };
@@ -448,7 +459,7 @@ impl ClientGateway {
             } else {
                 Some(
                     far.handle
-                        .subscribe(&names, SubscribeOptions::default())
+                        .subscribe(&names, accepting())
                         .map_err(std::io::Error::other)?,
                 )
             };

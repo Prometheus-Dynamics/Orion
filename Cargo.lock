@@ -1910,6 +1910,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-nt4-reference"
+version = "1.0.1-dev"
+dependencies = [
+ "orion",
+ "orion-comm-app",
+ "orion-config",
+ "orion-scratch",
+ "tokio",
+]
+
+[[package]]
 name = "orion-outbound"
 version = "1.0.1-dev"
 dependencies = [

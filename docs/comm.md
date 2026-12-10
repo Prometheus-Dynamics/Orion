@@ -475,6 +475,15 @@ times on, with no date anywhere.
   its NT4 time read on this board's sample clock. A time ahead of now or over a minute before it
   (a writer that does not stamp, or counts its own), or any time while the client form does not
   know the server's clock yet, is taken as when the value was taken.
+- **The client form asks for what it accepts within 5 ms:** it subscribes with a `periodic` of
+  5 ms. With none, a server sends a subscription's values every 100 ms (NT4's default), so a
+  value set there reached the board up to 100 ms later; against the desktop ntcore of the robot
+  library, set to read on the board went from p50 93 ms to 4 to 10 ms.
+- **A check against the robot library's own server:** `crates/testing/nt4-reference` builds
+  ntcore (pinned by sha256) into a small NT4 server driven by lines on stdin, and
+  `nt4-reference-check` runs the client form against it: the four types the robot library
+  uses both ways, `*` at 120 a second stamped on the server's clock, the server restarting, and
+  a fragment set and withdrawn. It is run by hand; the gate does not fetch ntcore.
 - **The offset is said in `orion.time`:** `nt4_offset_us`, the server's clock less this board's
   sample clock (`CLOCK_MONOTONIC`), and `nt4_rtt_us`, the round trip it was measured with. A
   program adds `nt4_offset_us` to a sample time here, in microseconds, and has the time on the
