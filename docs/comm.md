@@ -1140,9 +1140,10 @@ an error at start.
 clock, so it is safe next to another daemon. `discipline` also adjusts the clock; it needs
 `CAP_SYS_TIME`, and only reports while `systemd-timesyncd` runs.
 
-**Rules.** Offsets up to 0.4 s are slewed through the kernel, which also marks the clock
-synchronized. A larger offset is stepped, but only once two samples agree within 0.1 s. After the
-first synchronization the clock is never stepped backwards. After it, a step forward of over an
+**Rules.** The first correction after start is a step, whatever its size: nothing has read a
+right time here yet. After it, offsets up to 0.4 s are slewed, the wall clock moved by at most a
+millisecond each second. An offset over 0.4 s, the first or a later one, is stepped, but only
+once two samples agree within 0.1 s. After the first synchronization the clock is never stepped backwards. After it, a step forward of over an
 hour also needs more than one source's word: a second, different source that agrees within
 0.1 s, or an operator's clock. The source that said it is left out of the next round so that
 another is heard; if none agrees, nothing is stepped, and `orion.time`'s `error` says which
@@ -1150,6 +1151,13 @@ source says the clock is over an hour behind and that no other agrees. The first
 start needs no second source: the board was off. Answers that took over 1 s are not
 used. Polling starts at 2 s, then runs from `time.poll_min_ms` (64 s) doubling to
 `time.poll_max_ms` (1024 s) while the offset stays under 50 ms.
+
+**Sample times are not touched.** They are on `CLOCK_MONOTONIC`, and a correction, step or slew,
+moves only the wall clock: samples taken across one keep their spacing, and their order. The
+kernel's own slew (`adjtime`, the PLL that most NTP daemons use) is not used, because it changes
+the rate both clocks run at: a third of a second slewed that way ran the sample clock half a
+percent off for minutes. What turns a sample time into a wall time does change, and the topic
+says when (`wall_jumps`, below).
 
 **At start**, two floors: the last synchronized time, saved in the state directory, and the
 hardware clock (`time.rtc`, `/sys/class/rtc/rtc0/since_epoch`; `off` for none). A clock behind
@@ -1217,7 +1225,11 @@ operator that proved its key. When the operator's session ends, the next source 
 **State** is the topic `orion.time`, published when it changes: `mode`, `synced`, `source`,
 `offset_ms`, `delay_ms`, `stratum`, `last_action`, `error`, and `monotonic_to_wall_ns`: added to
 a sample time on this board, which is on `CLOCK_MONOTONIC`, it gives the wall time. It is
-published again when it has moved by more than a millisecond. `nt4_offset_us` and `nt4_rtt_us`
+published again when it has moved by more than a millisecond. `wall_jumps` counts the times the
+sync has moved the wall clock at once since the comm core started (a slew is not one, nor is a
+clock set by another program); the last was by `wall_jump_ns`, at the sample time
+`wall_jumped_at_ns`. A sample whose time is before that was taken before the jump, and the wall
+clock then said `wall_jump_ns` less than `monotonic_to_wall_ns` gives for it. `nt4_offset_us` and `nt4_rtt_us`
 are the NT4 server's clock, while the NT4 gateway is joined to one ("As a client of a server
 somewhere else"). `TimeRequest` says which clock to
 answer with: the wall clock for time sync, the monotonic one for a topic link. `time.synced_file`

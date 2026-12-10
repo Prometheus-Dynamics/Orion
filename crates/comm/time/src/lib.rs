@@ -13,7 +13,8 @@
 //! - **State is a topic**, `orion.time`: `mode`, `synced`, `source`, `offset_ms`, `delay_ms`,
 //!   `stratum`, `last_action`, `error`, and `monotonic_to_wall_ns`, which added to a sample
 //!   time here gives its wall time. Published when it changes; the last by more than a
-//!   millisecond. And, while the NT4 gateway is joined to a server, `nt4_offset_us` and
+//!   millisecond. `wall_jumps` counts the times the sync moved the wall clock at once; the last
+//!   was by `wall_jump_ns`, at the sample time `wall_jumped_at_ns`. And, while the NT4 gateway is joined to a server, `nt4_offset_us` and
 //!   `nt4_rtt_us`: that server's clock less this board's sample clock.
 //!
 //! The rules for what to do with an offset are in `discipline`; `docs/comm.md` has the whole
@@ -46,8 +47,9 @@ use tracing::{info, warn};
 pub use config::{GATEWAY_SOURCE, NT4_SOURCE, TimeConfig, TimeMode};
 pub use discipline::{Clock, KernelClock};
 pub use operator::{CLOCK_SET, OPERATOR_SOURCE};
-pub use sync::TimeStatus;
+pub use sync::{Jump, TimeStatus};
 
+use discipline::NUDGE_EVERY;
 use operator::{OperatorTime, TimeService};
 use sync::{SAVED_TIME_FILE, ServedState, Syncer, best_sample, remove_synced_file};
 
@@ -74,7 +76,7 @@ fn monotonic_to_wall_ns() -> i64 {
     wall.saturating_sub(SampleTime::now().as_nanos() as i64)
 }
 
-const FIELDS: [(&str, FieldType, &str); 11] = [
+const FIELDS: [(&str, FieldType, &str); 14] = [
     ("mode", FieldType::Text, ""),
     ("synced", FieldType::Bool, ""),
     ("source", FieldType::Text, ""),
@@ -86,6 +88,9 @@ const FIELDS: [(&str, FieldType, &str); 11] = [
     ("monotonic_to_wall_ns", FieldType::Int, "ns"),
     ("nt4_offset_us", FieldType::Int, "us"),
     ("nt4_rtt_us", FieldType::Int, "us"),
+    ("wall_jumps", FieldType::Int, ""),
+    ("wall_jump_ns", FieldType::Int, "ns"),
+    ("wall_jumped_at_ns", FieldType::Int, "ns"),
 ];
 
 /// `text`, cut to what a field holds, on a character boundary.
@@ -131,8 +136,13 @@ impl StatusTopic {
             Some((offset, rtt)) => (offset, rtt),
             None => (&[], &[]),
         };
+        let jumps = i64::from(status.jumps).to_le_bytes();
+        let jump = status
+            .jump
+            .map(|jump| (jump.by_ns.to_le_bytes(), jump.at_ns.to_le_bytes()));
+        let jump_same = same(|a, b| a.jumps == b.jumps);
         // An error that went away is published as empty text.
-        let fields: [(bool, Option<&[u8]>); 11] = [
+        let fields: [(bool, Option<&[u8]>); 14] = [
             (same(|a, b| a.mode == b.mode), Some(cut(status.mode))),
             (same(|a, b| a.synced == b.synced), Some(&synced)),
             (
@@ -162,6 +172,15 @@ impl StatusTopic {
             (clocks_same, Some(&clocks)),
             (nt4_same, Some(nt4_offset)),
             (nt4_same, Some(nt4_rtt)),
+            (jump_same, Some(&jumps)),
+            (
+                jump_same,
+                jump.as_ref().map(|(by, _)| <[u8; 8]>::as_slice(by)),
+            ),
+            (
+                jump_same,
+                jump.as_ref().map(|(_, at)| <[u8; 8]>::as_slice(at)),
+            ),
         ];
         let changed: Vec<(FieldId, &[u8])> = fields
             .iter()
@@ -433,15 +452,21 @@ impl TimeSync {
                     .await;
                     syncer.apply(result);
                     operator.set_poll(syncer.poll);
-                    // The NT4 gateway's word is kept where everyone reads it.
-                    syncer.status.nt4 = shared.borrow().nt4;
-                    if let Some(topic) = &mut *shared_topic.borrow_mut() {
-                        topic.publish(&syncer.status);
-                    }
-                    shared.borrow_mut().clone_from(&syncer.status);
-                    tokio::select! {
-                        () = tokio::time::sleep(syncer.poll) => {}
-                        () = operator.offered.notified(), if operator_first => {}
+                    let next = tokio::time::Instant::now() + syncer.poll;
+                    loop {
+                        // The NT4 gateway's word is kept where everyone reads it.
+                        syncer.status.nt4 = shared.borrow().nt4;
+                        if let Some(topic) = &mut *shared_topic.borrow_mut() {
+                            topic.publish(&syncer.status);
+                        }
+                        shared.borrow_mut().clone_from(&syncer.status);
+                        tokio::select! {
+                            () = tokio::time::sleep_until(next) => break,
+                            () = operator.offered.notified(), if operator_first => break,
+                            () = tokio::time::sleep(NUDGE_EVERY), if syncer.slewing() => {
+                                syncer.nudge();
+                            }
+                        }
                     }
                 }
             }));

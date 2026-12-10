@@ -2,7 +2,9 @@
 //! own.
 //!
 //! The rules follow `systemd-timesyncd`:
-//! - small offsets are slewed;
+//! - the first correction after start is a step, whatever its size: nothing has read a right
+//!   time here yet, so nothing is spared by going slowly;
+//! - after it, small offsets are slewed: moved by at most [`NUDGE_NS`] at a time;
 //! - a large offset (over [`STEP_THRESHOLD_NS`]) is stepped, but only after two samples agree, so
 //!   one bad answer cannot move the clock;
 //! - after the first synchronization, the clock is never stepped backwards: a large negative
@@ -10,11 +12,19 @@
 //! - after the first synchronization, a step forward of over an hour needs more than one
 //!   source's word: two different sources that agree, or an operator's clock. The first step
 //!   after start is free of this: the board was off, for nobody knows how long.
+//!
+//! Step or slew, only the wall clock moves. Sample times are on the monotonic clock, which a
+//! correction neither jumps nor runs faster or slower. The kernel's own slew does: it changes
+//! the rate of both, by up to half a percent, and every time measured while it lasts is off.
 
 use orion_measure::clock;
 
-/// Offsets above this are stepped instead of slewed (timesyncd's 0.4 s).
+/// Once synchronized, offsets above this are stepped instead of slewed (timesyncd's 0.4 s).
 pub(crate) const STEP_THRESHOLD_NS: i64 = 400_000_000;
+/// The furthest a slew moves the wall clock at once, every [`NUDGE_EVERY`]: a millisecond a
+/// second, so the most that is slewed takes under seven minutes.
+pub(crate) const NUDGE_NS: i64 = 1_000_000;
+pub(crate) const NUDGE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Two large offsets agree when they differ by at most this.
 const AGREE_NS: i64 = 100_000_000;
 /// A later step forward beyond this needs a second source, or an operator.
@@ -130,8 +140,12 @@ impl Discipline {
         }
         if offset_ns.unsigned_abs() <= STEP_THRESHOLD_NS.unsigned_abs() {
             self.pending = None;
-            self.synced = true;
-            return Action::Slew(offset_ns);
+            let first = !std::mem::replace(&mut self.synced, true);
+            return if first && offset_ns.unsigned_abs() > NUDGE_NS.unsigned_abs() {
+                Action::Step(offset_ns)
+            } else {
+                Action::Slew(offset_ns)
+            };
         }
         if self.synced && offset_ns < 0 {
             self.pending = None;
@@ -154,21 +168,22 @@ impl Discipline {
     }
 }
 
-/// Clock changes, behind a trait so the loop is tested without root.
+/// Changes to the wall clock, behind a trait so the loop is tested without root. None touches
+/// the monotonic clock, nor the rate it runs at.
 pub trait Clock {
-    /// Moves the wall clock by `offset_ns` at once.
+    /// Moves the wall clock by `offset_ns` at once, however far, and marks it synchronized.
     ///
     /// # Errors
     ///
     /// The kernel's: most often no permission.
     fn step(&self, offset_ns: i64) -> std::io::Result<()>;
-    /// Hands `offset_ns` to the kernel's clock discipline to slew away, and marks the clock
-    /// synchronized with `max_error_ns` as its error bound.
+    /// Moves the wall clock by `offset_ns`, one small move of a slew, and marks it synchronized
+    /// with `max_error_ns` as its error bound.
     ///
     /// # Errors
     ///
     /// The kernel's: most often no permission.
-    fn slew(&self, offset_ns: i64, max_error_ns: i64) -> std::io::Result<()>;
+    fn nudge(&self, offset_ns: i64, max_error_ns: i64) -> std::io::Result<()>;
     /// Marks the clock unsynchronized, leaving its time alone: nothing vouches for it now.
     ///
     /// # Errors
@@ -177,17 +192,17 @@ pub trait Clock {
     fn unsync(&self) -> std::io::Result<()>;
 }
 
-/// The kernel clock: `clock_settime` and `adjtimex`, which need `CAP_SYS_TIME`.
+/// The kernel clock: `adjtimex`, which needs `CAP_SYS_TIME` to change it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KernelClock;
 
 impl Clock for KernelClock {
     fn step(&self, offset_ns: i64) -> std::io::Result<()> {
-        clock::step(offset_ns)
+        clock::correct(offset_ns, 0)
     }
 
-    fn slew(&self, offset_ns: i64, max_error_ns: i64) -> std::io::Result<()> {
-        clock::slew(offset_ns, max_error_ns)
+    fn nudge(&self, offset_ns: i64, max_error_ns: i64) -> std::io::Result<()> {
+        clock::correct(offset_ns, max_error_ns)
     }
 
     fn unsync(&self) -> std::io::Result<()> {
@@ -256,9 +271,14 @@ mod tests {
     #[test]
     fn after_the_first_sync_the_clock_never_steps_backwards() {
         let mut discipline = Discipline::default();
+        // The first may go back, and at once: nothing has read a right time yet.
         assert_eq!(
-            discipline.on_sample(S / 10, S / 100, "a", false),
-            Action::Slew(S / 10)
+            discipline.on_sample(-S / 10, S / 100, "a", false),
+            Action::Step(-S / 10)
+        );
+        assert_eq!(
+            discipline.on_sample(-S / 10, S / 100, "a", false),
+            Action::Slew(-S / 10)
         );
         assert_eq!(
             discipline.on_sample(-5 * S, S / 100, "a", false),

@@ -11,7 +11,7 @@ use orion_server::Comm;
 use tracing::{debug, info, warn};
 
 use crate::config::{GATEWAY_SOURCE, NT4_SOURCE, PEER_SCHEME, TCP_SCHEME, TimeConfig, TimeMode};
-use crate::discipline::{Action, Clock, Discipline, EARLIEST_PLAUSIBLE_MS, implausible};
+use crate::discipline::{Action, Clock, Discipline, EARLIEST_PLAUSIBLE_MS, NUDGE_NS, implausible};
 use crate::operator::{OPERATOR_SOURCE, OperatorTime};
 use crate::sntp::{self, ServedClock};
 
@@ -46,6 +46,19 @@ pub struct TimeStatus {
     /// The NT4 server's clock less this board's sample clock, and the round trip it was
     /// measured with, in microseconds, while the NT4 gateway is joined to a server.
     pub nt4: Option<(i64, i64)>,
+    /// How many times the sync has moved the wall clock at once since it started.
+    pub jumps: u32,
+    /// The last of them.
+    pub jump: Option<Jump>,
+}
+
+/// The wall clock was moved at once. Sample times are not: they are on the monotonic clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Jump {
+    /// How far, in nanoseconds.
+    pub by_ns: i64,
+    /// When, on the sample clock: every sample whose time is before this was taken before it.
+    pub at_ns: u64,
 }
 
 /// The served clock as one byte: 0 unsynchronized, 1 to 15 synchronized at that stratum.
@@ -214,6 +227,10 @@ pub(crate) struct Syncer {
     synced_file_up: bool,
     /// Polls in a row with no answer.
     failures: u32,
+    /// What is left of the offset being slewed.
+    left_ns: i64,
+    /// How far off the clock may be once it is.
+    error_ns: i64,
 }
 
 impl Syncer {
@@ -246,6 +263,8 @@ impl Syncer {
             but: None,
             synced_file_up: false,
             failures: 0,
+            left_ns: 0,
+            error_ns: 0,
         }
     }
 
@@ -277,7 +296,7 @@ impl Syncer {
             && floor_ms > now_ms
         {
             let ahead_ns = (floor_ms - now_ms).saturating_mul(1_000_000);
-            match self.clock.step(ahead_ns) {
+            match self.step(ahead_ns) {
                 Ok(()) => {
                     info!(
                         ahead_ms = floor_ms - now_ms,
@@ -294,6 +313,48 @@ impl Syncer {
         }
     }
 
+    /// Moves the wall clock by `offset_ns` at once, and notes it.
+    fn step(&mut self, offset_ns: i64) -> std::io::Result<()> {
+        self.left_ns = 0;
+        self.clock.step(offset_ns)?;
+        self.status.jumps += 1;
+        self.status.jump = Some(Jump {
+            by_ns: offset_ns,
+            at_ns: shm_ring::SampleTime::now().as_nanos(),
+        });
+        Ok(())
+    }
+
+    /// A slew is under way: [`Syncer::nudge`] is due.
+    pub(crate) const fn slewing(&self) -> bool {
+        self.left_ns != 0
+    }
+
+    /// One move of the slew, saying so if the clock could not be moved.
+    pub(crate) fn nudge(&mut self) {
+        if let Err(error) = self.move_on() {
+            self.could_not(&error);
+        }
+    }
+
+    /// Moves the wall clock by what is left to slew, or as much of it as is moved at once.
+    fn move_on(&mut self) -> std::io::Result<()> {
+        let by_ns = self.left_ns.clamp(-NUDGE_NS, NUDGE_NS);
+        let left_ns = self.left_ns - by_ns;
+        // One that fails ends the slew; the next sample begins another.
+        self.left_ns = 0;
+        let error_ns = i64::try_from(left_ns.unsigned_abs()).unwrap_or(i64::MAX);
+        self.clock
+            .nudge(by_ns, self.error_ns.saturating_add(error_ns))?;
+        self.left_ns = left_ns;
+        Ok(())
+    }
+
+    fn could_not(&mut self, error: &std::io::Error) {
+        self.status.error = Some(format!("adjusting the clock: {error}"));
+        self.status.last_action = "failed";
+    }
+
     /// Once synchronized, [`LOST_AFTER`] polls in a row with no answer: the clock is no longer
     /// said to be synchronized, here, to the kernel, or to those it serves. The rules for a
     /// synchronized clock stay: it is still not stepped backwards.
@@ -302,6 +363,8 @@ impl Syncer {
             polls = self.failures,
             "the time sources stopped answering: the clock is no longer synchronized"
         );
+        // A move of the clock would mark it synchronized.
+        self.left_ns = 0;
         self.status.synced = false;
         self.status.last_action = "lost its sources";
         self.set_synced_file(false);
@@ -359,11 +422,13 @@ impl Syncer {
         }
         let applied = if self.disciplining {
             match action {
-                Action::Step(offset) => self.clock.step(offset).map(|()| "stepped"),
-                Action::Slew(offset) => self
-                    .clock
-                    .slew(offset, sample.delay_ns / 2)
-                    .map(|()| "slewed"),
+                Action::Step(offset) => self.step(offset).map(|()| "stepped"),
+                Action::Slew(offset) => {
+                    // In place of what was left of the slew before: this is measured anew.
+                    self.left_ns = offset;
+                    self.error_ns = sample.delay_ns / 2;
+                    self.move_on().map(|()| "slewed")
+                }
                 Action::Wait => Ok("waiting for a second sample"),
                 Action::Second => Ok("waiting for a second source"),
                 Action::Refuse(_) => Ok("refused a backward step"),
@@ -384,8 +449,7 @@ impl Syncer {
             Ok(what) => self.status.last_action = what,
             Err(error) => {
                 warn!(%error, ?action, "could not adjust the clock");
-                self.status.error = Some(format!("adjusting the clock: {error}"));
-                self.status.last_action = "failed";
+                self.could_not(&error);
             }
         }
         if stepped {

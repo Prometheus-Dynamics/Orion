@@ -31,7 +31,7 @@ const TRUSTED: KeyId = KeyId([7; 32]);
 #[derive(Default)]
 struct FakeClock {
     steps: RefCell<Vec<i64>>,
-    slews: RefCell<Vec<i64>>,
+    nudges: RefCell<Vec<i64>>,
     unsyncs: std::cell::Cell<usize>,
 }
 
@@ -41,8 +41,8 @@ impl Clock for FakeClock {
         Ok(())
     }
 
-    fn slew(&self, offset_ns: i64, _max_error_ns: i64) -> std::io::Result<()> {
-        self.slews.borrow_mut().push(offset_ns);
+    fn nudge(&self, offset_ns: i64, _max_error_ns: i64) -> std::io::Result<()> {
+        self.nudges.borrow_mut().push(offset_ns);
         Ok(())
     }
 
@@ -239,11 +239,15 @@ fn a_board_takes_a_peers_clock_and_says_so_in_a_topic() {
         while !follower.sync.status().synced {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // Both clocks are this machine's, so there was nothing to step.
-        assert!(follower.clock.steps.borrow().is_empty());
-        assert_eq!(follower.clock.slews.borrow().len(), 1);
+        // Both clocks are this machine's, so there was as good as nothing to correct: one move,
+        // a step if the answer was over a millisecond on its way, on a loaded machine.
         let status = follower.sync.status();
-        assert_eq!((status.mode, status.last_action), ("discipline", "slewed"));
+        let action = match follower.clock.steps.borrow()[..] {
+            [] => "slewed",
+            [_] => "stepped",
+            _ => panic!("{status:?}"),
+        };
+        assert_eq!((status.mode, status.last_action), ("discipline", action));
         assert_eq!(
             (status.source.as_deref(), status.stratum),
             (Some(peer.as_str()), Some(10))
@@ -260,7 +264,7 @@ fn a_board_takes_a_peers_clock_and_says_so_in_a_topic() {
             "{offset_ms} {delay_ms}"
         );
         assert_eq!(number(&mut state, 5).map(i64::from_le_bytes), Some(10));
-        assert_eq!(text(&mut state, 6).as_deref(), Some("slewed"));
+        assert_eq!(text(&mut state, 6).as_deref(), Some(action));
         assert_eq!(text(&mut state, 7).as_deref(), Some(""));
 
         // The TCP way in answers the same question.
@@ -269,9 +273,10 @@ fn a_board_takes_a_peers_clock_and_says_so_in_a_topic() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let status = tcp_only.sync.status();
-        assert_eq!((status.last_action, status.synced), ("would slew", false));
+        assert!(status.last_action.starts_with("would"), "{status:?}");
+        assert!(!status.synced);
         assert!(
-            tcp_only.clock.slews.borrow().is_empty(),
+            tcp_only.clock.nudges.borrow().is_empty(),
             "report mode never touches the clock"
         );
 
@@ -400,6 +405,54 @@ fn an_operator_with_the_grant_gives_the_board_its_clock() {
                 .contains("operator")
         );
         assert_eq!(board.clock.steps.borrow().len(), 1);
+    });
+}
+
+/// A reader can tell the sample times from before a jump of the wall clock from those after.
+#[test]
+fn the_topic_says_when_the_wall_clock_jumped_and_by_how_much() {
+    run(true, async {
+        let board = board(config(TimeMode::Discipline, &["operator"]));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut reader =
+            common::Client::open(Wire::Mem(board.connector.connect(USER)), "dashboard").await;
+        let seq = reader.subscribe(TIME_TOPIC, None, &[]).await;
+        let (_, mut state, _) = reader.opened(seq).await;
+        let jumps = |state: &mut Reader| number(state, 11).map(i64::from_le_bytes);
+        assert_eq!(jumps(&mut state), Some(0));
+        assert_eq!(number::<8>(&mut state, 12), None);
+
+        let mut operator = Client::open(
+            board
+                .connector
+                .connect_without_descriptors(Principal::Operator(TRUSTED)),
+        )
+        .await;
+        operator.send(&TimeOffer { stratum: 3 }).await;
+        assert_eq!(operator.next().await, kind::TIME_TURN);
+        let before = SampleTime::now().as_nanos() as i64;
+        operator.answer(-322 * S / 1000).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let after = SampleTime::now().as_nanos() as i64;
+        assert_eq!(jumps(&mut state), Some(1));
+        let by = i64::from_le_bytes(number(&mut state, 12).expect("how far"));
+        assert!((by + 322 * S / 1000).abs() < S / 10, "{by}");
+        let at = i64::from_le_bytes(number(&mut state, 13).expect("when"));
+        assert!((before..=after).contains(&at), "{before} {at} {after}");
+
+        // A later correction is gradual, over the seconds that follow, and is no jump. Offered
+        // again, the time is asked for at once.
+        operator.send(&TimeOffer { stratum: 3 }).await;
+        assert_eq!(operator.next().await, kind::TIME_TURN);
+        operator.answer(50 * S / 1000).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(board.clock.nudges.borrow().len() <= 2);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let nudges = board.clock.nudges.borrow().clone();
+        assert!((20..=22).contains(&nudges.len()), "{nudges:?}");
+        assert!(nudges.iter().all(|by| by.abs() <= S / 1000), "{nudges:?}");
+        assert_eq!(board.clock.steps.borrow().len(), 1);
+        assert_eq!(jumps(&mut state), Some(1));
     });
 }
 

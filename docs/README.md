@@ -36,3 +36,4 @@
   forms" has Windows, macOS and the local server a desktop app runs.
 - [prs/](prs/): what each PR built, what proved it, and where it differs from its brief.
 - [release.md](release.md): what a release passes beyond the gate.
+- [measured.md](measured.md): figures worth quoting, each with how it was measured.

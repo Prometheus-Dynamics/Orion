@@ -16,12 +16,13 @@ use crate::sntp::{self, ServedClock};
 use crate::sync::{FIRST_POLL, LOST_AFTER, SAVED_TIME_FILE, ServedState, Syncer, best_sample};
 
 const S: i64 = 1_000_000_000;
+const MS: i64 = 1_000_000;
 
 /// Records what the sync asks of the clock instead of changing it.
 #[derive(Default)]
 pub(crate) struct FakeClock {
     pub(crate) steps: RefCell<Vec<i64>>,
-    pub(crate) slews: RefCell<Vec<i64>>,
+    pub(crate) nudges: RefCell<Vec<i64>>,
     pub(crate) unsyncs: std::cell::Cell<usize>,
 }
 
@@ -31,8 +32,8 @@ impl Clock for FakeClock {
         Ok(())
     }
 
-    fn slew(&self, offset_ns: i64, _max_error_ns: i64) -> std::io::Result<()> {
-        self.slews.borrow_mut().push(offset_ns);
+    fn nudge(&self, offset_ns: i64, _max_error_ns: i64) -> std::io::Result<()> {
+        self.nudges.borrow_mut().push(offset_ns);
         Ok(())
     }
 
@@ -151,7 +152,7 @@ fn report_mode_measures_and_never_touches_the_clock() {
         }
         assert_eq!(syncer.status.last_action, "would step");
         assert!(!syncer.status.synced);
-        assert!(clock.steps.borrow().is_empty() && clock.slews.borrow().is_empty());
+        assert!(clock.steps.borrow().is_empty() && clock.nudges.borrow().is_empty());
         let offset = syncer.status.offset_ns.expect("offset");
         assert!((offset - 3 * S).abs() < S / 10, "{offset}");
     });
@@ -303,9 +304,88 @@ fn the_synced_file_follows_the_sync_state() {
     assert!(!flag.exists(), "not synced yet");
     syncer.apply(Ok(("a".to_owned(), sample(1_000_000))));
     assert!(flag.exists(), "synced");
-    assert_eq!(*clock.slews.borrow(), [1_000_000]);
+    assert_eq!(*clock.nudges.borrow(), [1_000_000]);
     syncer.set_synced_file(false);
     assert!(!flag.exists(), "sync lost");
+}
+
+#[test]
+fn the_first_correction_is_a_jump_and_a_later_one_is_gradual() {
+    let clock = Rc::new(FakeClock::default());
+    let mut syncer = syncer(
+        config(TimeMode::Discipline, Vec::new()),
+        &clock,
+        None,
+        false,
+    );
+    let say = |syncer: &mut Syncer, offset_ns| {
+        let sample = sntp::Sample {
+            offset_ns,
+            delay_ns: 1_000_000,
+            stratum: 2,
+        };
+        syncer.apply(Ok(("a".to_owned(), sample)));
+    };
+    // A third of a second ahead, at once: it is the first this board hears of the time.
+    let before = shm_ring::SampleTime::now().as_nanos();
+    say(&mut syncer, -322 * MS);
+    let after = shm_ring::SampleTime::now().as_nanos();
+    assert_eq!(*clock.steps.borrow(), [-322 * MS]);
+    assert!(clock.nudges.borrow().is_empty() && !syncer.slewing());
+    assert_eq!(syncer.status.last_action, "stepped");
+    assert!(syncer.status.synced);
+    let jump = syncer.status.jump.expect("a jump");
+    assert_eq!((syncer.status.jumps, jump.by_ns), (1, -322 * MS));
+    assert!((before..=after).contains(&jump.at_ns), "{jump:?}");
+
+    // Later, a tenth of a second out: a little at a time, and all of it.
+    say(&mut syncer, 100 * MS + 7);
+    assert_eq!(syncer.status.last_action, "slewed");
+    while syncer.slewing() {
+        syncer.nudge();
+    }
+    let nudges = clock.nudges.borrow().clone();
+    assert_eq!(nudges.iter().sum::<i64>(), 100 * MS + 7);
+    assert_eq!(nudges.len(), 101);
+    assert!(nudges.iter().all(|by| (0..=MS).contains(by)), "{nudges:?}");
+    assert_eq!((clock.steps.borrow().len(), syncer.status.jumps), (1, 1));
+
+    // Measured again while it lasts, what is left is what was measured last.
+    clock.nudges.borrow_mut().clear();
+    say(&mut syncer, -50 * MS);
+    syncer.nudge();
+    say(&mut syncer, -3 * MS);
+    while syncer.slewing() {
+        syncer.nudge();
+    }
+    assert_eq!(*clock.nudges.borrow(), [-MS; 5]);
+
+    // A clock that has lost its sources is not moved, which would call it synchronized.
+    say(&mut syncer, 50 * MS);
+    for _ in 0..LOST_AFTER {
+        syncer.apply(Err("no server answered".to_owned()));
+    }
+    assert!(!syncer.slewing());
+}
+
+#[test]
+fn a_clock_that_starts_right_does_not_jump() {
+    let clock = Rc::new(FakeClock::default());
+    let mut syncer = syncer(
+        config(TimeMode::Discipline, Vec::new()),
+        &clock,
+        None,
+        false,
+    );
+    let sample = sntp::Sample {
+        offset_ns: MS / 2,
+        delay_ns: 1_000_000,
+        stratum: 2,
+    };
+    syncer.apply(Ok(("a".to_owned(), sample)));
+    assert_eq!(*clock.nudges.borrow(), [MS / 2]);
+    assert!(clock.steps.borrow().is_empty());
+    assert_eq!((syncer.status.jumps, syncer.status.jump), (0, None));
 }
 
 #[test]
@@ -401,7 +481,7 @@ fn the_kernel_hears_unsynchronized_at_start_and_when_the_sources_go_quiet() {
     assert_eq!(clock.unsyncs.get(), 2);
     syncer.apply(Ok(("a".to_owned(), sample)));
     assert!(syncer.status.synced);
-    assert_eq!(clock.slews.borrow().len(), 2);
+    assert_eq!(clock.nudges.borrow().len(), 2);
 }
 
 #[test]
@@ -601,7 +681,7 @@ fn boards_with_no_time_do_not_take_each_others_and_call_it_synced() {
             poll(&mut other).await;
         }
         assert!(!other.status.synced);
-        assert!(clock.steps.borrow().is_empty() && clock.slews.borrow().is_empty());
+        assert!(clock.steps.borrow().is_empty() && clock.nudges.borrow().is_empty());
         let said = other.status.error.clone().unwrap_or_default();
         assert!(said.contains("not synchronized"), "{said}");
     });
