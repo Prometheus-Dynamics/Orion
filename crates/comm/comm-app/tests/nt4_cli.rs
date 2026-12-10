@@ -59,6 +59,8 @@ fn cli_nt4_show_set_off_and_reset_round_trip() {
         "15",
         "--publish",
         "tank.level:litres=double@/Tank/level",
+        "--publish",
+        "*cam.result:v=double@/Cam/v",
         "--accept",
         "machine.state:enabled=boolean@/Machine/enabled",
     ]);
@@ -67,10 +69,16 @@ fn cli_nt4_show_set_off_and_reset_round_trip() {
     assert!(out.contains("server      127.0.0.1:5810"), "{out}");
     assert!(out.contains("name        cli-coproc"), "{out}");
     assert!(out.contains("source      live"), "{out}");
+    // Each rule says when it goes: the newest at the period, or each sample as published.
     assert!(
-        out.contains("publish     tank.level:litres=double@/Tank/level"),
+        out.contains("publish     tank.level:litres=double@/Tank/level   (newest, every 15 ms)"),
         "{out}"
     );
+    assert!(
+        out.contains("publish     *cam.result:v=double@/Cam/v   (each sample, as published)"),
+        "{out}"
+    );
+    assert!(out.contains(" woken=0"), "{out}");
     assert!(
         out.contains("accept      machine.state:enabled=boolean@/Machine/enabled"),
         "{out}"

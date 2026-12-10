@@ -291,6 +291,7 @@ impl Handler for State {
                 skipped: answer.skipped,
                 missed: answer.missed,
                 fragments: fragment::infos(&answer.fragments),
+                woken: answer.woken,
             };
             self.nt4 = Some((answer.request_seq, now));
         } else if frame.kind() == kind::PEER_STATES {
@@ -552,6 +553,9 @@ pub struct Nt4ConfigNow {
     pub missed: u64,
     /// The mapping fragments programs on the board hold, beside `publish` and `accept`.
     pub fragments: Vec<Nt4FragmentInfo>,
+    /// Turns of the fields marked `*` because one had a sample, between periods (0 from a
+    /// board that sends them at the period).
+    pub woken: u64,
 }
 
 #[path = "nt4_fragment.rs"]

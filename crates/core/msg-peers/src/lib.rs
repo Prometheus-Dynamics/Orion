@@ -420,13 +420,17 @@ body! {
         pub refused: u64,
         ;
         /// Samples of fields marked `*` not sent because the field went over its bound (the
-        /// newest of each period still was).
+        /// newest still went, once the bound allowed it).
         pub skipped: u64,
         /// Samples of fields marked `*` written over in their ring before they were read.
         pub missed: u64,
         /// The mapping fragments held by programs on the board, beside the board's own
         /// mapping (`publish`, `accept`).
         pub fragments: List<'a, Nt4FragmentStatus<'a>>,
+        /// Turns of the fields marked `*` because one had a sample, between periods: a field
+        /// marked `*` goes when it is published, the rest every `period_ms` (0 from a board
+        /// that sends them at the period).
+        pub woken: u64,
     }
 }
 

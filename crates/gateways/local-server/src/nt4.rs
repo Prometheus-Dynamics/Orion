@@ -592,6 +592,7 @@ impl LocalNt4 {
             skipped: 0,
             missed: 0,
             fragments: List::new(&[]),
+            woken: 0,
         })
     }
 }

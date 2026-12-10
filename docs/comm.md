@@ -381,7 +381,9 @@ the gateway, the rest stay Orion's.
   waits for the period. A sample overwritten in its ring before the gateway reads it is
   counted as missed. Nothing after the turn holds a marked value back: the session sends
   what is queued at once, joining only frames already waiting. The period still turns the
-  marked fields too, so a value goes even where no doorbell could be given. On the
+  marked fields too, so a value goes even where no doorbell could be given. `orion nt4 show`
+  says of each rule when it goes, `(each sample, as published)` or `(newest, every N ms)`,
+  and counts the wakes as `woken`. On the
   NT4 side a marked value is never replaced by a newer one while the reader keeps up. Once
   half the connection's backlog waits, a marked topic falls back to its newest, so a slow
   reader is never dropped for it. Only a field that goes to NT4 can be marked.

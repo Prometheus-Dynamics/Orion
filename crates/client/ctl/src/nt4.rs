@@ -26,8 +26,19 @@ fn told(now: &Nt4ConfigNow, out: &mut dyn Write) -> Done {
         "source      {}",
         if now.overridden { "live" } else { "boot" }
     )?;
+    // When each goes: a field marked `*` as it is published, the rest at the period.
     for rule in &now.publish {
-        writeln!(out, "publish     {rule}")?;
+        if now.mode == "off" {
+            writeln!(out, "publish     {rule}")?;
+        } else if rule.starts_with('*') {
+            writeln!(out, "publish     {rule}   (each sample, as published)")?;
+        } else {
+            writeln!(
+                out,
+                "publish     {rule}   (newest, every {} ms)",
+                now.period_ms
+            )?;
+        }
     }
     for rule in &now.accept {
         writeln!(out, "accept      {rule}")?;
@@ -35,8 +46,8 @@ fn told(now: &Nt4ConfigNow, out: &mut dyn Write) -> Done {
     if now.mode != "off" {
         writeln!(
             out,
-            "counters    sent={} taken={} expired={} refused={} skipped={} missed={}",
-            now.sent, now.taken, now.expired, now.refused, now.skipped, now.missed
+            "counters    sent={} taken={} expired={} refused={} skipped={} missed={} woken={}",
+            now.sent, now.taken, now.expired, now.refused, now.skipped, now.missed, now.woken
         )?;
     }
     for fragment in &now.fragments {

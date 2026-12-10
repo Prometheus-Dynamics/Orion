@@ -447,6 +447,7 @@ impl Nt4Runtime {
             skipped: snap.counters.skipped,
             missed: snap.counters.missed,
             fragments: List::new(&fragments),
+            woken: snap.counters.woken,
         })
     }
 

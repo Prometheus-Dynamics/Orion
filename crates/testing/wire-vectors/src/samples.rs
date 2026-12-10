@@ -758,6 +758,7 @@ fn peers(out: &mut Vec<Sample>) {
                 publish: 1,
                 accept: 1,
             }]),
+            woken: 5,
         }
     );
     sample!(out, Nt4ConfigAsk {});
