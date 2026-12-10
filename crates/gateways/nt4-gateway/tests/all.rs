@@ -4,3 +4,5 @@
 mod fragments;
 #[path = "gateway.rs"]
 mod gateway;
+#[path = "nt_time.rs"]
+mod nt_time;

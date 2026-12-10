@@ -30,8 +30,8 @@ mod nt4;
 
 use local::{bench_connect_tcp_drain, bench_shm_buffers};
 use nt4::{
-    bench_nt4_codec, bench_nt4_gw_take, bench_nt4_gw_turn, bench_nt4_server_fanout,
-    bench_nt4_server_set,
+    bench_nt4_codec, bench_nt4_gw_take, bench_nt4_gw_take_only, bench_nt4_gw_turn,
+    bench_nt4_server_fanout, bench_nt4_server_set,
 };
 
 #[global_allocator]
@@ -695,7 +695,11 @@ fn main() {
             bench_nt4_server_fanout(20, 200, 3).await;
             bench_nt4_gw_take(64, 50_000);
         }
-        if has("--nt4-set-only") {
+        if has("--nt4-take-only") {
+            // Only the gateway's take, NT4_TAKE_ITERS times, for counting instructions.
+            let iters = std::env::var("NT4_TAKE_ITERS").map_or(200_000, |n| n.parse().unwrap());
+            bench_nt4_gw_take_only(iters);
+        } else if has("--nt4-set-only") {
             // Only the server's set, NT4_SET_ITERS times, for counting instructions.
             let iters = std::env::var("NT4_SET_ITERS").map_or(200_000, |n| n.parse().unwrap());
             bench_nt4_server_set(iters).await;

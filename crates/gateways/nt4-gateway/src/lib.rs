@@ -28,6 +28,7 @@ pub mod convert;
 mod fragments;
 mod mapped;
 mod mapping;
+mod names;
 
 use std::cell::{Cell, RefCell};
 use std::net::SocketAddr;
@@ -44,15 +45,12 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 
 pub use fragments::{FragmentStatus, Fragments, OWNER_MAX, Outcome};
-pub use mapped::{Counters, Far, Mapped, NoFar};
+pub use mapped::{Counters, Far, Mapped, NoFar, STAMP_WITHIN_US, taken_at};
 pub use mapping::{EVERY_MAX_HZ, Entry, Mapping, Nt4Config, Nt4Listen, field_type};
 pub use orion_nt4::{SUBPROTOCOL_V4_0, SUBPROTOCOL_V4_1};
 
 /// The NT4 side of the server form: the table of the server the gateway runs.
 struct Table(ServerHandle);
-
-/// How long before now a sample's time may be and still be taken as when it was measured.
-const STAMP_WITHIN_US: i64 = 60_000_000;
 
 impl Far for Table {
     fn set(
@@ -179,6 +177,9 @@ impl Gateway {
         let task_host = host.clone();
         let task_period = period_cell.clone();
         let task_wake = wake.clone();
+        // The server's clock less this board's sample clock. Both only go forward together:
+        // the difference is read once.
+        let base_us = orion_nt4::now_micros() - (SampleTime::now().as_nanos() / 1_000) as i64;
         let task = tokio::task::spawn_local(async move {
             let mut table = Table(task_host);
             let mut interval = tokio::time::interval(task_period.get());
@@ -193,8 +194,15 @@ impl Gateway {
                         running.borrow_mut().turn(&mut table);
                     }
                     event = events.recv() => match event {
-                        Ok(ServerEvent::ValueChanged { name, value, client: Some(_), .. }) => {
-                            running.borrow_mut().take(&name, &value);
+                        Ok(ServerEvent::ValueChanged {
+                            name,
+                            value,
+                            timestamp_us,
+                            client: Some(_),
+                        }) => {
+                            // When the client set it, on the server's clock: the same here.
+                            let at = taken_at(timestamp_us, base_us);
+                            running.borrow_mut().take(&name, &value, at);
                         }
                         Ok(_) => {}
                         // Events were missed: what the topics hold now is what counts. Only
@@ -205,7 +213,7 @@ impl Gateway {
                             let names: Vec<String> = mapped.accepted().map(str::to_owned).collect();
                             for name in names {
                                 if let Some(value) = table.0.value(&name) {
-                                    mapped.take(&name, &value);
+                                    mapped.take(&name, &value, SampleTime::now());
                                 }
                             }
                         }

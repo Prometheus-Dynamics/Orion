@@ -4,3 +4,5 @@
 mod client_gateway;
 #[path = "fragments.rs"]
 mod fragments;
+#[path = "nt_time.rs"]
+mod nt_time;

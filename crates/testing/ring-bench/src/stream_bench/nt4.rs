@@ -211,19 +211,41 @@ pub(super) fn bench_nt4_gw_take(count: usize, iters: usize) {
     let val = Value::DoubleArray(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
 
     for _ in 0..64 {
-        mapped.take(&target, &val);
+        mapped.take(&target, &val, shm_ring::SampleTime::now());
     }
     let mut lats = Vec::with_capacity(iters);
     let before = thread_counts();
     let t0 = Instant::now();
     for _ in 0..iters {
         let f0 = Instant::now();
-        mapped.take(&target, &val);
+        mapped.take(&target, &val, shm_ring::SampleTime::now());
         lats.push(f0.elapsed().as_nanos() as u64);
     }
     let elapsed = t0.elapsed();
     let allocs = thread_counts().allocs.saturating_sub(before.allocs);
     Spread::of(lats).print("nt4_gw_take_64", (iters * 64) as u64, elapsed, allocs);
+}
+
+/// Only the server form's take of a client's value, `iters` times, as the gateway does it:
+/// the value's time on the server's clock turned into one here, then published. For counting
+/// instructions.
+pub(super) fn bench_nt4_gw_take_only(iters: usize) {
+    use orion_nt4::Value;
+    use orion_nt4_gateway::{Entry, Mapped};
+
+    let topics = std::rc::Rc::new(std::cell::RefCell::new(Topics::new(
+        "board".parse().unwrap(),
+        BrokerConfig::default(),
+    )));
+    let accepted: Vec<Entry> = vec!["nt4.in:val=double@/robot/in".parse().unwrap()];
+    let mut mapped = Mapped::new(&topics, Vec::new(), &accepted, 1024).unwrap();
+    let val = Value::Double(1.5);
+    let base_us = 7_000_000;
+    let stamp = (shm_ring::SampleTime::now().as_nanos() / 1_000) as i64 + base_us - 1_000;
+    for _ in 0..iters {
+        let at = orion_nt4_gateway::taken_at(stamp, base_us);
+        mapped.take("/robot/in", &val, at);
+    }
 }
 
 /// The gateway's turn over `count` mapped topics, each with a new sample every turn: the

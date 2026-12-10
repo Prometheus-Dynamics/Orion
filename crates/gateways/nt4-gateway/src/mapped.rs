@@ -17,6 +17,7 @@ use tracing::warn;
 
 use crate::convert;
 use crate::mapping::{Entry, field_type};
+use crate::names::Names;
 
 /// The NT4 side: a server's table, or a client's publications on a remote server.
 pub trait Far {
@@ -404,7 +405,7 @@ pub struct Mapped {
     out: Vec<Out>,
     accept: Vec<In>,
     /// O(1) lookup from NT4 topic name to index in `accept`.
-    accept_by_name: HashMap<String, usize>,
+    accept_by_name: HashMap<String, usize, Names>,
     publishers: Vec<Declared>,
     payload: Vec<u8>,
     max_payload: usize,
@@ -422,8 +423,25 @@ impl std::fmt::Debug for Mapped {
     }
 }
 
-fn now() -> SampleTime {
-    SampleTime::now()
+/// How long before now a time may be and still be taken as when it was measured.
+pub const STAMP_WITHIN_US: i64 = 60_000_000;
+
+/// When a value set at `at_us` on the NT4 server's clock was set, on this board's sample clock
+/// (`CLOCK_MONOTONIC`), the server's clock being `base_us` ahead of this board's. A time ahead of
+/// now, or more than [`STAMP_WITHIN_US`] before it (a writer that does not stamp, or counts its
+/// own), is taken as now: when the value was taken. Reads the clock once.
+#[must_use]
+pub fn taken_at(at_us: i64, base_us: i64) -> SampleTime {
+    let now = SampleTime::now();
+    // In nanoseconds on the server's clock, wrapping: an age out of range, however it came
+    // about, is not in 0..STAMP_WITHIN_US, and nothing outside it is used.
+    let server_now_ns = (now.as_nanos() as i64).wrapping_add(base_us.wrapping_mul(1_000));
+    let age_ns = server_now_ns.wrapping_sub(at_us.wrapping_mul(1_000)) as u64;
+    if age_ns < STAMP_WITHIN_US as u64 * 1_000 {
+        SampleTime::from_nanos(now.as_nanos().saturating_sub(age_ns))
+    } else {
+        now
+    }
 }
 
 impl Mapped {
@@ -434,7 +452,7 @@ impl Mapped {
             topics: topics.clone(),
             out: Vec::new(),
             accept: Vec::new(),
-            accept_by_name: HashMap::new(),
+            accept_by_name: HashMap::default(),
             publishers: Vec::new(),
             payload: Vec::new(),
             max_payload: 1024,
@@ -674,8 +692,9 @@ impl Mapped {
         self.counters
     }
 
-    /// Publishes here what was written to the NT4 topic `name`, if `name` is accepted.
-    pub fn take(&mut self, name: &str, value: &orion_nt4::Value) {
+    /// Publishes here what was written to the NT4 topic `name`, if `name` is accepted, as
+    /// sampled `at` ([`taken_at`]).
+    pub fn take(&mut self, name: &str, value: &orion_nt4::Value, at: SampleTime) {
         let Some(&idx) = self.accept_by_name.get(name) else {
             return;
         };
@@ -685,7 +704,7 @@ impl Mapped {
         let published = fits
             && self.publishers[accepted.publisher]
                 .publisher
-                .publish(now(), &[(accepted.field, &self.payload)])
+                .publish(at, &[(accepted.field, &self.payload)])
                 .is_ok();
         if published {
             self.counters.taken += 1;

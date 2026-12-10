@@ -28,7 +28,7 @@ use orion_nt4::{
 pub use orion_nt4_gateway::{
     Counters, Entry as MappingEntry, FragmentStatus, Fragments, Mapping, OWNER_MAX, Outcome,
 };
-use orion_nt4_gateway::{Entry, Far, Mapped, NoFar};
+use orion_nt4_gateway::{Entry, Far, Mapped, NoFar, STAMP_WITHIN_US, taken_at};
 use orion_server::Sessions;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -123,9 +123,6 @@ pub struct FarClock {
     /// The round trip of the exchange it was measured with, in microseconds.
     pub rtt_us: i64,
 }
-
-/// How long before now a sample's time may be and still be taken as when it was measured.
-const STAMP_WITHIN_US: i64 = 60_000_000;
 
 /// This board's sample clock, in microseconds.
 fn sample_clock_us() -> i64 {
@@ -291,8 +288,14 @@ fn spawn_live(
                         None => std::future::pending().await,
                     }
                 } => match event {
-                    Some(TopicEvent::Value { name, value, .. }) => {
-                        task_mapped.borrow_mut().take(&name, &value);
+                    Some(TopicEvent::Value { name, value, timestamp_us, .. }) => {
+                        // When it was set, on the server's clock, read on this board's: when
+                        // it was taken while the server's clock is not known.
+                        let at = match base_us.get() {
+                            Some(base) => taken_at(timestamp_us, base),
+                            None => shm_ring::SampleTime::now(),
+                        };
+                        task_mapped.borrow_mut().take(&name, &value, at);
                     }
                     Some(_) => {}
                     None => break,

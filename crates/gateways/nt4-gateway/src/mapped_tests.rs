@@ -202,3 +202,55 @@ fn a_field_whose_rule_is_unchanged_carries_on_through_a_reconfigure() {
     mapped.turn(&mut far);
     assert_eq!(far.set, [(0, "/w".to_owned())]);
 }
+
+#[test]
+fn a_time_on_the_server_s_clock_is_read_on_this_board_s_and_a_wrong_one_is_now() {
+    let ns = |at: SampleTime| i128::from(at.as_nanos());
+    // The server's clock 7 s ahead of this board's.
+    let base_us = 7_000_000;
+    let server_now_us = || (SampleTime::now().as_nanos() / 1_000) as i64 + base_us;
+    let before = ns(SampleTime::now());
+    // 50 ms before the server's now: 50 ms before this board's.
+    let at = ns(taken_at(server_now_us() - 50_000, base_us));
+    let after = ns(SampleTime::now());
+    assert!(
+        at >= before - 50_001_000 && at <= after - 49_999_000,
+        "{at} not 50 ms before {before}..{after}"
+    );
+    // Ahead of now, over a minute before it, or past what i64 holds: now.
+    for (at_us, base_us) in [
+        (server_now_us() + 1_000_000, base_us),
+        (server_now_us() - STAMP_WITHIN_US - 1, base_us),
+        (i64::MIN, i64::MAX),
+        (i64::MAX, i64::MIN),
+    ] {
+        let before = ns(SampleTime::now());
+        let at = ns(taken_at(at_us, base_us));
+        assert!(
+            at >= before && at <= ns(SampleTime::now()),
+            "{at_us} with {base_us}"
+        );
+    }
+}
+
+#[test]
+fn a_value_taken_from_nt4_is_published_with_the_time_it_is_given() {
+    let topics = Rc::new(RefCell::new(Topics::new(
+        "board".parse().expect("node"),
+        BrokerConfig::default(),
+    )));
+    let accepted: Entry = "panel:v=double@/panel/v".parse().expect("rule");
+    let mut mapped = Mapped::new(&topics, Vec::new(), &[accepted], 1024).expect("mapped");
+    let at = SampleTime::from_nanos(123_456_789);
+    mapped.take("/panel/v", &orion_nt4::Value::Double(2.0), at);
+    let topics = topics.borrow();
+    let name: TopicName = "panel".parse().expect("name");
+    let topic = topics
+        .find(&name)
+        .and_then(|id| topics.get(id))
+        .expect("topic");
+    let ring = topic.ring.as_ref().expect("ring");
+    let mut reader = Reader::attach(ring.read_fd().expect("fd")).expect("reader");
+    let sample = reader.latest(FieldId(0)).expect("sample");
+    assert_eq!(sample.time, at);
+}

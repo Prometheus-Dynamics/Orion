@@ -470,6 +470,11 @@ times on, with no date anywhere.
   was measured here, not when the gateway sent it on. A sample whose time is not on this
   board's sample clock (ahead of now, or over a minute before it: a program that counts its
   own) is stamped as it is sent.
+- **Each value taken from NT4 keeps the time it was set there:** a value an NT4 client writes
+  (server form) or the server sets (client form) is published here as sampled when it was set,
+  its NT4 time read on this board's sample clock. A time ahead of now or over a minute before it
+  (a writer that does not stamp, or counts its own), or any time while the client form does not
+  know the server's clock yet, is taken as when the value was taken.
 - **The offset is said in `orion.time`:** `nt4_offset_us`, the server's clock less this board's
   sample clock (`CLOCK_MONOTONIC`), and `nt4_rtt_us`, the round trip it was measured with. A
   program adds `nt4_offset_us` to a sample time here, in microseconds, and has the time on the
