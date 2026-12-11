@@ -195,8 +195,8 @@ impl Cx<'_> {
     ) -> Result<u16, ClientError> {
         let seq = next_seq(self.seq);
         let limit = self.limit.min(self.outbox.len());
-        let len =
-            encode_body(body, seq, &mut self.outbox[..limit]).map_err(|_| ClientError::TooLarge)?;
+        let len = encode_body(body, seq, &mut self.outbox[..limit])
+            .map_err(|_| measured(&|out| orion_wire::body::encode_fields(body, out), limit))?;
         self.transport.send(&self.outbox[..len], fds)?;
         Ok(seq)
     }
@@ -387,7 +387,12 @@ impl Session {
             revision: INTERFACE_REVISION,
             level: INTERFACE_LEVEL,
         };
-        let len = encode_body(&hello, 1, &mut outbox).map_err(|_| ClientError::TooLarge)?;
+        let len = encode_body(&hello, 1, &mut outbox).map_err(|_| {
+            measured(
+                &|out| orion_wire::body::encode_fields(&hello, out),
+                outbox.len(),
+            )
+        })?;
         let mut fds = FdSet::default();
         // Over a link that loses frames, the hello is said again for as long as the patience
         // says; elsewhere one hello is waited for, and the connect tries again.
@@ -482,9 +487,9 @@ impl Session {
         let seq = next_seq(&mut self.seq);
         let limit = self.frame_limit();
         let out = &mut self.outbox[..limit];
-        let used = encode(frame::payload_area(out)).map_err(|_| ClientError::TooLarge)?;
+        let used = encode(frame::payload_area(out)).map_err(|_| measured(encode, limit))?;
         let len = frame::encode_in_place(frame::FrameHeader::new(kind, seq), used, out)
-            .map_err(|_| ClientError::TooLarge)?;
+            .map_err(|_| measured(encode, limit))?;
         self.transport.send(&self.outbox[..len], fds)?;
         Ok(seq)
     }
@@ -518,15 +523,16 @@ impl Session {
         fds: &[BorrowedFd<'_>],
     ) -> Result<u16, ClientError> {
         let limit = self.frame_limit();
+        let over = |size| ClientError::TooLarge { size, limit };
         let payload_len = prefix
             .len()
             .checked_add(tail.len())
-            .ok_or(ClientError::TooLarge)?;
+            .ok_or_else(|| over(usize::MAX))?;
         let total_len = payload_len
             .checked_add(frame::FRAME_OVERHEAD)
-            .ok_or(ClientError::TooLarge)?;
+            .ok_or_else(|| over(usize::MAX))?;
         if total_len > limit {
-            return Err(ClientError::TooLarge);
+            return Err(over(total_len));
         }
         let seq = next_seq(&mut self.seq);
         let header = frame::FrameHeader::new(kind, seq);
@@ -761,3 +767,23 @@ impl std::os::fd::AsFd for Session {
 
 #[cfg(feature = "tokio")]
 mod wait;
+
+/// A body `encode` did not fit a frame of `limit` bytes: how large it is, measured into a
+/// buffer as large as it needs. On a path that has already failed.
+#[cold]
+pub(crate) fn measured(
+    encode: &dyn Fn(&mut [u8]) -> Result<usize, orion_wire::types::Error>,
+    limit: usize,
+) -> ClientError {
+    let mut room = limit.max(64).saturating_mul(2);
+    let size = loop {
+        if let Ok(used) = encode(&mut vec![0_u8; room]) {
+            break used.saturating_add(frame::FRAME_OVERHEAD);
+        }
+        if room >= 1 << 30 {
+            break room;
+        }
+        room = room.saturating_mul(2);
+    };
+    ClientError::TooLarge { size, limit }
+}

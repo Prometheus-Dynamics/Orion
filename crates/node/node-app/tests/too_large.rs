@@ -71,7 +71,7 @@ fn provider(address: Address, said: mpsc::Sender<String>) -> std::thread::JoinHa
                             action: "",
                         };
                         match client.send(&answer) {
-                            Err(ClientError::TooLarge) => room -= 1,
+                            Err(ClientError::TooLarge { .. }) => room -= 1,
                             other => break other,
                         }
                     };
@@ -195,6 +195,140 @@ fn a_result_too_large_fails_its_run_in_words_through_node_logic_and_every_sessio
     );
     assert_eq!(hear.recv_timeout(WAIT).expect("told"), "Ok(())");
 
+    // Arguments larger than the caller's frames: refused before they are sent, in one read.
+    let limit = caller.client().session(|session| session.frame_limit());
+    let refused = match caller.run(&ActionCall {
+        name: "catalog",
+        target: board(),
+        args: &vec![b'a'; limit],
+        deadline_ms: 0,
+        detached: false,
+    }) {
+        Ok(_) => panic!("arguments of {limit} bytes were sent"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refused.starts_with("too large: ")
+            && refused.contains(&format!(" bytes against a limit of {limit},")),
+        "{refused}"
+    );
+
     let _ = run(&caller, b"quit");
     provider.join().expect("the provider ends well");
+}
+
+/// A provider with frames of `max_frame` bytes, in a thread: answers every run `ok` and says
+/// how many bytes of arguments it was given; `quit` ends it.
+fn small_provider(
+    address: Address,
+    max_frame: u32,
+    said: mpsc::Sender<usize>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let options = Options {
+            max_frame,
+            ..Options::default()
+        };
+        let session = Session::connect(&address, "camera", options).expect("connect");
+        let client = Client::new(session);
+        let actions = Actions::new(&client);
+        let decl = ActionDecl {
+            name: "catalog",
+            target: board(),
+            description: "Lists every pipeline",
+        };
+        let since = Instant::now();
+        let mut runs = loop {
+            match actions.register(&decl, Policy::new(Admits::LOCAL)) {
+                Ok(runs) => break runs,
+                Err(ClientError::Refused {
+                    error: Error::Unavailable,
+                    ..
+                }) if since.elapsed() < WAIT => std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => panic!("register: {error}"),
+            }
+        };
+        said.send(0).expect("said");
+        loop {
+            let Some(Request::Run { call, args, .. }) = runs
+                .wait(Duration::from_millis(50))
+                .expect("the session goes on")
+            else {
+                continue;
+            };
+            if args == b"quit" {
+                return;
+            }
+            runs.finish(call, Outcome::Succeeded, b"ok", "")
+                .expect("finish");
+            said.send(args.len()).expect("said");
+        }
+    })
+}
+
+fn run_with(caller: &Orion, args: &[u8]) -> orion::actions::Finished {
+    caller
+        .run(&ActionCall {
+            name: "catalog",
+            target: board(),
+            args,
+            deadline_ms: 0,
+            detached: false,
+        })
+        .expect("run")
+        .finish(WAIT)
+        .expect("the run ends, and is not waited out")
+}
+
+#[test]
+fn arguments_too_large_for_the_provider_s_frames_fail_the_run_in_words_at_once() {
+    for max_frame in [16 * 1024, 8 * 1024] {
+        let dir = dir("too-large-args");
+        let board_ = Board::start_for_node_with(&dir, Security::Off);
+        let address = Address::Local(board_.socket().to_owned());
+        let _logic = Logic::start(settings(&dir));
+        let (said, heard) = mpsc::channel();
+        let provider = small_provider(address.clone(), max_frame, said);
+        assert_eq!(heard.recv_timeout(WAIT).expect("ready"), 0);
+        // The caller's frames are 64 KiB: the arguments reach node logic, not the provider.
+        let caller = Orion::connect(&address, "dashboard").expect("connect");
+        let size = 2 * max_frame as usize;
+        let failed = run_with(&caller, &vec![b'a'; size]);
+        assert_eq!(failed.outcome, Outcome::Failed, "{failed:?}");
+        let limit: usize = failed
+            .detail
+            .strip_prefix(&format!("arguments of {size} bytes, over the provider's "))
+            .and_then(|rest| rest.strip_suffix("-byte limit"))
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or_else(|| panic!("{:?}", failed.detail));
+        assert!(limit < max_frame as usize, "{limit}");
+        // The limit it names is the limit: that many reach the provider, one more does not.
+        let fits = run_with(&caller, &vec![b'a'; limit]);
+        assert_eq!(fits.outcome, Outcome::Succeeded, "{fits:?}");
+        assert_eq!(heard.recv_timeout(WAIT).expect("heard"), limit);
+        let over = run_with(&caller, &vec![b'a'; limit + 1]);
+        assert_eq!(
+            (over.outcome, over.detail.as_str()),
+            (
+                Outcome::Failed,
+                format!(
+                    "arguments of {} bytes, over the provider's {limit}-byte limit",
+                    limit + 1
+                )
+                .as_str()
+            )
+        );
+        // Nothing reached the provider, and every session goes on.
+        assert!(heard.try_recv().is_err());
+        assert_eq!(run_with(&caller, b"small").outcome, Outcome::Succeeded);
+        assert_eq!(heard.recv_timeout(WAIT).expect("heard"), 5);
+        let _ = caller.run(&ActionCall {
+            name: "catalog",
+            target: board(),
+            args: b"quit",
+            deadline_ms: 0,
+            detached: false,
+        });
+        provider.join().expect("the provider ends well");
+    }
 }

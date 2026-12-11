@@ -47,7 +47,9 @@ A refusal is an answer and ends the trying at once (`ClientError::may_retry` is 
   (`Rejected(RoleNotOffered | RevisionMismatch | VersionMismatch | Denied)`, `Revision`);
 - on the network, a node that is not the one pinned (`OtherKey`) or that refuses this client or
   needs a key it does not have (`Denied`);
-- a socket path too long (`PathTooLong`), a frame too large (`TooLarge`), memory or a layout it
+- a socket path too long (`PathTooLong`), a frame too large (`TooLarge { size, limit }`, said
+  as "too large: N bytes against a limit of M, the largest frame both sides agreed to"; a frame
+  is refused before it is sent), memory or a layout it
   cannot read (`Memory`, `Layout`), something that is not the wire (`Protocol`), and a refusal
   of a request (`Refused`).
 
@@ -534,6 +536,13 @@ whatever the call; the exact limit for a call is a few bytes over it, and the er
 caller whose own frames are smaller than the output is told the same way, with its limit, and
 the program's finish stands. Node logic and the relay pass a result on as they got it while it
 fits, and fail it in those words where it does not: a result too large never ends a session.
+
+**Arguments too large.** Arguments larger than the caller's own frames are refused before they
+are sent: "too large: N bytes against a limit of M, the largest frame both sides agreed to".
+Arguments that reach node logic but not the program that runs the action, whose frames are
+smaller (a microcontroller on a link has 8 KiB), fail the run at once, as that program's answer:
+"arguments of N bytes, over the provider's M-byte limit", M the most that reach it. The program
+is not told; it never had the run.
 
 When node logic stops a run itself (its deadline passed, or node logic is stopping), the program
 is told to stop and the run waits for its word, up to `actions.confirm_ms` (10 s). The program's

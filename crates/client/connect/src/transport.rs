@@ -541,8 +541,13 @@ impl Transport {
                             frame: Bytes(frame),
                             tag: Bytes(&tag),
                         };
-                        let len =
-                            encode_body(&body, 0, sealed).map_err(|_| ClientError::TooLarge)?;
+                        let limit = sealed.len();
+                        let len = encode_body(&body, 0, sealed).map_err(|_| {
+                            crate::measured(
+                                &|out| orion_wire::body::encode_fields(&body, out),
+                                limit,
+                            )
+                        })?;
                         &sealed[..len]
                     }
                     None => frame,
@@ -580,7 +585,10 @@ impl Transport {
                     Ok(Step::Nothing)
                 }
                 Err(RecvError::Io(error)) => Err(error.into()),
-                Err(RecvError::TooLarge { .. }) => Err(ClientError::TooLarge),
+                Err(RecvError::TooLarge { len }) => Err(ClientError::TooLarge {
+                    size: len,
+                    limit: buf.len(),
+                }),
                 // As many as a frame may carry are taken, so some were lost for want of room in
                 // this program: the kernel drops what it cannot open here.
                 Err(RecvError::TruncatedControl) => Err(ClientError::Protocol(
@@ -603,11 +611,17 @@ impl Transport {
                         let len = u32::from_le_bytes(*prefix) as usize;
                         if len > buf.len() {
                             cold_path();
-                            return Err(ClientError::TooLarge);
+                            return Err(ClientError::TooLarge {
+                                size: len,
+                                limit: buf.len(),
+                            });
                         }
                         let Some(body_and_tag) = len.checked_add(tag) else {
                             cold_path();
-                            return Err(ClientError::TooLarge);
+                            return Err(ClientError::TooLarge {
+                                size: len,
+                                limit: buf.len(),
+                            });
                         };
                         if rest.len() >= body_and_tag {
                             let payload = &rest[..len];
@@ -705,9 +719,11 @@ impl Transport {
                             cold_path();
                             return Err(ClientError::Protocol("a frame failed its check"));
                         }
+                        let size = body.frame.0.len();
+                        let limit = buf.len();
                         let to = buf
-                            .get_mut(..body.frame.0.len())
-                            .ok_or(ClientError::TooLarge)?;
+                            .get_mut(..size)
+                            .ok_or(ClientError::TooLarge { size, limit })?;
                         to.copy_from_slice(body.frame.0);
                         return Ok(Step::Frame(to.len()));
                     }
@@ -717,7 +733,10 @@ impl Transport {
                     let (used, pushed) = decoder.push_slice_raw(&chunk[*at..*len]);
                     *at += used;
                     if let Ok(Some(raw)) = pushed {
-                        let to = buf.get_mut(..raw.len()).ok_or(ClientError::TooLarge)?;
+                        let (size, limit) = (raw.len(), buf.len());
+                        let to = buf
+                            .get_mut(..size)
+                            .ok_or(ClientError::TooLarge { size, limit })?;
                         to.copy_from_slice(raw);
                         return Ok(Step::Frame(to.len()));
                     }

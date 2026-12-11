@@ -62,7 +62,13 @@ pub(super) fn send_unix_parts(
                 }
             }
             Err(SendError::Io(error)) => return Err(error.into()),
-            Err(SendError::TooLarge) => return Err(ClientError::TooLarge),
+            // The session has measured the frame against its limit: what is left is more
+            // descriptors or parts than one frame carries.
+            Err(SendError::TooLarge) => {
+                return Err(ClientError::Protocol(
+                    "more descriptors than one frame carries (16)",
+                ));
+            }
             Err(SendError::ShortWrite { sent, .. }) => break sent,
         }
     };

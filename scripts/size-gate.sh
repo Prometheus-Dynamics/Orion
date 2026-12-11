@@ -69,7 +69,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 #   liborion_c.so           735,656
 RECOVERY_HOST=3270000
 ORION_HOST=6805000
-CAPI_HOST=786000
+CAPI_HOST=791000
 # Raised at I100 for gap 6, the boards heard (docs/prs/I100.md has the table): orion for this
 # machine 6,616,144 measured, +33,728 over I99 after a cut of 9,008; the limit leaves room
 # for I95 and gap 5 as guessed, and a margin. liborion_c.so 736,616, +272, was 3,384 under its
@@ -265,6 +265,11 @@ CAPI_HOST=786000
 # scatter send, the mirror index's table, the 3-way CRC, the ring changes the Lemnos pins
 # brought, and the subscribe fix. 786,000, at the 4,000 rule. The size gate now runs in
 # scripts/narrow.sh too.
+# Raised at I177, 2026-12-11 (docs/prs/I177.md has the table): liborion_c.so 787,352 measured
+# locally, +2,744 over 30fc6dd3 alike: a frame too large says its size and the limit at each
+# place one is refused (one shared, non-generic measure, run only after a send failed). Cut
+# first: the measure made non-generic, -160; a publish's sample header no longer asks for the
+# session's limit, -93. 786,000 to 791,000 at the 4,000 rule; orion's limits unchanged.
 BOARDS=(
     "aarch64-unknown-linux-musl     2783000          5721000   every     release"
     "armv7-unknown-linux-musleabihf 2810000          5550000   release"

@@ -47,6 +47,19 @@ pub fn encode_body<B: Body>(body: &B, seq: u16, out: &mut [u8]) -> Result<usize,
         .map_err(|_| Error::BufferTooSmall)
 }
 
+/// The bytes `body` takes as a frame, header and all: measured, not written, to say how far
+/// over a limit a body that did not fit is. On a path that has already failed.
+#[must_use]
+pub fn body_frame_len<B: Body>(body: &B) -> usize {
+    fields_len(body).saturating_add(frame::FRAME_OVERHEAD)
+}
+
+/// The bytes the fields of `value` take, as [`encode_fields`] would write them.
+#[must_use]
+pub fn fields_len<T: Serialize>(value: &T) -> usize {
+    postcard::serialize_with_flavor::<T, Size, usize>(value, Size::default()).unwrap_or(usize::MAX)
+}
+
 /// Encodes just the fields of `value` into `out`, returning the length.
 ///
 /// # Errors

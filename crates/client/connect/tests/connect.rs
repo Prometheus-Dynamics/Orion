@@ -66,12 +66,36 @@ fn exercise(mut session: Session, descriptors: bool) {
     let allocated = thread_counts().since(before);
     assert_eq!(allocated.allocs, 0, "{allocated:?} in 500 requests");
 
-    // A frame larger than both sides agreed to is refused here, not sent.
-    let big = vec![0_u8; welcomed.max_frame as usize];
-    assert!(matches!(
-        session.send(&Identify { nonce: Bytes(&big) }),
-        Err(ClientError::TooLarge)
-    ));
+    // A frame of the limit is sent; one byte more is refused here, not sent, saying its size
+    // and the limit.
+    let limit = session.frame_limit();
+    assert_eq!(limit, welcomed.max_frame as usize);
+    let mut big = vec![0_u8; limit];
+    while orion_wire::body_frame_len(&Identify { nonce: Bytes(&big) }) > limit {
+        big.pop();
+    }
+    assert_eq!(
+        orion_wire::body_frame_len(&Identify { nonce: Bytes(&big) }),
+        limit
+    );
+    session
+        .send(&Identify { nonce: Bytes(&big) })
+        .expect("a frame of the limit");
+    big.push(0);
+    let refused = session
+        .send(&Identify { nonce: Bytes(&big) })
+        .expect_err("one byte over");
+    assert!(
+        matches!(refused, ClientError::TooLarge { size, limit: said } if size == limit + 1 && said == limit),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "too large: {} bytes against a limit of {limit}, the largest frame both sides agreed to",
+            limit + 1
+        )
+    );
     assert_eq!(who(&mut session, &[5]), "board");
 }
 

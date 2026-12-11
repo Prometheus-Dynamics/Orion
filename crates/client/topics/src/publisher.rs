@@ -134,7 +134,8 @@ impl Publisher {
             payload.len(),
             &mut prefix,
         )
-        .map_err(|_| ClientError::TooLarge)?;
+        // A sample's header, its length included, always fits 32 bytes.
+        .map_err(|_| ClientError::Protocol("a sample's header over 32 bytes"))?;
         self.client
             .send_frame_parts(kind::TOPIC_SAMPLE, &prefix[..n], payload, &[])?;
         Ok(())

@@ -426,7 +426,11 @@ impl Service for Relay {
                 .sessions()
                 .send_frame(to, answer.kind, answer.payload.0, [], delivery);
             if sent == Err(Error::BufferTooSmall) {
-                too_large(cx.sessions(), to, &answer, delivery);
+                if answer.kind == kind::ACTION_CLAIM {
+                    self.claim_too_large(cx.sessions(), from, to, answer.payload.0);
+                } else {
+                    too_large(cx.sessions(), to, &answer, delivery);
+                }
             }
             return Ok(());
         }

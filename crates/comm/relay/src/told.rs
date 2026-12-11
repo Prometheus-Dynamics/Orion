@@ -1,9 +1,11 @@
 //! A refusal from node logic, told as the session it is for hears it; a result too large for
 //! the session it is for, told as its run failed.
 
+use orion_msg_actions::{ActionResult, Claim, Outcome};
 use orion_msg_session::{NodeAnswer, Refusal};
 use orion_server::{Delivery, Error, SessionId, Sessions};
-use orion_wire::{Decode, kind};
+use orion_wire::body::encode_fields;
+use orion_wire::{Bytes, Decode, kind};
 
 use crate::{Passed, Relay};
 
@@ -32,6 +34,85 @@ impl Relay {
         let _ = sessions.send(from, &refusal, Delivery::Must);
         passed
     }
+}
+
+impl Relay {
+    /// Node logic handed `to` a run too large for its frames: the run cannot reach the program
+    /// that would run it. It ends as that program's failure, in words, as if it had answered
+    /// so, and its caller is told at once rather than waiting for an answer that cannot come.
+    /// Node logic and both sessions go on.
+    pub(crate) fn claim_too_large(
+        &mut self,
+        sessions: &mut Sessions,
+        node: SessionId,
+        to: SessionId,
+        claim: &[u8],
+    ) {
+        let Ok(run) = Claim::decode(claim) else {
+            return;
+        };
+        let max = sessions.get(to).map_or(0, |info| info.max_frame as usize);
+        let words = format!(
+            "arguments of {} bytes, over the provider's {}-byte limit",
+            run.args.0.len(),
+            args_room(&run, max)
+        );
+        let failed = ActionResult {
+            call: run.call,
+            outcome: Outcome::Failed,
+            output: Bytes(&[]),
+            detail: &words,
+            code: 0,
+            instance: 0,
+            run: 0,
+            action: "",
+        };
+        let mut out = vec![0_u8; words.len() + 64];
+        if let Ok(len) = encode_fields(&failed, &mut out) {
+            let _ = self.pass(
+                sessions,
+                node,
+                to,
+                0,
+                kind::ACTION_RESULT,
+                &out[..len],
+                Delivery::Must,
+            );
+        }
+    }
+}
+
+/// The most bytes of arguments `run` could have carried in a frame of `max` bytes, the rest of
+/// it as it is.
+fn args_room(run: &Claim<'_>, max: usize) -> usize {
+    let empty = Claim {
+        args: Bytes(&[]),
+        ..run.clone()
+    };
+    let mut buf = vec![0_u8; max];
+    // With no arguments their length takes one byte; with `n`, as many as `n` needs.
+    let Ok(rest) = encode_fields(&empty, &mut buf) else {
+        return 0;
+    };
+    let around = orion_wire::frame::FRAME_OVERHEAD + rest - 1;
+    (1..=5)
+        .filter_map(|len_bytes| {
+            let n = max.checked_sub(around + len_bytes)?;
+            (varint_len(n) == len_bytes).then_some(n)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The bytes a length takes on the wire.
+const fn varint_len(n: usize) -> usize {
+    let mut len = 1;
+    let mut rest = n >> 7;
+    while rest > 0 {
+        len += 1;
+        rest >>= 7;
+    }
+    len
 }
 
 /// What a request too large for node logic's frames (`node_max` bytes) is passed on as, and

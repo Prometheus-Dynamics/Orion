@@ -57,7 +57,7 @@ pub mod vision_health;
 pub mod vision_sync;
 
 pub use batch::{BATCH_HEADER_LEN, BatchError, BatchReader, BatchRecord, BatchWriter};
-pub use body::{Body, Bytes, Decode, List, decode_body, encode_body};
+pub use body::{Body, Bytes, Decode, List, body_frame_len, decode_body, encode_body};
 pub use calib::{
     CALIB_ACCEL_BIAS_MAX_MG, CALIB_ACK_LEN, CALIB_ACK_MAGIC, CALIB_ACK_VERSION,
     CALIB_FLAG_CLOCK_LOCKED, CALIB_FLAG_FACTORY, CALIB_FLAG_FIELD, CALIB_FLAG_FORCE_APPLY,

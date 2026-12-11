@@ -23,7 +23,8 @@ const DAMAGED: ClientError = ClientError::Protocol("a handshake message that doe
 
 fn send<B: Body>(transport: &mut Transport, body: &B) -> Result<(), ClientError> {
     let mut out = [0_u8; 512];
-    let len = encode_body(body, 0, &mut out).map_err(|_| ClientError::TooLarge)?;
+    let len = encode_body(body, 0, &mut out)
+        .map_err(|_| crate::measured(&|out| orion_wire::body::encode_fields(body, out), 512))?;
     transport.send(&out[..len], &[])
 }
 

@@ -24,7 +24,7 @@ fn pass(
         payload: Bytes(payload),
     };
     match send(&answer) {
-        Err(ClientError::TooLarge) => {}
+        Err(ClientError::TooLarge { .. }) => {}
         other => return other.map(drop),
     }
     if kind == kind::ACTION_RESULT {
@@ -141,7 +141,10 @@ mod tests {
         sent: &mut Vec<(u8, Vec<u8>)>,
     ) -> impl FnMut(&NodeAnswer<'_>) -> Result<u16, ClientError> + '_ {
         move |answer| {
-            encode_body(answer, 0, &mut vec![0; limit]).map_err(|_| ClientError::TooLarge)?;
+            encode_body(answer, 0, &mut vec![0; limit]).map_err(|_| ClientError::TooLarge {
+                size: orion_wire::body_frame_len(answer),
+                limit,
+            })?;
             sent.push((answer.kind, answer.payload.0.to_vec()));
             Ok(1)
         }

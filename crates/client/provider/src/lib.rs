@@ -323,8 +323,11 @@ impl Resource {
             actions: List::new(&actions),
             labels: List::new(&labels),
         };
-        let too_long = |_| ClientError::TooLarge;
         let mut attributes = vec![0_u8; 4096];
+        let too_long = |_| ClientError::TooLarge {
+            size: orion_wire::body::fields_len(&description),
+            limit: 4096,
+        };
         let len = encode_fields(&description, &mut attributes).map_err(too_long)?;
         let record = ResourceRecord {
             name: self.name.clone(),

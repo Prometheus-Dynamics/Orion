@@ -40,8 +40,13 @@ pub enum ClientError {
     Lost,
     /// Something arrived that is not the wire.
     Protocol(&'static str),
-    /// The frame does not fit what both sides agreed to.
-    TooLarge,
+    /// The frame does not fit what both sides agreed to, or this program's buffer.
+    TooLarge {
+        /// Its bytes, header and all.
+        size: usize,
+        /// The most a frame may have.
+        limit: usize,
+    },
     /// What a run answered does not fit a frame. The run was finished in its place as failed,
     /// saying this, and the session goes on.
     OutputTooLarge {
@@ -167,7 +172,11 @@ impl fmt::Display for ClientError {
             Self::Refused { error, detail } => write!(f, "refused: {error}: {detail}"),
             Self::Lost => f.write_str("the connection was lost"),
             Self::Protocol(what) => write!(f, "not the wire: {what}"),
-            Self::TooLarge => f.write_str("the frame is larger than both sides agreed to"),
+            Self::TooLarge { size, limit } => write!(
+                f,
+                "too large: {size} bytes against a limit of {limit}, the largest frame both sides \
+                 agreed to"
+            ),
             // As node logic says it to a caller (`orion_msg_actions::TooLarge`).
             Self::OutputTooLarge {
                 action,
@@ -397,7 +406,7 @@ mod tests {
             ClientError::Denied("refused this client's key"),
             ClientError::refused(Error::Busy, ""),
             ClientError::Protocol("a damaged frame"),
-            ClientError::TooLarge,
+            ClientError::TooLarge { size: 2, limit: 1 },
             ClientError::OutputTooLarge {
                 action: "a".into(),
                 size: 2,
