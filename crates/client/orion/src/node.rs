@@ -689,6 +689,7 @@ pub(crate) fn enroll(
     public_key: [u8; 32],
     name: &str,
     enrollment_key: Option<&[u8]>,
+    everything: bool,
 ) -> Result<Enrollment, ClientError> {
     state.borrow_mut().welcome = None;
     let made =
@@ -697,6 +698,7 @@ pub(crate) fn enroll(
         public_key: Bytes(&public_key),
         name,
         proof: Bytes(made.as_ref().map_or(&[][..], |made| &made[..])),
+        everything,
     })?;
     client.answered(seq, || state.borrow().welcome.is_some())?;
     state.borrow_mut().welcome.take().ok_or(ClientError::Lost)

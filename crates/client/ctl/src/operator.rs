@@ -41,7 +41,7 @@ fn key_from_hex(text: &str) -> Option<[u8; 32]> {
 }
 
 pub(crate) fn run(orion: &Orion, verb: Verb, args: &mut Args, out: &mut dyn Write) -> Done {
-    let (key, enrollment_key) = match verb {
+    let (key, enrollment_key, everything) = match verb {
         Verb::Ask(own) => {
             // From a file, so the secret is not on the command line for others to see.
             let secret = match args.option("--enrollment-key-file")? {
@@ -53,20 +53,24 @@ pub(crate) fn run(orion: &Orion, verb: Verb, args: &mut Args, out: &mut dyn Writ
                 ),
                 None => None,
             };
-            (own, secret)
+            (own, secret, false)
         }
         Verb::Enroll => {
             let text = args.word("the key to enroll, in hex")?;
             let key = key_from_hex(&text)
                 .ok_or_else(|| Usage(format!("{text} is not a key: 64 hex digits")))?;
-            (key, None)
+            (key, None, args.flag("--everything"))
         }
     };
     let name = args
         .option("--as")?
         .ok_or_else(|| Usage("an operator needs --as NAME, a name for people".to_owned()))?;
     args.done()?;
-    let answer = orion.enroll(key, &name, enrollment_key.as_deref())?;
+    let answer = if everything {
+        orion.enroll_with_everything(key, &name)?
+    } else {
+        orion.enroll(key, &name, enrollment_key.as_deref())?
+    };
     show(&answer, &key, out)?;
     if answer.state == OperatorState::Enrolled {
         Ok(())

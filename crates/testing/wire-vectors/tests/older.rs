@@ -57,3 +57,16 @@ fn a_board_that_sends_marked_fields_at_the_period_counts_no_wakes() {
     assert_eq!((state.skipped, state.missed, state.woken), (3, 4, 0));
     assert_eq!(state.fragments.iter().flatten().count(), 1);
 }
+
+#[test]
+fn an_older_tool_s_operator_enroll_asks_for_no_more_than_it_did() {
+    // OPERATOR_ENROLL as a tool sent it before `everything` was appended.
+    let old = (Bytes(b"pk"), "me", Bytes(b""));
+    let mut buf = [0_u8; 64];
+    let len = encode_fields(&old, &mut buf).expect("encode");
+    let new = orion_msg_peers::OperatorEnroll::decode(&buf[..len]).expect("decode");
+    assert_eq!(
+        (new.public_key.0, new.name, new.everything),
+        (&b"pk"[..], "me", false)
+    );
+}

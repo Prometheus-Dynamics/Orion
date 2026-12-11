@@ -146,6 +146,11 @@ body! {
         pub name: &'a str,
         /// Proof they hold the enrollment key, if there is one.
         pub proof: Bytes<'a>,
+        ;
+        /// Enrol it with everything, as a flash's seed is: read, every action, write and log
+        /// in. Only someone on the board may ask it: root, or, while the security switch is
+        /// off, any program on the board's own socket. Anyone else is refused `denied`.
+        pub everything: bool,
     }
 }
 

@@ -250,15 +250,11 @@ impl Keys {
             }
             let seed = dir.join(SEED_FILE);
             if let Some(key) = read_seed(&seed)? {
-                keys.revoked.remove(&key);
-                let mut operator = keys.new_operator(key, "flashed", OperatorState::Enrolled);
-                operator.read = true;
-                operator.all_actions = true;
-                if let Some(had) = keys.operators.get(&key) {
-                    operator.name.clone_from(&had.name);
-                }
-                keys.operators.insert(key, operator);
-                keys.save()?;
+                let name = keys
+                    .operators
+                    .get(&key)
+                    .map_or_else(|| "flashed".to_owned(), |had| had.name.clone());
+                keys.enroll_with_everything(key, &name)?;
                 // Taken once: the store has it now, and the file is not a standing grant.
                 std::fs::remove_file(&seed).map_err(KeysError::Store)?;
                 tracing::info!(
@@ -523,6 +519,26 @@ impl Keys {
             operator.actions.clone_from(&had.actions);
             operator.all_actions = had.all_actions;
         }
+        self.operators.insert(key, operator);
+        self.save()?;
+        Ok(&self.operators[&key])
+    }
+
+    /// Someone on the board enrolls `key` with everything, whatever it was before: read, every
+    /// action, write and log in. A flash's seed is enrolled this way.
+    ///
+    /// # Errors
+    ///
+    /// [`KeysError::Store`] if it can't be saved.
+    pub fn enroll_with_everything(
+        &mut self,
+        key: [u8; 32],
+        name: &str,
+    ) -> Result<&Operator, KeysError> {
+        self.revoked.remove(&key);
+        let mut operator = self.new_operator(key, name, OperatorState::Enrolled);
+        operator.read = true;
+        operator.all_actions = true;
         self.operators.insert(key, operator);
         self.save()?;
         Ok(&self.operators[&key])

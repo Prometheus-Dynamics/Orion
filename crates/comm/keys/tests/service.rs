@@ -110,10 +110,21 @@ impl Client {
         key: &[u8; 32],
         proof: &[u8],
     ) -> Result<(OperatorState, bool), Option<Error>> {
+        self.enroll_as(key, proof, false).await
+    }
+
+    /// The same, asking for everything or not.
+    async fn enroll_as(
+        &mut self,
+        key: &[u8; 32],
+        proof: &[u8],
+        everything: bool,
+    ) -> Result<(OperatorState, bool), Option<Error>> {
         let enroll = OperatorEnroll {
             public_key: Bytes(key),
             name: "alice",
             proof: Bytes(proof),
+            everything,
         };
         self.send(&enroll).await;
         let welcome: OperatorWelcome<'_> = self.recv().await?;
@@ -254,6 +265,78 @@ fn with_security_off_root_alone_records_an_operator_and_everyone_may_still_do_ev
                 .expect("alice")
                 .all_actions
         );
+    });
+}
+
+#[test]
+fn with_the_switch_off_a_program_on_the_board_enrolls_the_person_with_everything() {
+    run(async {
+        let (keys, connector) = board(Security::Off, None);
+        let person = Identity::generate().public();
+        let everything = |keys: &SharedKeys, key: [u8; 32]| {
+            let keys = keys.lock();
+            keys.operator(&KeyId(key))
+                .map(|op| (op.state, op.read, op.all_actions))
+        };
+        // Not from the network, nor by a key for itself: only someone on the board.
+        for who in [Principal::Operator(KeyId(person)), Principal::Anonymous] {
+            let mut other = Client::open(&connector, who).await;
+            assert_eq!(
+                other.enroll_as(&person, b"", true).await,
+                Err(Some(Error::Denied))
+            );
+        }
+        assert_eq!(everything(&keys, person), None);
+        // A program that is not root, as whoever turns the switch on runs: recorded.
+        let mut user = Client::open(&connector, USER).await;
+        assert_eq!(
+            user.enroll_as(&person, b"", true).await,
+            Ok((OperatorState::Enrolled, true))
+        );
+        assert_eq!(
+            everything(&keys, person),
+            Some((OperatorState::Enrolled, true, true))
+        );
+    });
+}
+
+#[test]
+fn with_the_switch_on_root_alone_enrolls_with_everything_even_a_revoked_key() {
+    run(async {
+        let (keys, connector) = board(Security::On, None);
+        let person = Identity::generate().public();
+        let mut user = Client::open(&connector, USER).await;
+        assert_eq!(
+            user.enroll_as(&person, b"", true).await,
+            Err(Some(Error::Denied))
+        );
+        let mut app = Client::open(
+            &connector,
+            Principal::App {
+                uid: 1000,
+                gid: 1000,
+            },
+        )
+        .await;
+        assert_eq!(
+            app.enroll_as(&person, b"", true).await,
+            Err(Some(Error::Denied))
+        );
+        assert!(keys.lock().operator(&KeyId(person)).is_none());
+        let mut root = Client::open(&connector, ROOT).await;
+        // Without it, what an administrator's enrol gives; with it, everything.
+        assert_eq!(
+            root.enroll(&person, b"").await,
+            Ok((OperatorState::Enrolled, false))
+        );
+        root.send(&PeerRevoke { key: KeyId(person) }).await;
+        assert_eq!(
+            root.enroll_as(&person, b"", true).await,
+            Ok((OperatorState::Enrolled, true))
+        );
+        assert!(!keys.lock().is_revoked(&person));
+        let mut operator = Client::open(&connector, Principal::Operator(KeyId(person))).await;
+        assert_eq!(operator.list().await, Ok(1));
     });
 }
 

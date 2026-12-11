@@ -620,7 +620,8 @@ fn peers(out: &mut Vec<Sample>) {
         OperatorEnroll {
             public_key: Bytes(b"pk"),
             name: "me",
-            proof: Bytes(&[])
+            proof: Bytes(&[]),
+            everything: true,
         }
     );
     let granted = [GrantedAction { name: "restart" }];

@@ -665,6 +665,7 @@ clock.set` (`read` for a read, `*` for a write, `login or shell:ACCOUNT` for a s
 | How | Result |
 | --- | --- |
 | An administrator on the board enrolls it (`OperatorEnroll` from root on the local socket) | Enrolled, whatever it was before |
+| Someone on the board enrolls it with `everything`: root, or any program on the board's socket while the switch is off | Enrolled, with everything, whatever it was before |
 | An operator proves it knows `enrollment.key` (a MAC over the node's name and its own key) | Enrolled |
 | An operator asks with no proof | Pending, for an administrator |
 | A flash leaves its key in `operator.seed` in `keys.dir` | Enrolled, with everything |
@@ -696,6 +697,16 @@ with what it was recorded as. It is how someone can get in once the switch is tu
 given `operators.read` and `operators.actions`, and no more: with the defaults it may read, and
 may not log in, run an action or send a file. A flash's seed (above) is enrolled with
 everything.
+
+**Letting the person in before the switch turns on.** `OperatorEnroll` with `everything` enrolls
+the key with everything, as a seed: read, every action, write and log in, whatever it was before
+(`Orion::enroll_with_everything`, `orion operator enroll KEY --as NAME --everything`). Root may
+ask it at any time. While the switch is off any program on the board's own socket may too,
+whatever its account: with the switch off it could log in as root over SSH anyway, so this gives
+it nothing it did not have, and it is how whoever turns the switch on, not running as root, enrols
+the person first. An operator, a tool on the network and, with the switch on, a program that is
+not root or is an app ("Apps", above) are refused `denied`, with words. The precheck (below) then
+finds an enrolled operator.
 
 Settings: `cluster` (`default`), `enrollment.key` (none: only an administrator enrolls),
 `operators.read` (`true`), `operators.actions` (none).

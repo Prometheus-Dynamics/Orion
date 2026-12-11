@@ -1021,6 +1021,7 @@ file      fetch NAME PATH [--bound BYTES] [--give-up MS]   a file offered on the
 file      offers                    what is offered on the board, and by whom
 operator  ask --as NAME [--enrollment-key-file PATH]   this operator's key (--key) asks to be let in
 operator  enroll KEY --as NAME                         root on the board lets a key in
+operator  enroll KEY --as NAME --everything            with everything, as a flash's seed (docs/comm.md)
 ```
 
 `--key FILE` is the operator's key, made there the first time: a network session is signed with

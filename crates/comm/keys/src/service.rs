@@ -113,7 +113,23 @@ impl Service for KeysService {
                 let mut keys = self.keys.lock();
                 let cluster = keys.cluster().to_owned();
                 let public = keys.identity().public();
+                let off = keys.security() == Security::Off;
                 let operator = match who {
+                    // Everything, as a flash's seed: asked by root, or by any program on the
+                    // board while the switch is off, when it could log in as root anyway. It
+                    // is how whoever turns the switch on lets the person in first.
+                    Principal::Local { uid, .. } if enroll.everything && (uid == 0 || off) => keys
+                        .enroll_with_everything(key, enroll.name)
+                        .map_err(store)?
+                        .clone(),
+                    _ if enroll.everything => {
+                        drop(keys);
+                        return cx.refuse(
+                            Error::Denied,
+                            "only someone on the board enrolls an operator with everything: \
+                             root, or a program on the board while the security switch is off",
+                        );
+                    }
                     // An administrator on the board says so. Recorded with security off too:
                     // it is how someone can get in once it is turned on.
                     Principal::Local { uid: 0, .. } => keys
@@ -121,7 +137,7 @@ impl Service for KeysService {
                         .map_err(store)?
                         .clone(),
                     // The open mode: everyone may do everything, and nothing is recorded.
-                    _ if keys.security() == Security::Off => Operator {
+                    _ if off => Operator {
                         key: orion_types::KeyId(key),
                         name: enroll.name.to_owned(),
                         state: OperatorState::Enrolled,
