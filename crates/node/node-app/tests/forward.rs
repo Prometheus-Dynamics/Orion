@@ -224,20 +224,34 @@ impl Right {
         Self::at_level(dir, port, left_key, orion_wire::INTERFACE_LEVEL)
     }
 
+    /// One with security off.
+    fn open(dir: &Path, left_key: [u8; 32]) -> Self {
+        let options = orion_stubs::Options {
+            security: Security::Off,
+            ..Self::options(None, orion_wire::INTERFACE_LEVEL)
+        };
+        Self::with(dir, options, left_key)
+    }
+
     /// One whose comm core names `level` in its welcome: an older node, below this build's.
     fn at_level(dir: &Path, port: Option<u16>, left_key: [u8; 32], level: u16) -> Self {
-        let board = Board::start_with(
-            dir,
-            orion_stubs::Options {
-                security: Security::On,
-                name: "right".to_owned(),
-                port,
-                for_node: true,
-                on_disk: true,
-                level,
-                ..orion_stubs::Options::default()
-            },
-        );
+        Self::with(dir, Self::options(port, level), left_key)
+    }
+
+    fn options(port: Option<u16>, level: u16) -> orion_stubs::Options {
+        orion_stubs::Options {
+            security: Security::On,
+            name: "right".to_owned(),
+            port,
+            for_node: true,
+            on_disk: true,
+            level,
+            ..orion_stubs::Options::default()
+        }
+    }
+
+    fn with(dir: &Path, options: orion_stubs::Options, left_key: [u8; 32]) -> Self {
+        let board = Board::start_with(dir, options);
         // The right node knows the left node's key: it is a peer.
         let trusted = board
             .keys()
@@ -524,5 +538,57 @@ fn an_action_on_another_node_runs_there_and_the_owner_may_restart() {
     // The owner is back, where it was. Runs go there again, with nothing done on the left.
     let _right_node = Right::start(&right_dir, Some(port), left_key);
     let again = finish(&caller, &call("blink", b"again")).expect("it runs again");
+    assert_eq!(again.output, b"AGAIN");
+}
+
+#[test]
+fn a_link_made_with_security_off_ends_when_it_is_turned_on() {
+    let (left_dir, right_dir) = (dir("turned-left"), dir("turned-right"));
+    let (left_key, _) = keys(&left_dir, &right_dir);
+    let record = left_dir.join("security");
+    std::fs::write(&record, "off\ngeneration 1\n").expect("record");
+    let left = Board::start_named(&left_dir, Security::Off, "left", None);
+    let mut left_settings = settings(&left_dir, "left");
+    left_settings.config.security = Security::Off;
+    left_settings.config.security_view = orion_config::SecurityView::read(&record);
+    let _left_logic = Logic::start(left_settings);
+    let right_node = Right::open(&right_dir, left_key);
+    let caller =
+        Orion::connect(&Address::Local(left.socket().to_owned()), "dashboard").expect("connect");
+    point(&caller, right_node.board.network().port());
+
+    // Off, a node nothing pins is run on.
+    let ran = finish(&caller, &call("blink", b"open")).expect("it runs");
+    assert_eq!(ran.output, b"OPEN");
+    let mut under_way = caller.run(&call("blink", b"slow")).expect("run");
+    assert!(matches!(
+        under_way.wait(Duration::from_secs(10)).expect("run"),
+        Some(Update::Doing(_))
+    ));
+
+    // Turned on as its owner does, by a rename over. The run on the node nothing pins ends,
+    // and the next is refused: the session that was there is not used again.
+    std::fs::write(left_dir.join("new"), "on\ngeneration 2\n").expect("record");
+    std::fs::rename(left_dir.join("new"), &record).expect("rename");
+    let ended = under_way.finish(Duration::from_secs(10)).expect("it ends");
+    assert_eq!(ended.outcome, Outcome::Failed, "{ended:?}");
+    match finish(&caller, &call("blink", b"")) {
+        Err(ClientError::Refused {
+            error: Error::Denied,
+            ..
+        }) => {}
+        other => panic!("expected denied, got {other:?}"),
+    }
+    // And off again, it is run on again.
+    std::fs::write(left_dir.join("new"), "off\ngeneration 3\n").expect("record");
+    std::fs::rename(left_dir.join("new"), &record).expect("rename");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let again = loop {
+        match finish(&caller, &call("blink", b"again")) {
+            Ok(again) => break again,
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(again.output, b"AGAIN");
 }

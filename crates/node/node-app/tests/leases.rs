@@ -368,3 +368,61 @@ fn with_security_on_a_lease_is_held_by_its_writers_principal_whatever_it_says() 
     let mut other = connect(&address, "other");
     assert_eq!(free(&mut other), Answer::Done);
 }
+
+#[test]
+fn security_turned_on_while_running_binds_the_leases_written_from_then_on() {
+    let dir = dir("leases-turned");
+    let record = dir.join("security");
+    let say = |text: &str| {
+        std::fs::write(dir.join("new"), text).expect("record");
+        std::fs::rename(dir.join("new"), &record).expect("rename");
+    };
+    say("off\ngeneration 1\n");
+    let board = Board::start_for_node(&dir);
+    let address = Address::Local(board.socket().to_owned());
+    let mut settings = settings(&dir);
+    settings.config.security_view = orion_config::SecurityView::read(&record);
+    let _logic = Logic::start(settings);
+    let driver = Orion::connect_with(
+        &address,
+        "camera-driver",
+        Options {
+            roles: Roles::CLIENT.and(Roles::PROVIDER),
+            ..Options::default()
+        },
+    )
+    .expect("connect");
+    let _camera = provide(&driver);
+    let mut detector = connect(&address, "detector");
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").expect("me"));
+    let bound = (format!("local:{uid}"), "workload:detector".to_owned());
+    let open = ("workload:detector".to_owned(), String::new());
+    // A lease is freed and written again until it is held as `want`: one written before the
+    // turn keeps its holder, which is not who its writer is after it.
+    let becomes = |detector: &mut Session, want: &(String, String)| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert_eq!(claim(detector, "workload:detector"), Answer::Done);
+            let held = lease(detector);
+            if held == *want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{held:?}");
+            assert_eq!(free(detector), Answer::Done);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert_eq!(claim(&mut detector, "workload:detector"), Answer::Done);
+    assert_eq!(lease(&mut detector), open);
+    assert_eq!(free(&mut detector), Answer::Done);
+    say("on\ngeneration 2\n");
+    becomes(&mut detector, &bound);
+    // The record going away does not turn it off; a record that says off does.
+    std::fs::remove_file(&record).expect("remove");
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(claim(&mut detector, "workload:detector"), Answer::Done);
+    assert_eq!(lease(&mut detector), bound);
+    say("off\ngeneration 3\n");
+    assert_eq!(free(&mut detector), Answer::Done);
+    becomes(&mut detector, &open);
+}

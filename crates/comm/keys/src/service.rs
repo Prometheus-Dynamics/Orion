@@ -113,37 +113,35 @@ impl Service for KeysService {
                 let mut keys = self.keys.lock();
                 let cluster = keys.cluster().to_owned();
                 let public = keys.identity().public();
-                let operator = if keys.security() == Security::Off {
+                let operator = match who {
+                    // An administrator on the board says so. Recorded with security off too:
+                    // it is how someone can get in once it is turned on.
+                    Principal::Local { uid: 0, .. } => keys
+                        .approve_operator(key, enroll.name)
+                        .map_err(store)?
+                        .clone(),
                     // The open mode: everyone may do everything, and nothing is recorded.
-                    Operator {
+                    _ if keys.security() == Security::Off => Operator {
                         key: orion_types::KeyId(key),
                         name: enroll.name.to_owned(),
                         state: OperatorState::Enrolled,
                         read: true,
                         actions: Vec::new(),
                         all_actions: true,
-                    }
-                } else {
-                    match who {
-                        // An administrator on the board says so.
-                        Principal::Local { uid: 0, .. } => keys
-                            .approve_operator(key, enroll.name)
-                            .map_err(store)?
-                            .clone(),
-                        // The operator itself, on a connection that proved it holds the key.
-                        Principal::Operator(own) if own.0 == key => {
-                            match keys.operator_asks(&self.node, key, enroll.name, &enroll.proof) {
-                                Ok(operator) => operator,
-                                Err(error @ KeysError::Waiting) => {
-                                    drop(keys);
-                                    return cx.refuse(Error::Busy, &error.to_string());
-                                }
-                                Err(_) => return Err(Error::Internal),
+                    },
+                    // The operator itself, on a connection that proved it holds the key.
+                    Principal::Operator(own) if own.0 == key => {
+                        match keys.operator_asks(&self.node, key, enroll.name, &enroll.proof) {
+                            Ok(operator) => operator,
+                            Err(error @ KeysError::Waiting) => {
+                                drop(keys);
+                                return cx.refuse(Error::Busy, &error.to_string());
                             }
+                            Err(_) => return Err(Error::Internal),
                         }
-                        // Anyone else may not speak for a key.
-                        _ => return Err(Error::Denied),
                     }
+                    // Anyone else may not speak for a key.
+                    _ => return Err(Error::Denied),
                 };
                 drop(keys);
                 let actions = granted(&operator);

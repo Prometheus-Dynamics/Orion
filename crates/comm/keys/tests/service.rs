@@ -210,6 +210,53 @@ fn with_security_off_a_tool_with_no_key_may_do_everything_and_nothing_is_recorde
     });
 }
 
+#[test]
+fn with_security_off_root_alone_records_an_operator_and_everyone_may_still_do_everything() {
+    run(async {
+        let (keys, connector) = board(Security::Off, None);
+        let alice = Identity::generate().public();
+        // What the trust store now gives it is what is said: the grants of one enrolled with
+        // security on.
+        let mut root = Client::open(&connector, ROOT).await;
+        assert_eq!(
+            root.enroll(&alice, b"").await,
+            Ok((OperatorState::Enrolled, false))
+        );
+        let holds = |keys: &SharedKeys| {
+            let keys = keys.lock();
+            let all: Vec<_> = keys.operators().map(|op| (op.key.0, op.state)).collect();
+            all
+        };
+        assert_eq!(holds(&keys), [(alice, OperatorState::Enrolled)]);
+        // Nobody else records one: not a program on the board, the key's own holder or a
+        // tool with no key, for its own key or for hers.
+        for who in [
+            USER,
+            Principal::Operator(KeyId([9; 32])),
+            Principal::Anonymous,
+        ] {
+            let mut other = Client::open(&connector, who).await;
+            assert_eq!(
+                other.enroll(&[9; 32], b"").await,
+                Ok((OperatorState::Enrolled, true))
+            );
+            assert_eq!(
+                other.enroll(&alice, b"").await,
+                Ok((OperatorState::Enrolled, true))
+            );
+            assert_eq!(other.list().await, Ok(1));
+        }
+        assert_eq!(holds(&keys), [(alice, OperatorState::Enrolled)]);
+        assert!(
+            !keys
+                .lock()
+                .operator(&KeyId(alice))
+                .expect("alice")
+                .all_actions
+        );
+    });
+}
+
 /// The initiator's side of the node handshake, as another node runs it.
 struct Initiator {
     identity: Identity,

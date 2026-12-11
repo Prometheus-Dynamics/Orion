@@ -33,6 +33,7 @@ mod send;
 mod served;
 #[cfg(feature = "slow")]
 pub mod slow;
+mod switch;
 
 use std::cell::RefCell;
 use std::io;
@@ -231,6 +232,7 @@ pub struct Node {
     /// When node logic started, in milliseconds after the epoch: said beside the records'
     /// revision, which starts again with it.
     started_ms: u64,
+    switch: switch::Switch,
     scratch: Vec<u8>,
 }
 
@@ -286,7 +288,7 @@ impl Node {
         })?;
         // The node's key and the peers it pins, which the comm core makes and keeps there.
         let keys_dir = settings.config.keys_dir.clone();
-        let check = settings.config.security != Security::Off;
+        let check = orion_dial::MustBePinned::new(settings.config.security != Security::Off);
         let audit = match &settings.audit {
             Some(config) => Some(
                 Audit::start(name.as_str(), config.clone()).map_err(|error| StartError {
@@ -301,7 +303,7 @@ impl Node {
         let dialer = orion_dial::Dialer {
             me: name.clone(),
             keys_dir,
-            check,
+            check: check.clone(),
             timeout: Duration::from_secs(3),
         };
         let links = orion_peer_links::PeerLinks::new(dialer.clone(), peers::Peers::KINDS).map_err(
@@ -343,7 +345,7 @@ impl Node {
             .records
             .resources_mut()
             .set_quiet_ms(settings.lease_quiet_ms);
-        logic.records.resources_mut().bind_holders(check);
+        logic.records.resources_mut().bind_holders(check.on());
         Ok(Self {
             settings,
             logic: Rc::new(RefCell::new(logic)),
@@ -352,6 +354,7 @@ impl Node {
             served_writing: None,
             unsaved_since: None,
             files_refused,
+            switch: switch::Switch::new(check),
             started_ms: u64::try_from(logic::wall().as_millis()).unwrap_or(u64::MAX),
             scratch: vec![0; 64 * 1024],
         })
@@ -625,6 +628,7 @@ impl Node {
             }
             let now = Instant::now();
             self.save_if_due(now);
+            self.follow_switch(now);
             // Never longer than the session's heartbeat needs to be looked after.
             let mut wait = Duration::from_millis(500);
             if let (Some(since), None) = (self.unsaved_since, &self.saving) {
@@ -737,6 +741,7 @@ impl Node {
                 }
             }
             self.save_if_due(Instant::now());
+            self.follow_switch(Instant::now());
             tokio::select! {
                 () = &mut stop => break 'run,
                 () = tokio::time::sleep(pause) => {}
@@ -772,12 +777,7 @@ pub fn run(settings: NodeSettings, unknown: &[orion_config::Warning]) -> Result<
     for warning in unknown {
         tracing::error!("{warning}: it is not read, and changes nothing");
     }
-    let view = &settings.config.security_view;
-    if view.fault.is_some() {
-        warn!("{view}");
-    } else {
-        info!("{view}");
-    }
+    switch::say(&settings.config.security_view);
     let failed = |what| move |error| StartError { what, error };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

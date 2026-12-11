@@ -11,6 +11,8 @@
 //! - No record: **off**, the default of a board nobody has secured.
 //! - A record that cannot be read, or is not those two lines: **on**. A board is never left
 //!   open because its record is damaged; the words say which file and what is wrong.
+//! - A record that goes away while a service runs with it **on** changes nothing: a board is
+//!   opened by a record that says off ([`SecurityView::turned`]).
 
 use std::fmt;
 use std::io;
@@ -61,6 +63,16 @@ impl SecurityView {
                 Err(fault) => view(Security::On, None, Some(fault)),
             },
         }
+    }
+
+    /// What the record says now, if the switch was turned since this was read. `None` when
+    /// it was not, whatever else about the record changed, and when it was on and the record
+    /// is gone: only a record that says off opens a board that is running with it on.
+    #[must_use]
+    pub fn turned(&self) -> Option<Self> {
+        let now = Self::read(&self.path);
+        let opened_by_nothing = now.security == Security::Off && now.generation.is_none();
+        (now.security != self.security && !opened_by_nothing).then_some(now)
     }
 }
 
@@ -155,6 +167,39 @@ mod tests {
                 "{damaged}"
             );
         }
+    }
+
+    #[test]
+    fn a_turn_is_seen_and_a_record_that_goes_away_does_not_open_the_board() {
+        let dir = Scratch::new("security-turned");
+        let path = dir.join("security");
+        // As its owner writes it: a new file, renamed over.
+        let say = |text: &str| {
+            std::fs::write(dir.join("new"), text).expect("write");
+            std::fs::rename(dir.join("new"), &path).expect("rename");
+        };
+        let none = SecurityView::read(&path);
+        assert_eq!(none.turned(), None);
+        say("off\ngeneration 1\n");
+        assert_eq!(none.turned(), None, "off either way");
+
+        say("on\ngeneration 2\n");
+        let on = none.turned().expect("turned on");
+        assert_eq!((on.security, on.generation), (Security::On, Some(2)));
+        say("on\ngeneration 3\n");
+        assert_eq!(on.turned(), None, "still on");
+        say("nonsense");
+        assert_eq!(on.turned(), None, "damaged is on");
+        std::fs::remove_file(&path).expect("remove");
+        assert_eq!(on.turned(), None, "gone does not turn it off");
+
+        say("off\ngeneration 4\n");
+        let off = on.turned().expect("turned off");
+        assert_eq!((off.security, off.generation), (Security::Off, Some(4)));
+        say("nonsense");
+        let damaged = off.turned().expect("damaged is on");
+        assert_eq!(damaged.security, Security::On);
+        assert!(damaged.fault.is_some());
     }
 
     #[test]

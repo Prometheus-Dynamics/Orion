@@ -49,7 +49,7 @@ puts it in recovery, with the setting and the reason as the status line.
 ## The security switch
 
 The switch is not a setting. Both services read it from the board's record,
-`/etc/board/security`, when they start, and log what it says:
+`/etc/board/security`, when they start and every second after, and log what it says:
 
 ```
 on
@@ -59,7 +59,25 @@ generation 3
 The first line is `on` or `off`; the second is the record's generation, which its writer raises
 each time. No file means off.
 A file that is there and cannot be read, or says anything else, means **on**, and both services
-say loudly which file and what is wrong with it. A `security` line in this file is ignored, with
+say loudly which file and what is wrong with it.
+
+**Turned while they run,** it is followed, within about two seconds:
+
+- **The comm core ends and its supervisor starts it again** (the systemd unit's
+  `Restart=always`, the BusyBox supervisor). Every session was let in under the switch as it
+  was, so every one ends, shells and SSH logins too, and is made again under the new one. The
+  board's ways in are away for as long as a restart of the comm core takes. Recovery does the
+  same. A program that embeds the comm core without a supervisor is left without it.
+- **Node logic goes on,** with the programs and runs it has. Turned on, its sessions to other
+  nodes end and are made again checked, and a run under way on another node over one ends,
+  failed. A lease written before a turn keeps the holder it was written with: to be held under
+  the other rule ([node.md](node.md), "With security on, a lease is its writer's"), the session
+  that wrote it or root frees it, and it is written again.
+- **Only a record that says off turns it off.** The file going away while the switch is on
+  changes nothing until the services are started again. Written again with the same switch it
+  is not a turn, whatever its generation.
+
+A `security` line in this file is ignored, with
 a warning that says where the switch is.
 
 ## The comm core

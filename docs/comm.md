@@ -663,7 +663,12 @@ enrolled again by asking or by proof. Only an administrator brings it back. A pe
 pinned to its first key: another key under the same name is refused.
 
 **With security off** none of this is consulted. The check admits everyone, a tool with no key is
-answered as an operator that may do everything, and nothing is recorded.
+answered as an operator that may do everything, and nothing is recorded, with one exception:
+root on the board's own socket enrolls an operator just as with security on, and is answered
+with what it was recorded as. It is how someone can get in once the switch is turned on. It is
+given `operators.read` and `operators.actions`, and no more: with the defaults it may read, and
+may not log in, run an action or send a file. A flash's seed (above) is enrolled with
+everything.
 
 Settings: `cluster` (`default`), `enrollment.key` (none: only an administrator enrolls),
 `operators.read` (`true`), `operators.actions` (none).

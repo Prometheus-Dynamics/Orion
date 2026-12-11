@@ -90,7 +90,7 @@ first time it is named). To be let in:
    address is refused, both keys shown: `orion+tcp://board:9200#<node key>`.
 
 Programs do the same through `Orion::enroll` ([client.md](client.md)). With security off none of
-this is needed or recorded.
+this is needed, and only what root enrolls on the board is recorded, for when it is turned on.
 
 ## A program
 

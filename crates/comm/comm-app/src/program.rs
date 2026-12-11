@@ -25,7 +25,30 @@ pub(crate) fn say_security(view: &orion_config::SecurityView) {
     }
 }
 
-/// Runs the comm core until `stop` finishes: starts it, tells `notifier` it is ready, says it
+/// Waits until the board's security switch is turned from what `view` found, and says so.
+///
+/// Every part of the comm core took the switch when it started, and a session was let in by
+/// it, so a turn is followed by the whole program ending and its supervisor starting it again:
+/// nothing that was let in under the one is there under the other. Seen twice, a second
+/// apart, so that the program asking for the turn has its answer first.
+#[cfg(any(feature = "systemd", feature = "recovery"))]
+pub(crate) async fn security_turned(view: &orion_config::SecurityView) {
+    let mut seen = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let Some(now) = view.turned() else {
+            seen = false;
+            continue;
+        };
+        if std::mem::replace(&mut seen, true) {
+            tracing::warn!("{now}: ending every session, to start again with it");
+            return;
+        }
+    }
+}
+
+/// Runs the comm core until `stop` finishes, or the board's security switch is turned
+/// (`orion_config::SecurityView::turned`): its supervisor starts it again. Starts it, tells `notifier` it is ready, says it
 /// is alive every `watchdog`, and says it is stopping at the end. Must be called inside a
 /// `LocalSet` on a current-thread runtime.
 ///
@@ -43,6 +66,7 @@ pub async fn run_until(
     watchdog: Option<Duration>,
     stop: impl Future<Output = ()>,
 ) -> Result<(), StartError> {
+    let view = settings.config.security_view.clone();
     let core = CommCore::start(settings).await?;
     let notifier = notifier.map(Rc::new);
     if let Some(notifier) = &notifier {
@@ -60,9 +84,12 @@ pub async fn run_until(
         }
         _ => None,
     };
-    stop.await;
+    let why = tokio::select! {
+        () = stop => "stopping",
+        () = security_turned(&view) => "the security switch was turned: starting again",
+    };
     if let Some(notifier) = &notifier {
-        notifier.stopping("stopping");
+        notifier.stopping(why);
     }
     if let Some(alive) = alive {
         alive.abort();

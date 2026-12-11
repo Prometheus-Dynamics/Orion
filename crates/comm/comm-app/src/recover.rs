@@ -313,6 +313,11 @@ pub fn run_or_recover(
         let mut interrupt =
             signal(SignalKind::interrupt()).map_err(|error| crate::failed("signals", error))?;
         let notifier = systemd::Notifier::from_env();
+        // As `recover` reads it.
+        let view = settings.as_ref().map_or_else(
+            |_| orion_config::SecurityView::read(&with.security_view),
+            |settings| settings.config.security_view.clone(),
+        );
         let recovery = match settings {
             Ok(settings) => {
                 let stop = async {
@@ -343,6 +348,7 @@ pub fn run_or_recover(
         tokio::select! {
             _ = terminate.recv() => info!("asked to stop"),
             _ = interrupt.recv() => info!("interrupted"),
+            () = crate::program::security_turned(&view) => {}
         }
         if let Some(notifier) = &notifier {
             notifier.stopping("stopping");

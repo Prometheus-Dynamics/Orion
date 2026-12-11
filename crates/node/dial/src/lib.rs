@@ -10,6 +10,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use orion_connect::{Address, ClientError, Identity, Options, Patience, Roles, Session};
@@ -21,6 +23,30 @@ const IDENTITY_FILE: &str = "node-identity.ed25519";
 /// The comm core's trust file, which names the peers and their keys.
 const TRUST_FILE: &str = "trust";
 
+/// Whether a node must be pinned to be connected to: with security on, it must. Its copies
+/// are one switch, so turning it reaches every dialer made with it.
+#[derive(Clone, Debug)]
+pub struct MustBePinned(Arc<AtomicBool>);
+
+impl MustBePinned {
+    /// The switch, at `on`.
+    #[must_use]
+    pub fn new(on: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(on)))
+    }
+
+    /// Turns it.
+    pub fn turn(&self, on: bool) {
+        self.0.store(on, Ordering::Release);
+    }
+
+    /// Whether it is on.
+    #[must_use]
+    pub fn on(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// How to reach other nodes as this one.
 #[derive(Clone, Debug)]
 pub struct Dialer {
@@ -29,8 +55,9 @@ pub struct Dialer {
     /// Where the node's key and the trust file are.
     pub keys_dir: PathBuf,
     /// Whether a node must be pinned: with security on, a node the trust file does not name
-    /// is not connected to.
-    pub check: bool,
+    /// is not connected to. A session made while it was off is its holder's to end when it is
+    /// turned on.
+    pub check: MustBePinned,
     /// How long connecting may take: one try.
     pub timeout: Duration,
 }
@@ -51,7 +78,7 @@ impl Dialer {
         roles: Roles,
     ) -> Result<Session, ClientError> {
         let key = pinned(&self.keys_dir.join(TRUST_FILE), node)?;
-        if self.check && key.is_none() {
+        if self.check.on() && key.is_none() {
             return Err(ClientError::Denied(
                 "the trust file pins no key for that node",
             ));

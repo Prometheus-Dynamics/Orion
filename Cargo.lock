@@ -1948,6 +1948,8 @@ version = "1.0.1-dev"
 dependencies = [
  "orion-connect",
  "orion-dial",
+ "orion-scratch",
+ "orion-stubs",
  "orion-types",
  "orion-wire",
  "rustix",

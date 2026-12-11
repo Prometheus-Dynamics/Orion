@@ -264,6 +264,7 @@ impl Helper {
             if self.stopped.load(Ordering::Acquire) {
                 return;
             }
+            let checked = self.dialer.check.on();
             match self
                 .dialer
                 .dial(&self.node, &self.address, "sync", Roles::CLIENT)
@@ -277,7 +278,7 @@ impl Helper {
                     said = false;
                     self.up.store(true, Ordering::Release);
                     self.heard(Heard::Up(self.node.clone()));
-                    let ended = self.serve(session);
+                    let ended = self.serve(session, checked);
                     self.up.store(false, Ordering::Release);
                     if !self.stopped.load(Ordering::Acquire) {
                         self.heard(Heard::Down(self.node.clone()));
@@ -307,13 +308,20 @@ impl Helper {
         }
     }
 
-    fn serve(&self, mut session: Session) -> Ended {
+    /// Serves `session` until it ends. One made with nothing `checked` ends when security is
+    /// turned on.
+    fn serve(&self, mut session: Session, checked: bool) -> Ended {
         let poll_wait = (session.welcomed().heartbeat / 2)
             .min(IDLE)
             .max(Duration::from_millis(20));
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return Ended::Stopped;
+            }
+            if !checked && self.dialer.check.on() {
+                return Ended::Lost(ClientError::Denied(
+                    "security was turned on, and the node was not checked when connecting",
+                ));
             }
             // Everything that came is handled before waiting again.
             loop {

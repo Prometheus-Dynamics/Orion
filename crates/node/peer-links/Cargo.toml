@@ -19,5 +19,9 @@ orion-wire = { path = "../../core/wire" }
 rustix = { version = "1", default-features = false, features = ["std", "event", "time"] }
 tracing.workspace = true
 
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+orion-stubs = { path = "../../testing/stubs" }
+
 [lints]
 workspace = true

@@ -44,6 +44,9 @@ mod shell;
 #[cfg(all(feature = "shell", feature = "recovery", feature = "link-usb"))]
 #[path = "signed_link.rs"]
 mod signed_link;
+#[cfg(feature = "recovery")]
+#[path = "switch.rs"]
+mod switch;
 #[cfg(all(feature = "ws", feature = "ssh", feature = "nt4"))]
 #[path = "ways.rs"]
 mod ways;

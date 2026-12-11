@@ -85,6 +85,7 @@ impl Link {
             dialer,
             events,
             session: None,
+            checked: false,
             running: BTreeMap::new(),
             idle_since: Instant::now(),
         };
@@ -109,6 +110,8 @@ struct Helper {
     dialer: Dialer,
     events: Sender<Event>,
     session: Option<Session>,
+    /// Whether security was on when the session was made.
+    checked: bool,
     /// The `seq` each run was asked with, to match a refusal.
     running: BTreeMap<u64, u16>,
     idle_since: Instant,
@@ -132,6 +135,7 @@ impl Helper {
         if self.session.is_some() {
             return Ok(());
         }
+        self.checked = self.dialer.check.on();
         let session = self
             .dialer
             .dial(&self.node, address, "node", Roles::CLIENT)?;
@@ -293,7 +297,13 @@ impl Helper {
             } else {
                 Duration::from_secs(3600)
             };
-            match commands.recv_timeout(wait) {
+            let received = commands.recv_timeout(wait);
+            if self.session.is_some() && !self.checked && self.dialer.check.on() {
+                self.lost(&ClientError::Denied(
+                    "security was turned on, and the node was not checked when connecting",
+                ));
+            }
+            match received {
                 Ok(command) => {
                     self.command(command);
                     continue;
