@@ -88,6 +88,7 @@ The name in brackets is the cargo feature that carries the part.
 | --- | --- | --- |
 | `socket.mode` | `0660` | its permission bits: who on the board can connect at all |
 | `socket.node_uids` | none | users whose programs may be the node logic, besides root |
+| `socket.app_groups` | none | the groups, by name or number, whose programs are apps: kept, with security on, to what an app may do (`docs/comm.md`, "Apps") |
 | `peer.listen` | off | where other nodes and people's tools connect (`tcp`) |
 | `peer.interface` | any | the network interfaces `peer.listen` takes connections from, one listener kept to each (`usb0, eth0`); needs `peer.listen` |
 | `comm.*`, `topics.*` | | the server's and the broker's limits |

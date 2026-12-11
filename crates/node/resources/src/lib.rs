@@ -358,6 +358,12 @@ impl Resources {
             .collect()
     }
 
+    /// The session that provides `resource` now.
+    #[must_use]
+    pub fn provider(&self, resource: &str) -> Option<u32> {
+        self.providers.get(resource).copied()
+    }
+
     /// Marks lost every resource of this node that nobody provides now. How many that was.
     pub fn lose_unprovided(&mut self, store: &mut Store, wall_ms: u64) -> usize {
         self.mine(store)

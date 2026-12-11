@@ -22,6 +22,7 @@
 #![cfg(target_os = "linux")]
 
 mod answer;
+mod apps;
 mod clock;
 mod logic;
 mod peers;

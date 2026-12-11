@@ -60,6 +60,13 @@ pub enum Who {
     Peer(String),
     /// A device on a link.
     Device(String),
+    /// A program on the board that is not trusted as the rest of it is.
+    App {
+        /// User id.
+        uid: u32,
+        /// Group id.
+        gid: u32,
+    },
 }
 
 impl From<&Principal> for Who {
@@ -73,6 +80,10 @@ impl From<&Principal> for Who {
             Principal::Operator(key) => Self::Operator(key.0),
             Principal::Peer(name) => Self::Peer(name.to_string()),
             Principal::Device(name) => Self::Device(name.to_string()),
+            Principal::App { uid, gid } => Self::App {
+                uid: *uid,
+                gid: *gid,
+            },
         }
     }
 }
@@ -89,6 +100,10 @@ impl Who {
             Self::Operator(key) => Principal::Operator(KeyId(*key)),
             Self::Peer(name) => Principal::Peer(NodeName::new(name).ok()?),
             Self::Device(name) => Principal::Device(DeviceName::new(name).ok()?),
+            Self::App { uid, gid } => Principal::App {
+                uid: *uid,
+                gid: *gid,
+            },
         })
     }
 }

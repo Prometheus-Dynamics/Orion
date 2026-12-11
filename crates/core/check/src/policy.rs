@@ -11,7 +11,7 @@ impl Admits {
     pub const NOBODY: Self = Self(0);
     /// Root on this board.
     pub const ROOT: Self = Self(PrincipalClass::Root as u8);
-    /// Any program on this board.
+    /// Any program on this board but an app.
     pub const LOCAL: Self = Self(PrincipalClass::Root as u8 | PrincipalClass::Local as u8);
     /// Enrolled operators.
     pub const OPERATOR: Self = Self(PrincipalClass::Operator as u8);
@@ -19,8 +19,11 @@ impl Admits {
     pub const PEER: Self = Self(PrincipalClass::Peer as u8);
     /// Devices on links.
     pub const DEVICE: Self = Self(PrincipalClass::Device as u8);
+    /// Apps: programs on this board that are not trusted as the rest of it is. No other set
+    /// here but [`Admits::ANYONE`] holds them: what an app may do says so.
+    pub const APP: Self = Self(PrincipalClass::App as u8);
     /// Everybody, including callers nothing is known about.
-    pub const ANYONE: Self = Self(0x3F);
+    pub const ANYONE: Self = Self(0x7F);
 
     /// Both sets.
     #[must_use]

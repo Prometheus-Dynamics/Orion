@@ -247,6 +247,8 @@ impl FollowerState {
             let cmd = sh.f0_cmd.load(Ordering::Acquire);
             if cmd != self.last_f0_cmd
                 && let Some(prev) = self.last_frame
+                // One of an earlier term is refused as that, not as sent twice.
+                && prev.epoch == self.elector.current_term()
             {
                 self.last_f0_cmd = cmd;
                 // Inject 1 duplicate seq, 1 out-of-order seq, and 1 CRC-tampered VS!

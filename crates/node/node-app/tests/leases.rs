@@ -26,7 +26,7 @@ fn dir(name: &str) -> Scratch {
     Scratch::new(&format!("node-{name}"))
 }
 
-fn settings(dir: &Path) -> NodeSettings {
+pub(crate) fn settings(dir: &Path) -> NodeSettings {
     let mut source = orion_config::Source::parse("", []).expect("no settings");
     let mut settings = NodeSettings::from_source(&mut source).expect("defaults");
     settings.config.socket = dir.join("orion.sock");
@@ -39,13 +39,13 @@ fn settings(dir: &Path) -> NodeSettings {
 }
 
 /// Node logic in a thread of its own, until dropped.
-struct Logic {
+pub(crate) struct Logic {
     kill: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Logic {
-    fn start(settings: NodeSettings) -> Self {
+    pub(crate) fn start(settings: NodeSettings) -> Self {
         let (kill, killed) = oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -105,13 +105,13 @@ fn provide(orion: &Orion) -> Resource {
 
 /// How a request was answered: done, or refused with a code and words.
 #[derive(Debug, PartialEq, Eq)]
-enum Answer {
+pub(crate) enum Answer {
     Done,
     Refused(u16, String),
 }
 
 /// Pumps `session` until the answer to `seq`.
-fn answer(session: &mut Session, seq: u16) -> Answer {
+pub(crate) fn answer(session: &mut Session, seq: u16) -> Answer {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let Some(frame) = session.next(Duration::from_millis(50)).expect("session") else {

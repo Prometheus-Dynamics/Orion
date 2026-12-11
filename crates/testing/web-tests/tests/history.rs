@@ -54,17 +54,19 @@ try {{
   if (HISTORY_LEVEL === undefined || TooOld === undefined) throw new Error("a client without history");
   const orion = await Orion.connect(ws, "page");
 
-  // The last ten seconds: the minute-old one passed over. The cursor is kept as it was when
+  // The last thirty seconds: the minute-old one passed over, and the nine published now, when
+  // the page is there to ask, however long it took to come. The cursor is kept as it was when
   // two of the three at one time had been read. Then one published since.
   const within = [];
   const withinEnded = [];
   let cursor = null;
   let level = null;
+  await fetch("/now");
   level = await orion.subscribe("tank.level", (sample) => {{
     into(within, withinEnded)(sample);
     if (sample.field === 0 && value(sample) === 7) cursor = level.cursor();
-  }}, {{ withinMs: 10000 }});
-  await until("nine from the last ten seconds", () => within.length >= 9);
+  }}, {{ withinMs: 30000 }});
+  await until("nine from the last thirty seconds", () => within.length >= 9);
   await publish(10);
   const first = await read(within, withinEnded, 10);
   level.close();
@@ -126,6 +128,28 @@ try {{
     )
 }
 
+/// What the page has the board publish.
+enum Ask {
+    /// The nine the page's first subscription is to get.
+    Now,
+    /// One value.
+    One(FieldId, i64),
+}
+
+impl Ask {
+    /// What the page asks at `path`, if it asks that something be published.
+    fn at(path: &str) -> Option<Self> {
+        if path == "/now" {
+            return Some(Self::Now);
+        }
+        let (field, value) = path
+            .strip_prefix("/publish?")
+            .map(|value| (FieldId(0), value))
+            .or_else(|| path.strip_prefix("/end?").map(|mark| (FieldId(1), mark)))?;
+        Some(Self::One(field, value.parse().ok()?))
+    }
+}
+
 /// Serves the page and the client it imports, takes the page's report, and has the board
 /// publish when the page asks, answering once it has.
 fn serve(
@@ -134,7 +158,7 @@ fn serve(
     client: String,
     report: mpsc::Sender<String>,
     waiting: Waiting,
-    publish: mpsc::Sender<(FieldId, i64, mpsc::Sender<()>)>,
+    publish: mpsc::Sender<(Ask, mpsc::Sender<()>)>,
 ) {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
@@ -149,18 +173,12 @@ fn serve(
             let (kind, body) = if let Some(query) = path.strip_prefix("/done?") {
                 let _ = report.send(query.to_owned());
                 ("text/plain", String::from("ok"))
-            } else if let Some((field, value)) = path
-                .strip_prefix("/publish?")
-                .map(|value| (FieldId(0), value))
-                .or_else(|| path.strip_prefix("/end?").map(|mark| (FieldId(1), mark)))
-            {
+            } else if let Some(ask) = Ask::at(&path) {
                 let (done, published) = mpsc::channel();
-                if let Ok(value) = value.parse() {
-                    let _ = publish.send((field, value, done));
-                    // Answered once published; an error at once if the sensor has gone. No
-                    // bound of the clock's: the test's, on usable time, is the ceiling.
-                    let _ = published.recv();
-                }
+                let _ = publish.send((ask, done));
+                // Answered once published; an error at once if the sensor has gone. No bound
+                // of the clock's: the test's, on usable time, is the ceiling.
+                let _ = published.recv();
                 ("text/plain", String::from("ok"))
             } else if waiting.heard(&path) {
                 ("text/plain", String::from("ok"))
@@ -185,10 +203,11 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
     let board = Board::start("web-history");
     let socket = board.socket().to_owned();
 
-    // A sensor on the board: a minute-old 0, then 1 to 5 now, then 6, 7 and 8 at one time and
-    // 9 a microsecond later. After that it publishes what the page asks it to, now.
+    // A sensor on the board: a minute-old 0. Then, when the page asks, 1 to 5 now, 6, 7 and 8
+    // at one time and 9 a microsecond later, and after that what else the page asks for.
     let (ready, is_ready) = mpsc::channel();
-    let (publish, to_publish) = mpsc::channel::<(FieldId, i64, mpsc::Sender<()>)>();
+    let (publish, to_publish) = mpsc::channel::<(Ask, mpsc::Sender<()>)>();
+    let (tied, tie_is) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
     let sensor = std::thread::spawn(move || {
@@ -214,18 +233,23 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
             0,
             SampleTime::from_nanos(SampleTime::now().as_nanos() - 60_000_000_000),
         );
-        for value in 1..=5 {
-            put(FieldId(0), value, SampleTime::now());
-        }
-        let tie = SampleTime::now().as_nanos() + 1;
-        for value in 6..=8 {
-            put(FieldId(0), value, SampleTime::from_nanos(tie));
-        }
-        put(FieldId(0), 9, SampleTime::from_nanos(tie + 1000));
-        ready.send(tie).expect("ready");
+        ready.send(()).expect("ready");
         while !stopping.load(Ordering::Relaxed) {
-            if let Ok((field, value, done)) = to_publish.try_recv() {
-                put(field, value, SampleTime::now());
+            if let Ok((ask, done)) = to_publish.try_recv() {
+                match ask {
+                    Ask::Now => {
+                        for value in 1..=5 {
+                            put(FieldId(0), value, SampleTime::now());
+                        }
+                        let tie = SampleTime::now().as_nanos() + 1;
+                        for value in 6..=8 {
+                            put(FieldId(0), value, SampleTime::from_nanos(tie));
+                        }
+                        put(FieldId(0), 9, SampleTime::from_nanos(tie + 1000));
+                        let _ = tied.send(tie);
+                    }
+                    Ask::One(field, value) => put(field, value, SampleTime::now()),
+                }
                 let _ = done.send(());
             }
             // Not a sleep: a program that goes quiet on its session is taken for dead.
@@ -233,7 +257,7 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
         }
     });
     // Ten seconds the test could use, not of the clock (orion-usable).
-    let tie = Bound::new(Duration::from_secs(10))
+    Bound::new(Duration::from_secs(10))
         .recv(&is_ready)
         .unwrap_or_else(|over| panic!("the sensor did not publish: {over}"));
 
@@ -262,6 +286,7 @@ fn the_web_client_asks_for_history_by_time_count_and_cursor_in_a_browser() {
     let result =
         result.unwrap_or_else(|over| panic!("the page did not report: {over}; {}", waiting.said()));
     println!("the page reported: {result}");
+    let tie = tie_is.recv().expect("the page asked for the nine");
 
     let history = |values: std::ops::RangeInclusive<i64>| {
         values

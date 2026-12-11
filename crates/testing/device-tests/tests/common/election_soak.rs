@@ -231,12 +231,6 @@ impl Shared {
             .all(|e| e.load(Ordering::Acquire) == peer_id)
     }
 
-    pub fn healthy_peers_agree_on(&self, peer_id: u32) -> bool {
-        self.elected[1..]
-            .iter()
-            .all(|e| e.load(Ordering::Acquire) == peer_id)
-    }
-
     pub fn min_fault_cleared_cnt(&self) -> u32 {
         self.peer_fault_cleared_cnt
             .iter()

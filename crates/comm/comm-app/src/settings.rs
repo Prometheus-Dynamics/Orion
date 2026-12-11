@@ -38,6 +38,9 @@ pub struct CommSettings {
     /// `socket.node_uids`: the users whose programs may be this board's node logic, besides
     /// root.
     pub node_uids: Vec<u32>,
+    /// `socket.app_groups`: the groups whose programs are apps, by name or number: not
+    /// trusted as the rest of the board is, with security on.
+    pub app_groups: Vec<String>,
     /// `status.interval_ms`: how often the board's vital signs are read while someone watches.
     pub status_interval: Duration,
     /// `time.*`: time sync.
@@ -302,6 +305,7 @@ impl CommSettings {
             keys: KeysConfig::from_source(source, &config.keys_dir)?,
             socket_mode,
             node_uids: source.list("socket.node_uids")?,
+            app_groups: source.list("socket.app_groups")?,
             status_interval,
             peer_interfaces,
             listen_retry: orion_server::Retry::default(),

@@ -57,6 +57,8 @@ impl AuditConfig {
 pub enum Who<'a> {
     /// A program on this board, by user id.
     Local(u32),
+    /// An app on this board, by user id.
+    App(u32),
     /// A person's tool, by key.
     Operator(&'a str),
     /// Another node.
@@ -113,6 +115,9 @@ impl Entry<'_> {
         match self.who {
             Who::Local(uid) => {
                 let _ = write!(line, "\"local:{uid}\"");
+            }
+            Who::App(uid) => {
+                let _ = write!(line, "\"app:{uid}\"");
             }
             Who::Operator(key) => quote(&mut line, &format!("operator:{key}")),
             Who::Peer(name) => quote(&mut line, &format!("peer:{name}")),

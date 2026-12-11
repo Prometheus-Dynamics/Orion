@@ -17,6 +17,7 @@ const USER: Principal = Principal::Local {
     uid: 1000,
     gid: 1000,
 };
+const APP: Principal = Principal::App { uid: 907, gid: 990 };
 const ROOT: Principal = Principal::Local { uid: 0, gid: 0 };
 
 fn run(test: impl Future<Output = ()>) {
@@ -408,6 +409,42 @@ fn run_test_secure(security: Security, refused: bool) {
         let seq = caller.send(&run_of("open", fan())).await;
         let (_, passed, passed_kind, _) = node.passed().await;
         assert_eq!((passed, passed_kind), (seq, kind::ACTION_RUN));
+    });
+}
+
+#[test]
+fn an_app_runs_what_admits_apps_and_opens_no_one_elses_action_by_asking_for_it_first() {
+    run(async {
+        let board = board_with(Security::On);
+        let mut node = node(&board).await;
+        let mut app = Client::open(board.connect(APP), Roles::CLIENT).await;
+        let mut owner = Client::open(board.connect(USER), Roles::CLIENT).await;
+
+        // Asked for by the app first, and by its owner, before node logic has answered either.
+        app.send(&register("wipe", Admits::ANYONE)).await;
+        node.passed().await;
+        owner.send(&register("wipe", Admits::LOCAL)).await;
+        node.passed().await;
+        let wipe = app.send(&run_of("wipe", fan())).await;
+        assert_eq!(app.refused(wipe).await, Error::Denied);
+
+        // What admits apps is an app's to run; what is not registered here is not.
+        owner
+            .send(&register("look", Admits::LOCAL.and(Admits::APP)))
+            .await;
+        node.passed().await;
+        let look = app.send(&run_of("look", fan())).await;
+        let (_, seq, kind, _) = node.passed().await;
+        assert_eq!((seq, kind), (look, kind::ACTION_RUN));
+        let other = app.send(&run_of("other", fan())).await;
+        assert_eq!(app.refused(other).await, Error::Denied);
+
+        // An app's own action is its own to open.
+        app.send(&register("own", Admits::LOCAL)).await;
+        node.passed().await;
+        let own = owner.send(&run_of("own", fan())).await;
+        let (_, seq, kind, _) = node.passed().await;
+        assert_eq!((seq, kind), (own, kind::ACTION_RUN));
     });
 }
 

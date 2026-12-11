@@ -42,14 +42,18 @@ pub struct BrokerConfig {
     pub subscribe: Policy,
 }
 
+/// Every program on the board.
+const LOCAL_OR_APP: Admits = Admits::LOCAL.and(Admits::APP);
+
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
             max_bytes: 16 << 20,
             max_topics: 1024,
-            // Programs on the board, other nodes and devices publish. People's tools read.
-            declare: Policy::new(Admits::LOCAL.and(Admits::PEER).and(Admits::DEVICE)),
-            subscribe: Policy::new(Admits::LOCAL.and(Admits::PEER).and(Admits::OPERATOR)),
+            // Programs on the board, apps among them, other nodes and devices publish. People's
+            // tools read.
+            declare: Policy::new(LOCAL_OR_APP.and(Admits::PEER).and(Admits::DEVICE)),
+            subscribe: Policy::new(LOCAL_OR_APP.and(Admits::PEER).and(Admits::OPERATOR)),
         }
     }
 }
@@ -112,6 +116,9 @@ pub struct Topic {
     pub declare: Vec<u8>,
     /// Its ring. `None` while subscribers wait for a publisher.
     pub ring: Option<Ring>,
+    /// The app, by user id, whose declaration the ring is, if it is an app's: it has the
+    /// ring's write end, and no other program is given it.
+    pub(crate) app: Option<u32>,
     /// The session publishing it, if one is.
     pub publisher: Option<SessionId>,
     /// Whether the publisher was given the ring. If not, it sends samples as messages.
@@ -412,6 +419,7 @@ impl Topics {
             node: node.cloned(),
             declare: Vec::new(),
             ring: None,
+            app: None,
             publisher: None,
             publisher_shared: false,
             subscribers: Vec::new(),

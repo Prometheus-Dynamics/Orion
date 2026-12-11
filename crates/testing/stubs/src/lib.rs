@@ -73,6 +73,10 @@ pub struct Options {
     /// test's own account. None by default: no shell service, and an open is refused as a kind
     /// the board does not know.
     pub shell: Option<PathBuf>,
+    /// Whether there is a second socket, [`Board::app_socket`], where every program is an app
+    /// ([`Principal::App`]) unless it runs as root. With security off there is none in a real
+    /// comm core; here it is as asked.
+    pub apps: bool,
 }
 
 impl Default for Options {
@@ -89,6 +93,7 @@ impl Default for Options {
             enrollment_key: None,
             level: Limits::default().level,
             shell: None,
+            apps: false,
         }
     }
 }
@@ -109,6 +114,11 @@ pub struct Board {
     /// The directory [`Board::start`] made, removed when the board is dropped. Last, so it
     /// goes after the thread has stopped.
     scratch: Option<Scratch>,
+}
+
+/// Where apps connect, on a board whose socket is `socket`. As short as the socket's own path.
+fn apps_at(socket: &Path) -> PathBuf {
+    socket.with_file_name("apps.sock")
 }
 
 /// What a test asks of the action router: each answers with the list's instance.
@@ -360,6 +370,7 @@ impl Board {
             enrollment_key,
             level,
             shell,
+            apps,
         } = options;
         use std::os::unix::fs::MetadataExt;
         // Whoever owns the directory runs the test, and may be the node logic.
@@ -501,6 +512,15 @@ impl Board {
                     });
                 }
                 let unix = UnixCarrier::bind(&path, Some(0o600), &node_uids).expect("socket");
+                if apps {
+                    // The group a program of the test's runs as, which is this one's.
+                    let me = std::fs::metadata("/proc/self").expect("this process");
+                    let apps = UnixCarrier::bind(&apps_at(&path), Some(0o600), &[])
+                        .expect("the apps' socket")
+                        .with_apps(&[me.gid()]);
+                    let serving = comm.clone();
+                    tokio::task::spawn_local(async move { serving.serve(apps).await });
+                }
                 let options = TcpOptions {
                     security,
                     keys: board_keys,
@@ -599,6 +619,12 @@ impl Board {
     #[must_use]
     pub fn node_logic_instance(&self) -> u64 {
         self.ask(Control::Instance)
+    }
+
+    /// The socket of a board with [`Options::apps`] where every program is an app.
+    #[must_use]
+    pub fn app_socket(&self) -> PathBuf {
+        apps_at(&self.socket)
     }
 
     /// The board's socket.

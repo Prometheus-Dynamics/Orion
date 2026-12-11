@@ -253,6 +253,36 @@ mod tests {
     }
 
     #[test]
+    fn an_app_is_let_in_by_what_names_apps_and_by_nothing_that_names_programs_on_the_board() {
+        const APP: Principal = Principal::App { uid: 907, gid: 990 };
+        let check = Check::new(Security::On);
+        let all = [
+            Admits::ROOT,
+            Admits::LOCAL,
+            Admits::OPERATOR,
+            Admits::PEER,
+            Admits::DEVICE,
+        ];
+        for admits in all {
+            let policy = Policy::new(admits).without_grant();
+            assert!(check.decide(&APP, Ping, &policy).is_err(), "{admits:?}");
+        }
+        for admits in [Admits::APP, Admits::ANYONE, Admits::LOCAL.and(Admits::APP)] {
+            for policy in [Policy::new(admits), Policy::new(admits).without_grant()] {
+                assert!(check.decide(&APP, Ping, &policy).is_ok(), "{admits:?}");
+            }
+        }
+        // And what names apps lets in no one else.
+        assert!(
+            check
+                .decide(&USER, Ping, &Policy::new(Admits::APP))
+                .is_err()
+        );
+        let off = Check::new(Security::Off);
+        assert!(off.decide(&APP, Ping, &Policy::new(Admits::NOBODY)).is_ok());
+    }
+
+    #[test]
     fn policy_decides_by_class() {
         let check = Check::new(Security::On);
         let root_only = Policy::new(Admits::ROOT);

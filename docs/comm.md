@@ -124,6 +124,33 @@ program on the board connects once and keeps the connection.
 - A send the socket takes only part of is finished as plain bytes, so a reader that is a little
   behind still gets every frame whole.
 
+### Apps
+
+An app is a program on the board that is not trusted as the rest of it is: an add-on. With
+security on, a program whose group is one `socket.app_groups` names is one
+(`Principal::App`, `app:<uid>` in the audit log), and a policy that admits programs on the
+board (`Admits::LOCAL`) does not admit it. Root is never one, whatever its group. With
+security off nothing is: every program on the board is as good as any other.
+
+| An app may | It may not |
+| --- | --- |
+| connect as a client and a provider | be node logic or an executor |
+| declare topics, and subscribe to any | change the NT4 gateway, the host name, the links or what is announced |
+| read the records | write any but its own resource's: no lease, no workload |
+| offer a resource no other program has offered since node logic started, and actions on it | offer an action on the board, or on another program's resource |
+| run an action whose policy says `Admits::APP` | run any other, or one on another board |
+| | push, pull or offer files, or have a shell |
+
+- **The group is the one the program runs as**, its primary group, as the kernel gives it
+  when the program connects. So a program in a group of its own must not be able to take on
+  another: its unit has `NoNewPrivileges=yes` and `RestrictSUIDSGID=yes`, and the group that
+  opens the socket is a supplementary one.
+- A group that is not on the board is said as an error at the start, and changes nothing.
+- **A topic's ring is never an app's and another program's.** An app may not declare a topic
+  another program left while its ring is there, and a program that declares one an app left is
+  given a new ring. A name nobody has is anyone's: an app may publish under it, and the
+  program it was meant for is refused `already exists` until the app's session ends.
+
 ## The topic broker
 
 `crates/comm/broker` (`orion-broker`). A topic is a ring in shared memory (`docs/ring.md`). The
@@ -1686,16 +1713,16 @@ Which kind asks for what, and who may ask, is a table of routes in the relay.
 
 | Kinds | Who may ask |
 | --- | --- |
-| `Put`, `Get`, `Watch` | programs on the board, operators with the grant, peers |
+| `Put`, `Get`, `Watch` | programs on the board, apps, operators with the grant, peers; node logic takes of an app's only what it writes to a resource of its own |
 | `FileBegin`, `FileChunk`, `FileCommit`, `FilePull` | programs on the board, operators with the grant, peers |
 | `FileSink`, `ExecutorOffer` | programs on the board. It stands |
 | `FileStatus` | programs on the board; node logic takes it only from the receiver of that transfer |
 | `WorkloadPut`, `WorkloadRemove` | programs on the board, operators with the grant, peers |
 | `ExecutorReport`, `ExecutorInventory` | programs on the board; node logic takes them only from an executor |
-| `Register` (an action) | programs on the board |
+| `Register` (an action) | programs on the board, apps; node logic takes an app's only for a resource of its own |
 | `Run` (an action) | whoever the action was registered for; for one not registered here, programs on the board, operators with the grant, peers |
-| `Progress`, `ActionResult` | programs on the board; node logic takes them only from the program that has the run |
-| `Cancel`, `Attach` | programs on the board, operators, peers; node logic takes them only from the run's caller, or whoever started it |
+| `Progress`, `ActionResult` | programs on the board, apps; node logic takes them only from the program that has the run |
+| `Cancel`, `Attach` | programs on the board, apps, operators, peers; node logic takes them only from the run's caller, or whoever started it |
 
 **Actions and the one check.** The list of actions is node logic's, but who may run one is
 decided here. A `Register` stands, so the relay holds it, and it carries the action's policy.

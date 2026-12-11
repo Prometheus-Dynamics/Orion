@@ -30,12 +30,16 @@ use tokio::net::{UnixListener, UnixStream};
 /// The roles any program on the board may ask for.
 const LOCAL_ROLES: Roles = Roles::CLIENT.and(Roles::PROVIDER).and(Roles::EXECUTOR);
 
+/// The roles an app may ask for: it runs nothing for the board.
+const APP_ROLES: Roles = Roles::CLIENT.and(Roles::PROVIDER);
+
 /// The carrier: a listening Unix socket.
 #[derive(Debug)]
 pub struct UnixCarrier {
     listener: UnixListener,
     path: PathBuf,
     node_uids: Rc<[u32]>,
+    app_gids: Rc<[u32]>,
 }
 
 impl UnixCarrier {
@@ -63,7 +67,18 @@ impl UnixCarrier {
             listener,
             path: path.to_owned(),
             node_uids: node_uids.into(),
+            app_gids: Rc::default(),
         })
+    }
+
+    /// The same, with a program whose group is one of `app_gids` an app
+    /// ([`Principal::App`]), unless it is root's. The group is the one the kernel says the
+    /// program ran as when it connected, its primary group: a program kept in a group of its
+    /// own must not be able to take another on (`NoNewPrivileges=`, `RestrictSUIDSGID=`).
+    #[must_use]
+    pub fn with_apps(mut self, app_gids: &[u32]) -> Self {
+        self.app_gids = app_gids.into();
+        self
     }
 
     /// Where it listens.
@@ -130,6 +145,13 @@ impl Carrier for UnixCarrier {
         let (stream, _) = self.listener.accept().await?;
         let credentials = stream.peer_cred()?;
         let (uid, gid) = (credentials.uid(), credentials.gid());
+        if uid != 0 && self.app_gids.contains(&gid) {
+            return Ok(UnixConnection {
+                stream: Rc::new(stream),
+                principal: Principal::App { uid, gid },
+                offers: APP_ROLES,
+            });
+        }
         let offers = if uid == 0 || self.node_uids.contains(&uid) {
             LOCAL_ROLES.and(Roles::NODE)
         } else {

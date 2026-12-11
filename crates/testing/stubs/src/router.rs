@@ -135,7 +135,7 @@ fn who(principal: &Principal) -> (u8, u32, String) {
     let class = principal.class() as u8;
     match principal {
         Principal::Anonymous => (class, 0, String::new()),
-        Principal::Local { uid, .. } => (class, *uid, String::new()),
+        Principal::Local { uid, .. } | Principal::App { uid, .. } => (class, *uid, String::new()),
         Principal::Operator(key) => (
             class,
             0,

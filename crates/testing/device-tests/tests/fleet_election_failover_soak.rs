@@ -64,7 +64,7 @@ fn run_election_soak(cycles: u32, min_tags: u32, print_report: bool) {
         cmd_seq += 1;
         issue_cmd(&sh, cmd_seq, 1);
         until("Phase 2: instant failover to runner-up 102", || {
-            (sh.healthy_peers_agree_on(PEER_IDS[1])
+            (sh.all_agree_on(PEER_IDS[1])
                 && sh.coord_mask.load(Ordering::Acquire) == 0b00010
                 && sh.failover_done_us.load(Ordering::Acquire) != 0)
                 .then_some(())

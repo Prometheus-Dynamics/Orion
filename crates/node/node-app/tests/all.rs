@@ -3,6 +3,8 @@
 
 #[path = "actions.rs"]
 mod actions;
+#[path = "apps.rs"]
+mod apps;
 #[path = "files.rs"]
 mod files;
 #[path = "forward.rs"]

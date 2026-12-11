@@ -12,6 +12,14 @@ pub enum Principal {
         /// Group id.
         gid: u32,
     },
+    /// A program on this board whose group the board's settings say is not to be trusted as
+    /// the rest of the board is: an add-on's. Never root.
+    App {
+        /// User id.
+        uid: u32,
+        /// Group id.
+        gid: u32,
+    },
     /// A person's tool, by enrolled key.
     Operator(KeyId),
     /// Another node.
@@ -36,6 +44,8 @@ pub enum PrincipalClass {
     Peer = 1 << 4,
     /// [`Principal::Device`].
     Device = 1 << 5,
+    /// [`Principal::App`].
+    App = 1 << 6,
 }
 
 impl Principal {
@@ -49,17 +59,19 @@ impl Principal {
             Self::Operator(_) => PrincipalClass::Operator,
             Self::Peer(_) => PrincipalClass::Peer,
             Self::Device(_) => PrincipalClass::Device,
+            Self::App { .. } => PrincipalClass::App,
         }
     }
 }
 
-/// As the audit log names the caller: `local:<uid>`, `operator:<key>`, `peer:<node>`,
-/// `device:<name>` or `anonymous`.
+/// As the audit log names the caller: `local:<uid>`, `app:<uid>`, `operator:<key>`,
+/// `peer:<node>`, `device:<name>` or `anonymous`.
 impl core::fmt::Display for Principal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Anonymous => f.write_str("anonymous"),
             Self::Local { uid, .. } => write!(f, "local:{uid}"),
+            Self::App { uid, .. } => write!(f, "app:{uid}"),
             Self::Operator(key) => {
                 f.write_str("operator:")?;
                 key.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))

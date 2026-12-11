@@ -16,6 +16,7 @@
 mod access;
 #[cfg(feature = "announce")]
 mod announce;
+mod apps;
 mod carriers;
 #[cfg(feature = "offers")]
 mod configured;
@@ -295,7 +296,8 @@ impl CommCore {
             let _ = std::fs::create_dir_all(dir);
         }
         let unix = UnixCarrier::bind(&socket, Some(settings.socket_mode), &settings.node_uids)
-            .map_err(|error| failed(format!("socket {}", socket.display()), error))?;
+            .map_err(|error| failed(format!("socket {}", socket.display()), error))?
+            .with_apps(&apps::gids(&settings, Path::new("/etc/group")));
         serve(&mut tasks, Carriers::Unix(unix));
 
         #[cfg(feature = "tcp")]

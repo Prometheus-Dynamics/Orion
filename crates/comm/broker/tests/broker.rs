@@ -29,7 +29,7 @@ pub(crate) fn run(test: impl Future<Output = ()>) {
 
 pub(crate) struct Board {
     pub(crate) comm: Comm,
-    connector: MemConnector,
+    pub(crate) connector: MemConnector,
     pub(crate) topics: std::rc::Rc<std::cell::RefCell<orion_broker::Topics>>,
 }
 
@@ -59,7 +59,7 @@ impl Board {
     }
 }
 
-fn publish(writer: &mut Writer, value: u64) {
+pub(crate) fn publish(writer: &mut Writer, value: u64) {
     writer
         .publish(
             FieldId(0),

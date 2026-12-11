@@ -4,6 +4,8 @@
 // What several test files share, once for the binary.
 mod common;
 
+#[path = "apps.rs"]
+mod apps;
 #[path = "broker.rs"]
 mod broker;
 #[path = "names.rs"]

@@ -248,6 +248,59 @@ fn a_client_of_another_wire_revision_is_told_both_numbers() {
 }
 
 #[test]
+fn a_program_of_an_apps_group_is_an_app_and_nothing_more_than_an_app() {
+    run(async {
+        let dir = directory("apps");
+        let path = dir.join("orion.sock");
+        let me = std::fs::metadata("/proc/self").expect("this process");
+        let uid = std::os::unix::fs::MetadataExt::uid(&me);
+        let gid = std::os::unix::fs::MetadataExt::gid(&me);
+        if uid == 0 {
+            // Root is root, whatever its group.
+            return;
+        }
+        let comm = Comm::new(
+            "board".parse().expect("name"),
+            Security::On,
+            None,
+            Limits::default(),
+        );
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        comm.add_service(Probe(seen.clone()));
+        // Even a node user is no more than an app if its group says so.
+        let carrier = UnixCarrier::bind(&path, None, &[uid])
+            .expect("bind")
+            .with_apps(&[gid + 1, gid]);
+        let serving = comm.clone();
+        tokio::task::spawn_local(async move { serving.serve(carrier).await });
+        for roles in [Roles::NODE, Roles::EXECUTOR] {
+            let mut client = Client::connect(&path).await;
+            let reject: Reject = client.hello(roles).await;
+            assert_eq!(reject.reason, RejectReason::RoleNotOffered);
+        }
+        let mut client = Client::connect(&path).await;
+        let _: Welcome = client.hello(Roles::CLIENT.and(Roles::PROVIDER)).await;
+        let named = comm.with(|sessions, _| {
+            sessions
+                .iter()
+                .map(|info| info.principal.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(named, [Principal::App { uid, gid }]);
+        assert!(seen.borrow().is_empty());
+
+        // Another group's number makes no app.
+        let others = dir.join("others.sock");
+        let carrier = UnixCarrier::bind(&others, None, &[uid])
+            .expect("bind")
+            .with_apps(&[gid + 1]);
+        tokio::task::spawn_local(async move { comm.serve(carrier).await });
+        let mut client = Client::connect(&others).await;
+        let _: Welcome = client.hello(Roles::NODE).await;
+    });
+}
+
+#[test]
 fn only_the_node_users_may_be_the_node_logic() {
     run(async {
         let dir = directory("roles");

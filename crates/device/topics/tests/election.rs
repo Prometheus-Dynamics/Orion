@@ -370,3 +370,214 @@ fn straggler_higher_term_claim_converges_immediately_without_livelock() {
     }
     assert_eq!(peers[4].role(), CoordinatorRole::Follower);
 }
+
+/// How many runs of each kind: a few seconds' worth. The fix was run with 1,000.
+const SEEDS: u64 = 30;
+
+/// Five electors whose frames take their time: each from 0 to `delay_ms`, in order between any
+/// two, none lost. `SplitMix64`, so a seed is a run.
+struct Slow {
+    peers: Vec<FleetCoordinatorElector<8>>,
+    rig: TopicRig,
+    now_ms: u32,
+    delay_ms: u64,
+    seed: u64,
+    /// When the last frame from each to each arrives: the next comes no earlier.
+    last: [[u32; 5]; 5],
+    /// What is on its way: when it arrives, from, to, and what it is.
+    flying: Vec<(u32, usize, usize, Flying)>,
+}
+
+#[derive(Clone)]
+enum Flying {
+    Lease(Vec<u8>),
+    Vote(Vec<u8>),
+    /// 101 is faulted, or no more.
+    Fault(bool),
+}
+
+impl Slow {
+    fn new(delay_ms: u64, seed: u64) -> Self {
+        let cfg = ElectorConfig {
+            claim_retry_ms: 35,
+            ..ElectorConfig::new(3)
+        };
+        Self {
+            peers: [(101, 400), (102, 300), (103, 200), (104, 200), (105, 100)]
+                .map(|(id, priority)| FleetCoordinatorElector::new(id, priority, cfg))
+                .into(),
+            rig: open_rig(),
+            now_ms: 1_000,
+            delay_ms,
+            seed,
+            last: [[0; 5]; 5],
+            flying: Vec::new(),
+        }
+    }
+
+    fn random(&mut self, below: u64) -> u64 {
+        self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % below
+    }
+
+    fn send(&mut self, from: usize, what: &Flying) {
+        for to in (0..5).filter(|to| *to != from) {
+            let at = self.now_ms + self.random(self.delay_ms + 1) as u32;
+            let at = at.max(self.last[from][to]);
+            self.last[from][to] = at;
+            self.flying.push((at, from, to, what.clone()));
+        }
+    }
+
+    /// One of 101's faults, or its end, as the soak makes it: 101 steps down first.
+    fn fault(&mut self, faulted: bool) {
+        let us = u64::from(self.now_ms) * 1_000;
+        let _ = self.peers[0].set_peer_faulted(101, faulted, self.now_ms, us);
+        self.send(0, &Flying::Fault(faulted));
+    }
+
+    /// One millisecond: each has its turn, what has come is heard, and two never lead.
+    fn step(&mut self) {
+        self.now_ms += 1;
+        let (now, us) = (self.now_ms, u64::from(self.now_ms) * 1_000);
+        let mut scratch = [0_u8; TX];
+        for from in 0..5 {
+            let _ = self.peers[from].tick(now, us);
+            assert_no_split_brain(&self.peers);
+            let target = u64::from(now) * 1_000_000;
+            while self.peers[from]
+                .poll_lease_wanted(
+                    &mut self.rig.layer,
+                    &mut self.rig.device.link,
+                    (0, 0),
+                    target,
+                )
+                .unwrap()
+            {
+                let len = drain_sample_into(&mut self.rig, &mut scratch).expect("a lease");
+                self.send(from, &Flying::Lease(scratch[..len].to_vec()));
+            }
+            while self.peers[from]
+                .poll_vote_ack_wanted(
+                    &mut self.rig.layer,
+                    &mut self.rig.device.link,
+                    (1, 0),
+                    target,
+                )
+                .unwrap()
+            {
+                let len = drain_sample_into(&mut self.rig, &mut scratch).expect("a vote");
+                self.send(from, &Flying::Vote(scratch[..len].to_vec()));
+            }
+        }
+        let (mut come, flying): (Vec<_>, Vec<_>) = std::mem::take(&mut self.flying)
+            .into_iter()
+            .partition(|(at, ..)| *at <= now);
+        self.flying = flying;
+        // In order between any two: the sort keeps what was sent first first.
+        come.sort_by_key(|(at, ..)| *at);
+        for (_, _, to, what) in come {
+            match what {
+                Flying::Lease(bytes) => drop(self.peers[to].ingest_lease(&bytes, now)),
+                Flying::Vote(bytes) => drop(self.peers[to].ingest_vote_ack(&bytes, now)),
+                Flying::Fault(faulted) => {
+                    let _ = self.peers[to].set_peer_faulted(101, faulted, now, us);
+                }
+            }
+            assert_no_split_brain(&self.peers);
+        }
+    }
+
+    fn steps(&mut self, count: u32) {
+        for _ in 0..count {
+            self.step();
+        }
+    }
+
+    /// Steps until all in `who` follow `leader` and it leads. How long that took.
+    fn until_led_by(&mut self, leader: u32, who: std::ops::Range<usize>) -> u32 {
+        let began = self.now_ms;
+        loop {
+            let led = self.peers[who.clone()]
+                .iter()
+                .all(|peer| peer.elected_peer_id() == Some(leader));
+            let leads = self
+                .peers
+                .iter()
+                .any(|peer| peer.self_peer_id() == leader && peer.is_coordinator());
+            if led && leads {
+                return self.now_ms - began;
+            }
+            assert!(
+                self.now_ms - began < 10_000,
+                "{leader} does not lead: {:?}",
+                self.peers
+                    .iter()
+                    .map(|peer| (
+                        peer.self_peer_id(),
+                        peer.role(),
+                        peer.current_term(),
+                        peer.elected_peer_id()
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            self.step();
+        }
+    }
+}
+
+/// Two boards never lead at once, and the frames being slower than a claim's retry changes
+/// that no more than it being quicker does: a vote is not given twice while the first may
+/// still be led on.
+#[test]
+fn two_never_lead_however_slow_the_frames_are() {
+    for delay_ms in [0, 5, 20, 34, 60, 150, 400] {
+        for seed in 0..SEEDS {
+            let mut slow = Slow::new(delay_ms, seed);
+            for _ in 0..3 {
+                slow.steps(500);
+                slow.fault(true);
+                slow.steps(500);
+                slow.fault(false);
+                slow.steps(500);
+                let now = slow.now_ms;
+                slow.peers[0].start_claim(now, u64::from(now) * 1_000);
+            }
+            slow.steps(500);
+        }
+    }
+}
+
+/// With frames quicker than a claim's retry, the first in rank leads soon, its fault hands
+/// over to the second, and its claim takes it back: in a few retries, and never by waiting out
+/// a lease.
+#[test]
+fn slow_frames_hand_over_in_a_few_retries() {
+    for delay_ms in [0, 5, 20, 34] {
+        for seed in 0..SEEDS {
+            let mut slow = Slow::new(delay_ms, seed);
+            let mut slowest = slow.until_led_by(101, 0..5);
+            for _ in 0..3 {
+                slow.fault(true);
+                slowest = slowest.max(slow.until_led_by(102, 1..5));
+                // Back, and told who leads meanwhile, the first leaves it at that until it is
+                // to claim.
+                slow.steps(500);
+                slow.fault(false);
+                slow.steps(1_000);
+                assert!(slow.peers[1].is_coordinator(), "{delay_ms} ms, seed {seed}");
+                let now = slow.now_ms;
+                slow.peers[0].start_claim(now, u64::from(now) * 1_000);
+                slowest = slowest.max(slow.until_led_by(101, 0..5));
+            }
+            assert!(slowest < 1_000, "{delay_ms} ms, seed {seed}: {slowest} ms");
+            for peer in &slow.peers {
+                let expired = peer.stats().lease_expiries;
+                assert_eq!(expired, 0, "{delay_ms} ms, seed {seed}");
+            }
+        }
+    }
+}

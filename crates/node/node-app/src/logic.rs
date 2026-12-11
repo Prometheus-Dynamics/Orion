@@ -129,6 +129,7 @@ pub(crate) struct Logic {
     pulling: crate::pull::Pulling,
     pub(crate) forwards: Forwards,
     pub(crate) peers: Peers,
+    apps: crate::apps::Apps,
     audit: Option<Audit>,
     /// What was served at the last good run, and the window after a restart.
     pub(crate) served: Served,
@@ -232,6 +233,7 @@ impl Logic {
             records: Records::new(store),
             forwards: Forwards::new(dialer),
             peers,
+            apps: crate::apps::Apps::default(),
             actions: Actions::new(node),
             files,
             sinks: Sinks::default(),
@@ -383,6 +385,10 @@ impl Logic {
     /// the resource it names is on.
     fn forward(&mut self, asked: &Asked<'_>) -> Result<(), Error> {
         let run: Run<'_> = asked.body()?;
+        if asked.app() {
+            // The other node would see this one, and not that an app asks.
+            return Err(Error::Denied);
+        }
         let store = self.records.store();
         let node = match &run.target {
             Target::Node(node) => node.clone(),
@@ -434,6 +440,8 @@ impl Logic {
             });
         let answered = if let Some(restoring) = self.restoring_read(asked) {
             Err(restoring)
+        } else if let Err(refused) = self.apps.allowed(asked, self.records.resources()) {
+            Err(refused)
         } else if Records::KINDS.contains(&asked.kind) {
             let clock = (wall().as_millis() as u64, self.now_ms());
             let actions = &self.actions;
@@ -557,6 +565,7 @@ fn who<'a>(asked: &Asked<'a>) -> Who<'a> {
         8 => Who::Operator(asked.caller),
         16 => Who::Peer(asked.caller),
         32 => Who::Device(asked.caller),
+        64 => Who::App(asked.uid),
         _ => Who::Anonymous,
     }
 }

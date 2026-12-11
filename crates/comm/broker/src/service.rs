@@ -9,7 +9,7 @@ use orion_msg_topics::{
     TopicWithdraw, Unsubscribe,
 };
 use orion_server::{
-    Checked, Cx, Delivery, Error, Incoming, Policy, Service, SessionId, Sessions, What,
+    Checked, Cx, Delivery, Error, Incoming, Policy, Principal, Service, SessionId, Sessions, What,
 };
 use orion_types::NodeName;
 use orion_wire::{Bytes, FrameView, body, kind};
@@ -398,11 +398,26 @@ fn declare(
     if topic.internal || topic.publisher.is_some_and(|publisher| publisher != from) {
         return Err(Error::AlreadyExists);
     }
+    // The ring's write end is never shared between an app and another program: an app is not
+    // given another program's ring, and another program is not left with an app's.
+    let app = match cx.caller().principal {
+        Principal::App { uid, .. } => Some(uid),
+        _ => None,
+    };
+    let another = topic.ring.is_some() && topic.app != app;
+    if another && topic.app.is_none() {
+        let words = format!(
+            "{} is another program's, and this one is an app",
+            declare.topic
+        );
+        return cx.refuse(Error::Denied, &words);
+    }
     // The same declaration again carries on in the ring that is there. That is a publisher
     // coming back, or one saying it twice. One that brings a ring carries on only if it is the
     // same memory: another ring is checked against the declaration like any, and refused,
     // `malformed`, if it is of another shape.
     let resumed = topic.ring.is_some()
+        && !another
         && topic.declare == raw
         && offered.as_ref().is_none_or(|offered| {
             topic
@@ -433,6 +448,7 @@ fn declare(
     topic.declare.clear();
     topic.declare.extend_from_slice(raw);
     topic.publisher = Some(from);
+    topic.app = app;
     topic.publisher_shared = shared;
     topic.epoch += 1;
     let ring = topic.ring.as_ref().ok_or(Error::Internal)?;

@@ -46,7 +46,14 @@ impl<'a> Asked<'a> {
         }
     }
 
-    /// Who asked, as the audit log names them: `local:<uid>`, `operator:<key>`,
+    /// Whether an app asked: a program on this board that is not trusted as the rest of it is
+    /// (`orion_check::Principal::App`).
+    #[must_use]
+    pub const fn app(&self) -> bool {
+        self.class == 64
+    }
+
+    /// Who asked, as the audit log names them: `local:<uid>`, `app:<uid>`, `operator:<key>`,
     /// `peer:<node>`, `device:<name>` or `anonymous`.
     #[must_use]
     pub fn principal(&self) -> String {
@@ -56,6 +63,7 @@ impl<'a> Asked<'a> {
             8 => format!("operator:{}", self.caller),
             16 => format!("peer:{}", self.caller),
             32 => format!("device:{}", self.caller),
+            64 => format!("app:{}", self.uid),
             _ => "anonymous".to_owned(),
         }
     }

@@ -323,7 +323,7 @@ impl Keeper {
         from: &str,
     ) -> Option<Admitted> {
         let caller_uid = match who {
-            Principal::Local { uid, .. } => Some(*uid),
+            Principal::Local { uid, .. } | Principal::App { uid, .. } => Some(*uid),
             _ => None,
         };
         let Some(user) = users::lookup(&self.config.etc, name).or_else(|| self.root_anyway(name))

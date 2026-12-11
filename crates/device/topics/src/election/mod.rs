@@ -3,7 +3,9 @@
 //! [`CoordinatorVoteAckFrame`].
 //!
 //! - Deterministic priority + `peer_id` ordering with strict monotonic `term` and one-vote-per-term
-//!   quorum safety (zero split-brain).
+//!   quorum safety (zero split-brain): two never lead at once while frames take less than a
+//!   lease. A coordinator cut off from the rest goes on leading, and the rest elect another
+//!   once its lease has ended.
 //! - Direct [`McuFaultFrame`] / [`FleetHealthAggregator`] integration: instant step-down and
 //!   sub-millisecond failover the moment the active coordinator reports a `Critical` fault without
 //!   waiting for lease TTL expiry.
@@ -171,6 +173,12 @@ pub struct FleetCoordinatorElector<const MAX_PEERS: usize> {
     lease_expiry_ms: u32,
     last_tx_ms: u32,
     handoff_wait_peer: Option<u32>,
+    /// Whom this one last voted for, until that one says it leads no more, is faulted, or
+    /// [`Self::promise_expiry_ms`] passes: it may be leading on that vote.
+    promised_peer: Option<u32>,
+    promise_expiry_ms: u32,
+    /// A claim that came while another had this one's promise.
+    held_claim: Option<CoordinatorLeaseFrame>,
     faulted_peers: [u32; MAX_PEERS],
     votes_received: [u32; MAX_PEERS],
     votes_count: usize,
@@ -200,6 +208,9 @@ impl<const MAX_PEERS: usize> FleetCoordinatorElector<MAX_PEERS> {
             lease_expiry_ms: 0,
             last_tx_ms: 0,
             handoff_wait_peer: None,
+            promised_peer: None,
+            promise_expiry_ms: 0,
+            held_claim: None,
             faulted_peers: [0_u32; MAX_PEERS],
             votes_received: [0_u32; MAX_PEERS],
             votes_count: 0,
@@ -287,6 +298,9 @@ impl<const MAX_PEERS: usize> FleetCoordinatorElector<MAX_PEERS> {
 
         if faulted {
             self.insert_faulted(peer_id);
+            if self.promised_peer == Some(peer_id) {
+                self.promised_peer = None;
+            }
             if self.handoff_wait_peer == Some(peer_id) {
                 self.handoff_wait_peer = None;
             }
@@ -362,7 +376,9 @@ impl<const MAX_PEERS: usize> FleetCoordinatorElector<MAX_PEERS> {
         }
         // If another healthy coordinator currently holds an active lease, wait for its explicit
         // `Granted` or `StepDown` before promoting to `Coordinator` (strict 0 split-brain!).
-        self.handoff_wait_peer = match self.elected_peer_id {
+        let promised = self.promised(self.self_peer_id, now_ms);
+        self.handoff_wait_peer = match promised.or(self.elected_peer_id) {
+            Some(prev) if promised == Some(prev) => promised,
             Some(prev)
                 if prev != self.self_peer_id
                     && !self.is_peer_faulted(prev)
