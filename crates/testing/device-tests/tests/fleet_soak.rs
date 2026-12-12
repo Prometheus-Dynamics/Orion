@@ -10,11 +10,10 @@ use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use orion::files::FileState;
-use orion::topics::Next;
 use orion::{Address, Orion};
 use orion_device_actions::{
     ActionSpec, Actions, Admits, Heard as ActionHeard, Outcome as DeviceOutcome, Policy, Request,
@@ -31,18 +30,27 @@ use crate::common::{
     Logic, MemFlash, PollPty, PollTcp, dir, invoke_u32_action, make_test_image, percentile, pty,
     settings, u32_le, until, verify_boot_and_confirm,
 };
+use crate::fleet_soak_subs::{SubReport, run_stalled_sub, run_sub};
 
 const BOARDS: usize = 5;
 const OTA_BOARD: usize = 1;
 const OTA_PREFIX: &str = "devices/mcu-1/firmware/";
 const OTA_PATH: &str = "devices/mcu-1/firmware/app.bin";
 const SLOT_CAPACITY: usize = 320 * 1024;
-const CHUNK_HDR_LEN: usize = 40;
-const CHUNK_BODY_LEN: usize = 4096;
-const CHUNK_LEN: usize = CHUNK_HDR_LEN + CHUNK_BODY_LEN;
-const CHUNKS_PER_FRAME: usize = 15;
+pub(crate) const CHUNK_HDR_LEN: usize = 40;
+pub(crate) const CHUNK_BODY_LEN: usize = 4096;
+pub(crate) const CHUNK_LEN: usize = CHUNK_HDR_LEN + CHUNK_BODY_LEN;
+pub(crate) const CHUNKS_PER_FRAME: usize = 15;
 const FRAME_PAYLOAD_BYTES: usize = CHUNKS_PER_FRAME * CHUNK_LEN;
-const TELEM_LEN: usize = 64;
+/// The rate board 0's bursts go at in the soak: a 10 Mbit/s Ethernet link, the slowest a
+/// device's TCP port is wired with. Unpaced over loopback, a burst outran a subscriber that the
+/// machine did not run for a few milliseconds, its whole ring of chunks (docs/flakes.md); at
+/// this rate the ring holds most of a second.
+const TCP_LINK_BYTES_PER_S: u64 = 1_250_000;
+/// How many of board 0's frames have gone out before the stalled subscriber reads anything:
+/// more chunks than its ring holds.
+const STALL_FRAMES: u32 = 25;
+pub(crate) const TELEM_LEN: usize = 64;
 const DEVICE_RX: usize = 8192;
 const DEVICE_TX: usize = 4200;
 const RPC_QUEUE_CAP: usize = 8;
@@ -87,7 +95,7 @@ const fn action_pair(res: &'static str) -> [ActionSpec; 2] {
     ]
 }
 
-static BOARD_TOPICS: [[TopicSpec; 2]; BOARDS] = [
+pub(crate) static BOARD_TOPICS: [[TopicSpec; 2]; BOARDS] = [
     topic_pair("mcu.0.chunks", "mcu.0.telem"),
     topic_pair("mcu.1.chunks", "mcu.1.telem"),
     topic_pair("mcu.2.chunks", "mcu.2.telem"),
@@ -132,7 +140,7 @@ fn encode_telem(bid: u32, seq: u32, mode: u32, cal: u32, s: PortStats) -> [u8; T
     out
 }
 
-fn fill_body(bid: u32, fid: u32, cidx: u32, out: &mut [u8; CHUNK_BODY_LEN]) {
+pub(crate) fn fill_body(bid: u32, fid: u32, cidx: u32, out: &mut [u8; CHUNK_BODY_LEN]) {
     let tag = ((bid.wrapping_mul(37) ^ fid.wrapping_mul(17) ^ cidx.wrapping_mul(13)) & 0xFF) as u8;
     for (i, b) in out.iter_mut().enumerate() {
         *b = (i as u8).wrapping_add(tag);
@@ -349,9 +357,12 @@ enum Transport {
 }
 
 macro_rules! drive_mcu_loop {
-    ($port:expr, $mcu:expr, $stop:expr, $go:expr, $ready:expr, $target:expr, $clock_h:expr) => {{
+    ($port:expr, $mcu:expr, $stop:expr, $go:expr, $ready:expr, $target:expr, $clock_h:expr,
+     $rate:expr, $sent:expr) => {{
         let mut clk = $clock_h.register();
         let mut last_poll_ms = u32::MAX;
+        // When the first frame went: each next one is due as the link rate allows.
+        let mut paced_from: Option<Instant> = None;
         while !$stop.load(Ordering::Relaxed) {
             let now_ms = clk.now_ms();
             let _ = $port.pump_until_idle(|_, frame| $mcu.on_frame(frame));
@@ -368,7 +379,15 @@ macro_rules! drive_mcu_loop {
             $ready.store(true, Ordering::Release);
             let tx_ns = clk.now_us() * 1_000;
             $mcu.stage_telem(tx_ns, $port.stats());
-            if $go.load(Ordering::Acquire) && $mcu.frame_id < $target {
+            let due = match ($rate, paced_from) {
+                (Some(rate), Some(from)) => {
+                    let bytes = u64::from($mcu.frame_id) * FRAME_PAYLOAD_BYTES as u64;
+                    Instant::now() >= from + Duration::from_nanos(bytes * 1_000_000_000 / rate)
+                }
+                _ => true,
+            };
+            if $go.load(Ordering::Acquire) && $mcu.frame_id < $target && due {
+                paced_from.get_or_insert_with(Instant::now);
                 let fid = $mcu.frame_id;
                 let mut chunk_idx = 0_usize;
                 while chunk_idx < CHUNKS_PER_FRAME && !$stop.load(Ordering::Relaxed) {
@@ -382,6 +401,7 @@ macro_rules! drive_mcu_loop {
                     clk.checkpoint();
                 }
                 $mcu.frame_id += 1;
+                $sent.store($mcu.frame_id, Ordering::Release);
             } else {
                 let _ = $port.pump_until_idle(|_, frame| $mcu.on_frame(frame));
                 let _ = $port.pump_burst_n(4, |link| -> Result<bool, ()> {
@@ -405,6 +425,8 @@ macro_rules! drive_mcu_loop {
     }};
 }
 
+// One thread's whole setup, each part its own: a struct of them would be unpacked at once.
+#[allow(clippy::too_many_arguments)]
 fn run_mcu(
     bid: usize,
     transport: Transport,
@@ -413,6 +435,8 @@ fn run_mcu(
     ready: Arc<AtomicBool>,
     target: u32,
     clock_h: ClockHandle,
+    rate: Option<u64>,
+    sent: Arc<AtomicU32>,
 ) -> McuReport {
     let mut mcu = MixedMcu::new(bid, bid == OTA_BOARD);
     match transport {
@@ -421,105 +445,15 @@ fn run_mcu(
                 PollTcp::connect(addr),
                 BOARD_NAMES[bid],
             );
-            drive_mcu_loop!(port, mcu, stop, go, ready, target, clock_h)
+            drive_mcu_loop!(port, mcu, stop, go, ready, target, clock_h, rate, sent)
         }
         Transport::Pty(master) => {
             let mut port = StreamPort::<PollPty, DEVICE_RX, DEVICE_TX, 2048>::new(
                 PollPty::new(master),
                 BOARD_NAMES[bid],
             );
-            drive_mcu_loop!(port, mcu, stop, go, ready, target, clock_h)
+            drive_mcu_loop!(port, mcu, stop, go, ready, target, clock_h, rate, sent)
         }
-    }
-}
-
-struct SubReport {
-    bid: usize,
-    elapsed: Duration,
-    frames_rx: u32,
-    telem_rx: u32,
-    max_mode: u32,
-    max_cal: u32,
-}
-
-fn run_sub(
-    bid: usize,
-    path: PathBuf,
-    ready: Arc<AtomicBool>,
-    frames: u32,
-    verify_body: bool,
-) -> SubReport {
-    let client = Orion::connect(&Address::Local(path), &format!("soak-sub-{bid}")).expect("sub");
-    let mut chunk_sub = client.subscribe(BOARD_TOPICS[bid][0].name).expect("chunks");
-    let mut telem_sub = client.subscribe(BOARD_TOPICS[bid][1].name).expect("telem");
-    ready.store(true, Ordering::Release);
-
-    let (mut t0, mut exp_fid, mut exp_cidx) = (None, 0_u32, 0_u32);
-    let mut expected_body = [0_u8; CHUNK_BODY_LEN];
-    let (mut telem_rx, mut last_seq, mut max_mode, mut max_cal) = (0, 0, 0, 0);
-    let mut bound = UsableTimer::new(Duration::from_secs(45));
-
-    while exp_fid < frames {
-        bound.assert_within(&format!("board {bid} timeout at {exp_fid}/{frames}"));
-        let _ = chunk_sub.wait(Duration::from_millis(20));
-        loop {
-            match chunk_sub.next() {
-                Next::Sample(s) => {
-                    assert_eq!(s.payload.len(), CHUNK_LEN);
-                    t0.get_or_insert_with(Instant::now);
-                    let (got_bid, fid, cidx) = (
-                        u32_le(s.payload, 0),
-                        u32_le(s.payload, 4),
-                        u32_le(s.payload, 8),
-                    );
-                    max_mode = max_mode.max(u32_le(s.payload, 12));
-                    max_cal = max_cal.max(u32_le(s.payload, 16));
-                    assert_eq!((got_bid, &s.payload[24..28]), (bid as u32, &b"SOAK"[..]));
-                    assert_eq!((fid, cidx), (exp_fid, exp_cidx), "board {bid} chunk order");
-                    if verify_body {
-                        fill_body(got_bid, fid, cidx, &mut expected_body);
-                        assert_eq!(&s.payload[CHUNK_HDR_LEN..], &expected_body[..]);
-                    }
-                    exp_cidx += 1;
-                    if exp_cidx as usize == CHUNKS_PER_FRAME {
-                        exp_cidx = 0;
-                        exp_fid += 1;
-                        if exp_fid >= frames {
-                            break;
-                        }
-                    }
-                }
-                Next::Skipped(n) => panic!("board {bid} skipped {n} burst chunks"),
-                Next::Empty => break,
-            }
-        }
-        loop {
-            match telem_sub.next() {
-                Next::Sample(s) => {
-                    assert_eq!(
-                        (s.payload.len(), u32_le(s.payload, 0)),
-                        (TELEM_LEN, bid as u32)
-                    );
-                    assert_eq!(&s.payload[36..40], b"TELM");
-                    let seq = u32_le(s.payload, 4);
-                    assert!(seq > last_seq, "board {bid} telemetry out of order");
-                    last_seq = seq;
-                    if t0.is_some() {
-                        telem_rx += 1;
-                    }
-                }
-                Next::Skipped(_) => {}
-                Next::Empty => break,
-            }
-        }
-    }
-    SubReport {
-        bid,
-        elapsed: t0.expect("started").elapsed(),
-        frames_rx: exp_fid,
-        telem_rx,
-        max_mode,
-        max_cal,
     }
 }
 
@@ -565,6 +499,8 @@ fn run_rpc_driver(
 }
 
 struct SoakOutcome {
+    /// What the subscriber that stalled past its ring was told it missed, when one ran.
+    stalled: Option<crate::fleet_soak_subs::Stalled>,
     wall: Duration,
     subs: Vec<SubReport>,
     mcus: Vec<McuReport>,
@@ -579,6 +515,7 @@ fn run_mixed_soak(
     rpcs: u32,
     ota_bytes: usize,
     verify_body: bool,
+    paced: bool,
 ) -> SoakOutcome {
     let scratch = dir(name);
     let (mut masters, mut slaves) = (
@@ -611,6 +548,16 @@ fn run_mixed_soak(
             std::thread::spawn(move || run_sub(bid, p, sr, frames, verify_body))
         })
         .collect();
+    // Board 0's frames sent, for the subscriber that stalls on it.
+    let sent0 = Arc::new(AtomicU32::new(0));
+    let stalled_ready = Arc::new(AtomicBool::new(!paced));
+    let stalled = paced.then(|| {
+        let (p, r, n) = (sock_path.clone(), stalled_ready.clone(), sent0.clone());
+        std::thread::spawn(move || run_stalled_sub(0, p, r, &n, STALL_FRAMES, frames))
+    });
+    until("the stalled subscriber attached", || {
+        stalled_ready.load(Ordering::Acquire).then_some(())
+    });
     until("all 5 host subscribers attached", || {
         sub_ready
             .iter()
@@ -631,7 +578,13 @@ fn run_mixed_soak(
                 mcu_ready[bid].clone(),
                 sim_clk.handle(),
             );
-            std::thread::spawn(move || run_mcu(bid, tr, s, g, r, frames, ch))
+            let rate = (paced && bid == 0).then_some(TCP_LINK_BYTES_PER_S);
+            let sent = if bid == 0 {
+                sent0.clone()
+            } else {
+                Arc::new(AtomicU32::new(0))
+            };
+            std::thread::spawn(move || run_mcu(bid, tr, s, g, r, frames, ch, rate, sent))
         })
         .collect();
     until(
@@ -680,6 +633,7 @@ fn run_mixed_soak(
         .into_iter()
         .map(|h| h.join().expect("sub"))
         .collect();
+    let stalled = stalled.map(|h| h.join().expect("stalled sub"));
     let rpc_latencies_us = rpc_thread.join().expect("rpc");
     let ota_elapsed = ota_thread.join().expect("ota");
     let wall = wall_start.elapsed();
@@ -725,6 +679,7 @@ fn run_mixed_soak(
     td.assert_within("mixed soak teardown");
 
     SoakOutcome {
+        stalled,
         wall,
         subs,
         mcus,
@@ -736,7 +691,15 @@ fn run_mixed_soak(
 
 #[test]
 fn five_boards_mixed_workload_soak_bursts_telemetry_rpcs_and_ota() {
-    let mut out = run_mixed_soak("mixed-soak", 30, 30, 64 * 1024, true);
+    let mut out = run_mixed_soak("mixed-soak", 30, 30, 64 * 1024, true, true);
+    // A subscriber stalled past its ring is told how many chunks it missed, and reads on from
+    // the one after them: pacing hides nothing of that path.
+    let stalled = out.stalled.expect("the stalled subscriber ran");
+    assert!(
+        stalled.skipped > 0,
+        "a subscriber stalled past {STALL_FRAMES} frames was told of no skip: {} read",
+        stalled.read
+    );
     out.rpc_latencies_us.sort_unstable();
     let p99_us = percentile(&out.rpc_latencies_us, 99);
     assert!(p99_us < 250_000, "Action RPC p99 too high: {p99_us}us");
@@ -746,7 +709,7 @@ fn five_boards_mixed_workload_soak_bursts_telemetry_rpcs_and_ota() {
 #[ignore = "benchmark: run with --release -- --ignored --nocapture"]
 fn bench_five_boards_mixed_workload() {
     let (frames, rpcs, ota_bytes) = (150_u32, 100_u32, 256 * 1024);
-    let mut out = run_mixed_soak("bench-mixed-soak", frames, rpcs, ota_bytes, false);
+    let mut out = run_mixed_soak("bench-mixed-soak", frames, rpcs, ota_bytes, false, false);
     out.rpc_latencies_us.sort_unstable();
 
     let total_mib =
