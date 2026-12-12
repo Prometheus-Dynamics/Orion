@@ -20,38 +20,17 @@ use shm_ring::{FieldId, Flags, Spec};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::clock::{self, Burst, Compared};
 use crate::{Command, LinkStats, Shared};
 
 /// How long between tries to reach a node that is asked for. Short and fixed: a subscriber
 /// is waiting.
 const RETRY: Duration = Duration::from_millis(200);
 
-/// How often the two clocks are compared again.
-const COMPARE: Duration = Duration::from_secs(10);
-
 /// The time of day, in nanoseconds.
 /// This board's monotonic clock, which sample times are on.
 pub(crate) fn monotonic_ns() -> u64 {
     SampleTime::now().as_nanos()
-}
-
-/// What is added to the other board's times to get this board's: this clock less that one,
-/// from one request and its answer. Zero if that is less than the round trip could hide.
-pub(crate) fn offset(sent_ns: u64, reply: &TimeReply, arrived_ns: u64) -> i64 {
-    let round = i128::from(arrived_ns) - i128::from(sent_ns);
-    let held =
-        (i128::from(reply.replied_ns) - i128::from(reply.received_ns)).clamp(0, round.max(0));
-    let delay = (round - held).max(0);
-    // The other clock read `replied_ns` when this one read `arrived_ns` less half the delay.
-    let theirs_less_mine = i128::from(reply.replied_ns) - (i128::from(arrived_ns) - delay / 2);
-    // Half the delay is what an uneven path could account for, and never less than a
-    // fifth of a millisecond: below that the clocks agree as far as anyone can tell.
-    let unsure = (delay / 2).max(200_000);
-    if theirs_less_mine.abs() <= unsure {
-        0
-    } else {
-        (-theirs_less_mine).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-    }
 }
 
 /// One topic asked for over this link.
@@ -73,8 +52,8 @@ struct Session {
     /// belongs to.
     declared: Vec<u8>,
     seq: u16,
-    /// When the clocks were last asked to be compared, on this board's clock.
-    compared_at: u64,
+    /// The comparison of the two clocks going on.
+    burst: Burst,
     offset_ns: i64,
 }
 
@@ -187,7 +166,7 @@ async fn serve(
         mirrors: Vec::new(),
         declared: Vec::new(),
         seq: 0,
-        compared_at: 0,
+        burst: Burst::default(),
         offset_ns: 0,
     }));
     let name = format!("comm:{}", shared.me);
@@ -265,12 +244,16 @@ async fn serve(
     let _ = to_write.send(Out::Compare);
     let writer_session = session.clone();
     let writer_clock = shared.clone();
+    let (writer_node, writer_stats) = (node.clone(), stats.clone());
     let notify_dead = writer_dead.clone();
     let ping_every = (heartbeat / 2).max(Duration::from_millis(50));
     let _writer = core::mem::DropGuard::new(
         tokio::task::spawn_local(async move {
             let mut beat = tokio::time::interval(ping_every);
-            let mut compare = tokio::time::interval(COMPARE);
+            // The first comparison is asked for with the subscriptions, the next a second on.
+            let mut compare =
+                tokio::time::interval_at(tokio::time::Instant::now() + clock::EVERY, clock::EVERY);
+            compare.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let out = tokio::select! {
                     out = writing.recv() => match out {
@@ -337,9 +320,26 @@ async fn serve(
                     Out::Pong(now_ms) => send(&mut write, &writer_session, &Pong { now_ms })
                         .await
                         .map(|_| ()),
-                    Out::Compare => {
+                    Out::Compare | Out::Probe => {
                         let sent_ns = (writer_clock.clock)();
-                        writer_session.borrow_mut().compared_at = sent_ns;
+                        let cut_short = {
+                            let mut session = writer_session.borrow_mut();
+                            if matches!(out, Out::Compare) {
+                                session.burst.start(sent_ns)
+                            } else {
+                                session.burst.sent(sent_ns);
+                                None
+                            }
+                        };
+                        if let Some(done) = cut_short {
+                            compared(
+                                &writer_clock,
+                                &writer_node,
+                                &writer_session,
+                                &writer_stats,
+                                done,
+                            );
+                        }
                         send(
                             &mut write,
                             &writer_session,
@@ -381,7 +381,10 @@ enum Out {
     Unsubscribe(TopicId),
     Ping,
     Pong(u64),
+    /// A new comparison of the two clocks: its first probe.
     Compare,
+    /// The next probe of the comparison going on.
+    Probe,
 }
 
 /// Reads the connection until it ends: each frame is a declaration, a sample, or news of a
@@ -479,12 +482,16 @@ async fn carry(
             }
             kind::TIME_REPLY => {
                 let arrived = (shared.clock)();
-                if let Ok(reply) = TimeReply::decode(payload) {
-                    let mut session = session.borrow_mut();
-                    if reply.sent_ns == session.compared_at {
-                        session.offset_ns = offset(reply.sent_ns, &reply, arrived);
-                        stats.borrow_mut().offset_ns = session.offset_ns;
+                let Ok(reply) = TimeReply::decode(payload) else {
+                    continue;
+                };
+                let answered = session.borrow_mut().burst.answered(&reply, arrived);
+                match answered {
+                    Ok(Some(done)) => compared(shared, node, session, stats, done),
+                    Ok(None) => {
+                        let _ = to_write.send(Out::Probe);
                     }
+                    Err(()) => {}
                 }
             }
             kind::PING => {
@@ -676,63 +683,42 @@ fn write_sample_batch(
     Ok(written)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MS: u64 = 1_000_000;
-
-    fn reply(received_ns: u64, replied_ns: u64) -> TimeReply {
-        TimeReply {
-            sent_ns: 0,
-            received_ns,
-            replied_ns,
+/// A comparison of the clocks is done: sample times from now on are moved by what it found,
+/// and it is told in the link's stats and on [`crate::CLOCK_TOPIC`].
+fn compared(
+    shared: &Shared,
+    node: &NodeName,
+    session: &RefCell<Session>,
+    stats: &RefCell<LinkStats>,
+    done: Compared,
+) {
+    session.borrow_mut().offset_ns = done.offset_ns;
+    {
+        let mut stats = stats.borrow_mut();
+        stats.offset_ns = done.offset_ns;
+        stats.delay_ns = done.delay_ns;
+        stats.spread_ns = done.spread_ns;
+        stats.probes = done.probes;
+        stats.compares += 1;
+    }
+    if let Some(topic) = &mut *shared.compared.borrow_mut() {
+        let int = |value: u64| i64::try_from(value).unwrap_or(i64::MAX).to_le_bytes();
+        let (offset, delay, spread, probes) = (
+            done.offset_ns.to_le_bytes(),
+            int(done.delay_ns),
+            int(done.spread_ns),
+            int(u64::from(done.probes)),
+        );
+        let at = SampleTime::from_nanos((shared.clock)());
+        let fields: [(FieldId, &[u8]); 5] = [
+            (FieldId(0), node.as_str().as_bytes()),
+            (FieldId(1), &offset),
+            (FieldId(2), &delay),
+            (FieldId(3), &spread),
+            (FieldId(4), &probes),
+        ];
+        if let Err(error) = topic.publish(at, &fields) {
+            debug!("a comparison of the clocks with {node} was not published: {error}");
         }
-    }
-
-    #[test]
-    fn clocks_that_agree_are_left_alone() {
-        // Sent at 100 ms, a millisecond each way, answered at once: the other clock read
-        // 101 ms when this one did.
-        assert_eq!(offset(100 * MS, &reply(101 * MS, 101 * MS), 102 * MS), 0);
-        // Off by less than the path could hide: still nothing.
-        assert_eq!(
-            offset(
-                100 * MS,
-                &reply(101 * MS + 400_000, 101 * MS + 400_000),
-                102 * MS
-            ),
-            0
-        );
-        // A fast path and a small difference: under a fifth of a millisecond is nothing.
-        assert_eq!(
-            offset(
-                100 * MS,
-                &reply(100 * MS + 150_000, 100 * MS + 150_000),
-                100 * MS + 20_000
-            ),
-            0
-        );
-    }
-
-    #[test]
-    fn a_clock_that_is_ahead_or_behind_is_measured() {
-        // The other clock is five seconds behind this one.
-        let behind = offset(10_000 * MS, &reply(5_001 * MS, 5_001 * MS), 10_002 * MS);
-        assert_eq!(behind, (5_000 * MS) as i64);
-        // And five seconds ahead: its times are moved back.
-        let ahead = offset(10_000 * MS, &reply(15_001 * MS, 15_001 * MS), 10_002 * MS);
-        assert_eq!(ahead, -((5_000 * MS) as i64));
-        // The time the other node held the request is not part of the path.
-        let held = offset(10_000 * MS, &reply(5_001 * MS, 5_051 * MS), 10_052 * MS);
-        assert_eq!(held, (5_000 * MS) as i64);
-    }
-
-    #[test]
-    fn nonsense_does_not_overflow() {
-        assert_eq!(offset(u64::MAX, &reply(0, 0), 0), 0);
-        let far = offset(0, &reply(u64::MAX, u64::MAX), 1);
-        assert!(far < 0);
-        let _ = offset(5, &reply(9, 3), 1);
     }
 }

@@ -201,6 +201,9 @@ impl CommCore {
             );
             Some(started.map_err(|error| failed("time sync", error))?)
         } else {
+            // No time sync, and still the clock is answered for: another board compares its
+            // clock with this one's to line up what this one publishes.
+            comm.add_service(orion_time::ClockAnswer);
             None
         };
         #[cfg(feature = "outbound")]

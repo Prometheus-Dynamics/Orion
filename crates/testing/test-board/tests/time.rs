@@ -139,3 +139,17 @@ fn a_board_measuring_the_time_says_its_clock_is_not_set_until_a_source_answers()
     let pc = quiet.connect("bench-pc").expect("connect");
     assert_eq!(pc.node().expect("node").clock(), None);
 }
+
+#[test]
+fn a_board_without_time_sync_still_answers_for_its_clock() {
+    // Nothing of time set: no sync, nothing served. Another board still compares its clock
+    // with this one's, to line up what this one publishes.
+    let board = TestBoard::start("no-time-sync");
+    let asking = board.connect("asking").expect("connect");
+    let clock = asking.clock().expect("the clock is answered for");
+    // The same machine's clock both ends: the difference is no more than the way took.
+    assert!(
+        clock.offset_ns.unsigned_abs() <= clock.delay_ns / 2 + 1,
+        "{clock:?}"
+    );
+}

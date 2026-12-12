@@ -189,6 +189,56 @@ fn wall_ns() -> u64 {
     u64::try_from(sntp::unix_now_ns()).unwrap_or(0)
 }
 
+/// What time a board has is no secret: comparing clocks is how anyone lines up what it
+/// publishes.
+fn asks_time<'a>() -> (What<'a>, Policy) {
+    (
+        What::Read("time"),
+        Policy::new(Admits::ANYONE).without_grant(),
+    )
+}
+
+/// Answers a `TimeRequest` with the clock it names.
+fn answer_time(incoming: &Incoming<'_>, cx: &mut Cx<'_>) -> Result<(), Error> {
+    let asked: TimeRequest = incoming.body()?;
+    // Read as near the arrival as can be; the body is checked first only because it says
+    // which clock.
+    let clock: fn() -> u64 = match asked.clock {
+        CLOCK_REALTIME => wall_ns,
+        CLOCK_MONOTONIC => || SampleTime::now().as_nanos(),
+        _ => return Err(Error::Unsupported),
+    };
+    let received_ns = clock();
+    cx.reply(&TimeReply {
+        sent_ns: asked.sent_ns,
+        received_ns,
+        replied_ns: clock(),
+    })
+}
+
+/// Answers `TimeRequest` and nothing else: what a comm core without time sync still does, so
+/// that another board can compare its clock with this one's.
+#[derive(Debug, Default)]
+pub struct ClockAnswer;
+
+impl Service for ClockAnswer {
+    fn kinds(&self) -> &'static [u8] {
+        &[kind::TIME_REQUEST]
+    }
+
+    fn asks<'a>(&self, _frame: &FrameView<'a>) -> Result<(What<'a>, Policy), Error> {
+        Ok(asks_time())
+    }
+
+    fn handle(&mut self, request: Checked<Incoming<'_>>, cx: &mut Cx<'_>) -> Result<(), Error> {
+        answer_time(request.get(), cx)
+    }
+
+    fn closed(&mut self, _session: SessionId, _sessions: &mut Sessions) {}
+
+    fn quiet(&mut self, _session: SessionId, _quiet_ms: u64, _sessions: &mut Sessions) {}
+}
+
 /// Answers `TimeRequest`, and takes `TimeOffer` and the `TimeReply` that follows from it.
 #[derive(Debug)]
 pub(crate) struct TimeService(pub(crate) Rc<OperatorTime>);
@@ -200,12 +250,7 @@ impl Service for TimeService {
 
     fn asks<'a>(&self, frame: &FrameView<'a>) -> Result<(What<'a>, Policy), Error> {
         Ok(if frame.kind() == kind::TIME_REQUEST {
-            // What time a board has is no secret: comparing clocks is how anyone lines up
-            // what it publishes.
-            (
-                What::Read("time"),
-                Policy::new(Admits::ANYONE).without_grant(),
-            )
+            asks_time()
         } else {
             (What::Run(CLOCK_SET), Policy::new(Admits::OPERATOR))
         })
@@ -214,22 +259,7 @@ impl Service for TimeService {
     fn handle(&mut self, request: Checked<Incoming<'_>>, cx: &mut Cx<'_>) -> Result<(), Error> {
         let incoming = request.get();
         match incoming.kind() {
-            kind::TIME_REQUEST => {
-                let asked: TimeRequest = incoming.body()?;
-                // Read as near the arrival as can be; the body is checked first only because
-                // it says which clock.
-                let clock: fn() -> u64 = match asked.clock {
-                    CLOCK_REALTIME => wall_ns,
-                    CLOCK_MONOTONIC => || SampleTime::now().as_nanos(),
-                    _ => return Err(Error::Unsupported),
-                };
-                let received_ns = clock();
-                cx.reply(&TimeReply {
-                    sent_ns: asked.sent_ns,
-                    received_ns,
-                    replied_ns: clock(),
-                })
-            }
+            kind::TIME_REQUEST => answer_time(incoming, cx),
             kind::TIME_OFFER => {
                 let offer: TimeOffer = incoming.body()?;
                 let poll_ms = self.0.offer(cx.from(), offer.stratum, whose(cx.caller()))?;

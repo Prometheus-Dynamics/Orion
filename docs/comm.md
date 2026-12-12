@@ -581,12 +581,22 @@ a ring and reads it. The ring is a local copy, and `orion-topic-peers` fills it.
   on they are same-board subscribers, with history and "the value at or before".
 - **Before the topic exists** a subscriber waits, as it would on its own board, and is handed
   the ring when someone on the other node declares the topic.
-- **Sample times in this board's time.** A sample's time is on its publisher's clock. The link
-  compares the two clocks with the request the time service answers, when it connects and
-  every ten seconds, and adds this clock less that one to each sample's time. A difference
-  smaller than half the round trip, or than a fifth of a millisecond, is not one the
-  comparison can see, and times are left as they are: that is the case for boards kept
-  together by time sync.
+- **Sample times in this board's time.** A sample's time is on its publisher's monotonic
+  clock. The link compares the two monotonic clocks when it connects and every second, and
+  adds this clock less that one to each sample's time. A comparison is a burst of eight
+  `TimeRequest`s, one at a time, each sent when the last is answered. Of the eight it keeps
+  the one with the least delay (the round trip less the time the other side held it): a
+  probe held up anywhere took longer, and what it was held on one way and not the other is
+  what its offset is wrong by. Nothing is rounded away: every comparison moves the times,
+  however small the difference.
+- **How sure, as a topic.** Each comparison is published on `orion.peers.clock`: `node`, the
+  other board; `offset_ns`, what is added to its sample times; `delay_ns`, the kept probe's
+  delay, so that the offset is wrong by at most half of it; `spread_ns`, the burst's largest
+  offset less its smallest, how unsteady the path was; and `probes`, how many were answered.
+  The fields of one comparison share a sample time, on this board's clock. Something lining
+  up frames of two boards reads it beside them.
+- **The other board answers for its clock** whether or not it runs time sync: a comm core
+  without `time.sync` or `time.serve` still answers `TimeRequest`.
 - **A link that breaks** (including half-open silence past the negotiated idle timeout) tells the
   subscribers here that the publisher is gone and keeps their rings, then tries again every 200 ms
   for as long as someone asks. Peer addresses are resolved from static `peer.nodes` entries as well
@@ -1239,7 +1249,7 @@ when another daemon did, stratum 10 with `time.serve_authority`, and "unsynchron
 which clients ignore: boards that have no time do not take each other's and call it
 synchronized. When one of them gets the time, it serves it one stratum down, and the others
 take it at their next poll. Over a session anyone may send `TimeRequest` and gets the board's clock
-back in `TimeReply`.
+back in `TimeReply`, with time sync on or off.
 
 **For an image.** A board with no clock battery, on a network that may have no server at all:
 

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "orion-topic-peers"
 description = "Another node's topics, carried into a local copy of the ring while someone here asks for them."
 edition.workspace = true
@@ -29,7 +30,13 @@ orion-scratch = { path = "../../testing/scratch" }
 orion-stubs = { path = "../../testing/stubs" }
 orion-time = { path = "../time" }
 orion-unix = { path = "../unix" }
+orion-wire = { path = "../../core/wire" }
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
 
 [lints]
 workspace = true
+
+# The integration tests, in one binary (tests/all.rs).
+[[test]]
+name = "all"
+path = "tests/all.rs"

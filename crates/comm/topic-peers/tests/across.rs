@@ -24,7 +24,7 @@ use orion_unix::UnixCarrier;
 
 /// Where each node is, filled in as they start.
 #[derive(Clone, Default)]
-struct Map(Arc<Mutex<BTreeMap<NodeName, SocketAddr>>>);
+pub(crate) struct Map(pub(crate) Arc<Mutex<BTreeMap<NodeName, SocketAddr>>>);
 
 impl Resolve for Map {
     fn reach(&self, node: &NodeName) -> Option<Reach> {
@@ -36,15 +36,15 @@ impl Resolve for Map {
 }
 
 /// This machine's monotonic clock, which sample times are on.
-fn monotonic_ns() -> u64 {
+pub(crate) fn monotonic_ns() -> u64 {
     SampleTime::now().as_nanos()
 }
 
 /// A comm core in its own thread: the broker with everything a topic needs to leave the
 /// board and to arrive on one.
-struct Node {
+pub(crate) struct Node {
     socket: PathBuf,
-    network: SocketAddr,
+    pub(crate) network: SocketAddr,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Last: the thread is joined before the directory goes.
@@ -54,7 +54,13 @@ struct Node {
 impl Node {
     /// Starts the node `name`, whose clock is `ahead_ns` ahead of the machine's, on `port`
     /// if it is to come back where it was.
-    fn start(test: &str, name: &'static str, map: &Map, ahead_ns: u64, port: Option<u16>) -> Self {
+    pub(crate) fn start(
+        test: &str,
+        name: &'static str,
+        map: &Map,
+        ahead_ns: u64,
+        port: Option<u16>,
+    ) -> Self {
         let dir = Scratch::new(&format!("topic-peers-{test}-{name}"));
         let socket = dir.join("orion.sock");
         let (ready, started) = mpsc::channel();
@@ -143,7 +149,7 @@ impl Node {
         }
     }
 
-    fn connect(&self, name: &str) -> Orion {
+    pub(crate) fn connect(&self, name: &str) -> Orion {
         Orion::connect(&Address::Local(self.socket.clone()), name).expect("connect")
     }
 
@@ -163,7 +169,7 @@ impl Drop for Node {
     }
 }
 
-fn level(sensor: &Orion, name: &str) -> Publisher {
+pub(crate) fn level(sensor: &Orion, name: &str) -> Publisher {
     sensor
         .declare(&TopicDecl {
             name,
@@ -176,7 +182,7 @@ fn level(sensor: &Orion, name: &str) -> Publisher {
         .expect("declare")
 }
 
-fn publish(level: &mut Publisher, time: u64, litres: f64) {
+pub(crate) fn publish(level: &mut Publisher, time: u64, litres: f64) {
     level
         .publish(
             FieldId(0),
@@ -187,7 +193,7 @@ fn publish(level: &mut Publisher, time: u64, litres: f64) {
 }
 
 /// Everything a subscriber does, wherever the topic is: wait, and take samples in order.
-fn read(subscriber: &mut Subscriber, want: usize) -> Vec<(u64, f64)> {
+pub(crate) fn read(subscriber: &mut Subscriber, want: usize) -> Vec<(u64, f64)> {
     let mut seen = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while seen.len() < want {
@@ -211,7 +217,26 @@ fn read(subscriber: &mut Subscriber, want: usize) -> Vec<(u64, f64)> {
     seen
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+/// Sample times in these tests: far enough from zero that a clock comparison may move them
+/// either way.
+const AT: u64 = 1_000_000_000_000;
+
+/// Two nodes on one machine read the same clock, and the link still measures the difference
+/// with the noise of the path: what arrives over it has the values sent, at times moved by
+/// no more than the comparison could be wrong by.
+fn alike(got: &[(u64, f64)], expected: &[(u64, f64)]) {
+    const NOISE: u64 = 5_000_000;
+    assert_eq!(got.len(), expected.len(), "{got:?}");
+    for ((time, value), (sent, sent_value)) in got.iter().zip(expected) {
+        assert_eq!(value, sent_value);
+        assert!(
+            time.abs_diff(*sent) <= NOISE,
+            "sent at {sent}, arrived at {time}"
+        );
+    }
+}
+
+pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
@@ -219,7 +244,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn subscribers(level: &mut Publisher) -> u32 {
+pub(crate) fn subscribers(level: &mut Publisher) -> u32 {
     level.poll().expect("poll");
     level.subscribers()
 }
@@ -248,7 +273,7 @@ fn a_topic_of_another_node_is_read_with_the_code_for_one_of_this_board() {
     });
 
     let expected: Vec<(u64, f64)> = (1..=200_u64)
-        .map(|step| (step, step as f64 * 0.25))
+        .map(|step| (AT + step, step as f64 * 0.25))
         .collect();
     for (time, litres) in &expected {
         publish(&mut level, *time, *litres);
@@ -257,16 +282,10 @@ fn a_topic_of_another_node_is_read_with_the_code_for_one_of_this_board() {
         }
     }
     assert_eq!(read(&mut near_reading, 200), expected);
-    // The same values with the same times: two boards whose clocks agree.
-    assert_eq!(read(&mut far_reading, 200), expected);
-    assert_eq!(
-        far_reading
-            .latest(FieldId(0))
-            .expect("a latest value")
-            .time
-            .as_nanos(),
-        200
-    );
+    // The same values at the same times, as far as two clocks can be compared.
+    alike(&read(&mut far_reading, 200), &expected);
+    let latest = far_reading.latest(FieldId(0)).expect("a latest value");
+    alike(&[(latest.time.as_nanos(), 50.0)], &[(AT + 200, 50.0)]);
 
     // A second program on the far board shares the one link: the publisher sees no more
     // subscribers than before.
@@ -278,9 +297,9 @@ fn a_topic_of_another_node_is_read_with_the_code_for_one_of_this_board() {
             .expect("wait");
         second_reading.status() == Status::Live
     });
-    publish(&mut level, 301, 1.0);
-    assert_eq!(read(&mut second_reading, 1), [(301, 1.0)]);
-    assert_eq!(read(&mut far_reading, 1), [(301, 1.0)]);
+    publish(&mut level, AT + 301, 1.0);
+    alike(&read(&mut second_reading, 1), &[(AT + 301, 1.0)]);
+    alike(&read(&mut far_reading, 1), &[(AT + 301, 1.0)]);
     assert_eq!(subscribers(&mut level), 2);
 
     // Only while someone asks: when both have gone, the other node is no longer asked.
@@ -316,9 +335,9 @@ fn a_subscriber_may_come_before_the_topic_and_outlives_the_other_node_restarting
         reading.status() == Status::Live
     });
     until("the publisher knows of it", || subscribers(&mut speed) == 1);
-    publish(&mut speed, 1, 10.0);
-    publish(&mut speed, 2, 20.0);
-    assert_eq!(read(&mut reading, 2), [(1, 10.0), (2, 20.0)]);
+    publish(&mut speed, AT + 1, 10.0);
+    publish(&mut speed, AT + 2, 20.0);
+    alike(&read(&mut reading, 2), &[(AT + 1, 10.0), (AT + 2, 20.0)]);
 
     // The other node goes away, comm core and all.
     drop(speed);
@@ -329,10 +348,8 @@ fn a_subscriber_may_come_before_the_topic_and_outlives_the_other_node_restarting
         reading.status() == Status::PublisherGone
     });
     // What it had is still there to read.
-    assert_eq!(
-        reading.latest(FieldId(0)).expect("latest").time.as_nanos(),
-        2
-    );
+    let latest = reading.latest(FieldId(0)).expect("latest");
+    alike(&[(latest.time.as_nanos(), 20.0)], &[(AT + 2, 20.0)]);
 
     // It comes back where it was, and its publisher declares the topic again. The program
     // on this board does nothing: it is live again, in the ring it has.
@@ -346,8 +363,8 @@ fn a_subscriber_may_come_before_the_topic_and_outlives_the_other_node_restarting
     until("the publisher knows of it again", || {
         subscribers(&mut speed) == 1
     });
-    publish(&mut speed, 3, 30.0);
-    assert_eq!(read(&mut reading, 1), [(3, 30.0)]);
+    publish(&mut speed, AT + 3, 30.0);
+    alike(&read(&mut reading, 1), &[(AT + 3, 30.0)]);
 }
 
 #[test]
@@ -438,8 +455,8 @@ fn a_publisher_is_told_when_the_only_listener_is_on_another_node_and_when_it_goe
         far_reading.wait(Duration::from_millis(10)).expect("wait");
         far_reading.status() == Status::Live
     });
-    publish(&mut level, 7, 1.5);
-    assert_eq!(read(&mut far_reading, 1), [(7, 1.5)]);
+    publish(&mut level, AT + 7, 1.5);
+    alike(&read(&mut far_reading, 1), &[(AT + 7, 1.5)]);
 
     // It goes: nobody listens, and the publisher is told.
     drop(far_reading);

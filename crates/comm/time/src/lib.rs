@@ -46,7 +46,7 @@ use tracing::{info, warn};
 
 pub use config::{GATEWAY_SOURCE, NT4_SOURCE, TimeConfig, TimeMode};
 pub use discipline::{Clock, KernelClock};
-pub use operator::{CLOCK_SET, OPERATOR_SOURCE};
+pub use operator::{CLOCK_SET, ClockAnswer, OPERATOR_SOURCE};
 pub use sync::{Jump, TimeStatus};
 
 use discipline::NUDGE_EVERY;

@@ -12,12 +12,13 @@
 //!   subscribers are handed; each sample is written into it and the subscribers that are
 //!   asleep are rung. From there on they are same-board subscribers.
 //! - **Sample times in this board's time.** A sample's time is on its publisher's board's
-//!   monotonic clock. The link compares the two boards' monotonic clocks, with the request
-//!   the time service answers,
-//!   and moves each sample's time by the difference, so that "the value at or before this
-//!   frame" means the same on both boards. Boards whose clocks agree (time sync is what
-//!   makes them) have a difference smaller than the comparison can measure, and their
-//!   times are left as they are.
+//!   monotonic clock. The link compares the two boards' monotonic clocks every second, with
+//!   a burst of requests the other board's time service answers, keeps the one that took
+//!   least time on the way, and moves each sample's time by the difference, so that "the
+//!   value at or before this frame" means the same on both boards.
+//! - **How sure each comparison is, as a topic.** Each comparison is published on
+//!   [`CLOCK_TOPIC`] with the delay of the probe kept (its offset is wrong by at most half
+//!   of that) and the spread of the burst, for whatever lines up frames of two boards.
 //! - **A link that breaks** tells the subscribers here that the publisher is gone, keeps
 //!   their rings, and connects again. When it is back and the declaration is the same, they
 //!   are told the topic is live again and go on in the ring they have.
@@ -28,6 +29,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg(target_os = "linux")]
 
+mod clock;
 mod link;
 
 use std::cell::RefCell;
@@ -35,7 +37,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use orion_broker::{Topic, TopicId, TopicWatch, Topics};
+use orion_broker::{LocalPublisher, Topic, TopicId, TopicWatch, Topics};
+use orion_msg_topics::FieldType;
 use orion_server::{Comm, SessionId, Sessions};
 use orion_tcp::TcpOptions;
 use orion_types::{NodeName, TopicName};
@@ -144,9 +147,33 @@ pub struct LinkStats {
     /// Samples written into local rings.
     pub samples: u64,
     /// How many nanoseconds are added to a sample's time: this board's clock less the other
-    /// board's, or zero when that is smaller than the comparison can measure.
+    /// board's, from the last comparison. Zero before the first.
     pub offset_ns: i64,
+    /// The delay of the probe the last comparison kept: `offset_ns` is wrong by at most half
+    /// of it. Zero before the first.
+    pub delay_ns: u64,
+    /// The largest offset of the last comparison's probes less the smallest.
+    pub spread_ns: u64,
+    /// How many of its probes were answered.
+    pub probes: u8,
+    /// Comparisons made over this link.
+    pub compares: u64,
 }
+
+/// The topic each comparison of two boards' clocks is published on: `node` (the other
+/// board), `offset_ns` (added to its sample times to get this board's), `delay_ns` (the kept
+/// probe's delay: the offset is wrong by at most half of it), `spread_ns` (the burst's
+/// largest offset less its smallest) and `probes` (how many were answered). The fields of one
+/// comparison have the same sample time, on this board's clock.
+pub const CLOCK_TOPIC: &str = "orion.peers.clock";
+
+const CLOCK_FIELDS: [(&str, FieldType, &str); 5] = [
+    ("node", FieldType::Text, ""),
+    ("offset_ns", FieldType::Int, "ns"),
+    ("delay_ns", FieldType::Int, "ns"),
+    ("spread_ns", FieldType::Int, "ns"),
+    ("probes", FieldType::Int, ""),
+];
 
 /// What a link's task is told.
 #[derive(Debug)]
@@ -173,6 +200,8 @@ pub(crate) struct Shared {
     pub(crate) resolve: Box<dyn Resolve>,
     /// This board's clock, in nanoseconds: what sample times here are on.
     pub(crate) clock: Box<dyn Fn() -> u64>,
+    /// [`CLOCK_TOPIC`], unless it could not be declared.
+    pub(crate) compared: RefCell<Option<LocalPublisher>>,
 }
 
 struct State {
@@ -291,6 +320,10 @@ impl TopicPeers {
         clock: impl Fn() -> u64 + 'static,
     ) -> Self {
         let me = topics.borrow().node().clone();
+        let compared =
+            LocalPublisher::declare(topics, CLOCK_TOPIC, &CLOCK_FIELDS, 16, NodeName::MAX as u32)
+                .map_err(|error| tracing::warn!("{CLOCK_TOPIC} is not published: {error}"))
+                .ok();
         let state = Rc::new(RefCell::new(State {
             shared: Rc::new(Shared {
                 me,
@@ -299,6 +332,7 @@ impl TopicPeers {
                 options,
                 resolve: Box::new(resolve),
                 clock: Box::new(clock),
+                compared: RefCell::new(compared),
             }),
             links: BTreeMap::new(),
         }));
