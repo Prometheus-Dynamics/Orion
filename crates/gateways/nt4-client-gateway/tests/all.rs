@@ -8,3 +8,5 @@ mod fragments;
 mod nt_time;
 #[path = "wake.rs"]
 mod wake;
+#[path = "wanted.rs"]
+mod wanted;

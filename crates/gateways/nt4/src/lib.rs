@@ -19,6 +19,7 @@ mod codec;
 mod error;
 mod mailbox;
 mod message;
+pub mod meta;
 mod msgpack;
 #[cfg(any(feature = "client", feature = "server"))]
 mod net;

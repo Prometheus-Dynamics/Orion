@@ -9,6 +9,8 @@ use orion_server::{Admits, Policy, SessionId, Sessions};
 use orion_types::{Error, NodeName, TopicName};
 use shm_ring::{Ring, Spec};
 
+mod held;
+
 /// A topic's number: the handle its publisher and subscribers know it by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TopicId(pub u32);
@@ -142,6 +144,8 @@ pub struct Topic {
     /// In-process wake callback for off-board fanout (`Outbound`) so same-process writers
     /// (`BrokerProxy`, `TopicPeers`, `LocalPublisher`) wake `Outbound` with zero syscalls.
     pub(crate) offboard_wake: Option<Rc<dyn Fn()>>,
+    /// How many holders count as subscribers of it ([`Topics::hold`]).
+    pub(crate) held: u32,
 }
 
 impl std::fmt::Debug for Topic {
@@ -158,10 +162,11 @@ impl std::fmt::Debug for Topic {
 }
 
 impl Topic {
-    /// How many subscribers it has.
+    /// How many subscribers it has: those subscribed, and one for each holder that holds it
+    /// ([`Topics::hold`]).
     #[must_use]
     pub fn subscriber_count(&self) -> u32 {
-        self.subscribers.len() as u32
+        self.subscribers.len() as u32 + self.held
     }
 
     fn bytes(&self) -> usize {
@@ -212,6 +217,8 @@ pub struct Topics {
     /// Doorbells rung by the publishers of the topics they name, for what is in the comm core
     /// and reads rings itself: [`Topics::add_waker`].
     wakers: Vec<Waker>,
+    /// What counts as a subscriber of the topics it names, without being one.
+    holders: Vec<held::Holder>,
 }
 
 /// A doorbell that the publishers of the topics it names ring, by name, so that a topic made
@@ -253,6 +260,7 @@ impl Topics {
             carries_remote: false,
             prefixes: Vec::new(),
             wakers: Vec::new(),
+            holders: Vec::new(),
         }
     }
 
@@ -437,6 +445,10 @@ impl Topics {
                 Some(_) => Vec::new(),
             },
             offboard_wake: self.offboard_wake.clone(),
+            held: match node {
+                None => self.holding(name.as_str()),
+                Some(_) => 0,
+            },
         });
         match node {
             None => {

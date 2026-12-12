@@ -196,6 +196,65 @@ pub(crate) fn read_str<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, Bad> {
     std::str::from_utf8(take(bytes, len)?).map_err(|_| "string is not UTF-8")
 }
 
+pub(crate) fn read_map_len(bytes: &mut &[u8]) -> Result<usize, Bad> {
+    match marker(bytes)? {
+        short @ 0x80..=0x8F => Ok(usize::from(short & 0x0F)),
+        0xDE => length(bytes, 2),
+        0xDF => length(bytes, 4),
+        _ => Err("expected a map"),
+    }
+}
+
+/// Passes over one value of any kind. Arrays and maps more than `depth` deep are refused.
+pub(crate) fn skip(bytes: &mut &[u8], depth: u8) -> Result<(), Bad> {
+    let Some(&first) = bytes.first() else {
+        return Err(ENDS);
+    };
+    let inner = depth.checked_sub(1).ok_or("nested too deep");
+    match first {
+        0x00..=0x7F | 0xE0..=0xFF | 0xC0 | 0xC2 | 0xC3 => {
+            marker(bytes)?;
+        }
+        0xCC..=0xD3 => {
+            read_int(bytes)?;
+        }
+        0xCA | 0xCB => {
+            read_float(bytes)?;
+        }
+        0xA0..=0xBF | 0xD9..=0xDB => {
+            read_str(bytes)?;
+        }
+        0xC4..=0xC6 => {
+            read_bin(bytes)?;
+        }
+        0x90..=0x9F | 0xDC | 0xDD => {
+            let (len, inner) = (read_array_len(bytes)?, inner?);
+            for _ in 0..len {
+                skip(bytes, inner)?;
+            }
+        }
+        0x80..=0x8F | 0xDE | 0xDF => {
+            let (len, inner) = (read_map_len(bytes)?, inner?);
+            for _ in 0..len.saturating_mul(2) {
+                skip(bytes, inner)?;
+            }
+        }
+        // Extensions: a fixed or a counted length of data after a type byte.
+        0xD4..=0xD8 => {
+            marker(bytes)?;
+            let size = 1_usize << (first - 0xD4);
+            take(bytes, size + 1)?;
+        }
+        0xC7..=0xC9 => {
+            marker(bytes)?;
+            let len = length(bytes, 1 << (first - 0xC7))?;
+            take(bytes, len.saturating_add(1))?;
+        }
+        0xC1 => return Err("a byte MessagePack never uses"),
+    }
+    Ok(())
+}
+
 pub(crate) fn read_bin<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Bad> {
     let len = match marker(bytes)? {
         0xC4 => length(bytes, 1)?,

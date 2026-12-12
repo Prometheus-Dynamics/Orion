@@ -449,9 +449,23 @@ nt4.accept  = machine.state:enabled=boolean@/Machine/enabled
 The mapping and its rules are the same. `nt4.publish` fields are published on the server;
 `nt4.accept` names topics of the server, whoever writes them there, and their values are
 published here. The client reconnects on its own: what the board publishes is sent again,
-each topic's last value with it, and the accepted topics are subscribed to again. A value
-that expires stops being published there until its next sample. `nt4.server` and
-`nt4.listen` together are refused: a board is a server or a client of one.
+each topic's last value with it, and the accepted topics are subscribed to again. Each topic
+the board publishes there is announced as soon as the server is there, before its first
+value. A value that expires is withdrawn, and the topic announced again with no value until
+its next sample. `nt4.server` and `nt4.listen` together are refused: a board is a server or a
+client of one.
+
+- **The server's subscribers count here.** The gateway watches the server's own topic of who
+  subscribes to each topic it publishes there (`$sub$<topic>`). While one of them has a
+  subscription that takes values, the topic here it comes from has one more subscriber, and
+  its publisher sees it in `Publisher::subscribers()`: a program can work only while
+  something on the server watches. A subscription by a prefix of the topic counts, the empty
+  prefix of a dashboard showing everything too; one for announcements only (`topicsonly`)
+  does not. However many there are, the gateway is one subscriber. It counts within a second
+  of a subscription coming or going, and none once the server is gone. A server that does
+  not say who subscribes (the gateway's own server form) is taken as nobody subscribing. This
+  is why each topic is announced before its first value, and again when its value expires: a
+  server says who subscribes only to a topic that is announced.
 
 ### Changing the NT4 gateway live
 

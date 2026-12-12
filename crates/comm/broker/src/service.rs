@@ -282,6 +282,16 @@ fn tell_publisher(
     let _ = sessions.send(publisher, &demand, Delivery::Must);
 }
 
+/// Tells a topic's publisher how many subscribers it has, and nothing of what they asked for.
+pub(crate) fn tell_count(sessions: &mut Sessions, publisher: SessionId, id: TopicId, count: u32) {
+    let demand = Demand {
+        handle: id.0,
+        subscribers: count,
+        request: Bytes(&[]),
+    };
+    let _ = sessions.send(publisher, &demand, Delivery::Must);
+}
+
 /// Tells a topic's publisher, which has the ring, to ring the waker `key` after each write
 /// (`present`), or no longer to. Nothing about subscribers: a waker is not one.
 pub(crate) fn tell_waker(
@@ -491,6 +501,10 @@ fn declare(
             false
         };
         tell_publisher(sessions, from, shared, id, count, subscription, send_bell);
+    }
+    // Held, with nobody subscribed: what it is told of is its count.
+    if topic.subscribers.is_empty() && topic.held > 0 {
+        tell_count(sessions, from, id, count);
     }
     if shared {
         for (key, _, _) in &topic.wakers {

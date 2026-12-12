@@ -12,7 +12,9 @@
 //! going away and coming back; a mapping fragment set and withdrawn while joined; and the
 //! gateway in server form, with the reference as its client subscribed in each way clients
 //! do: by prefix, to everything, to topics only beside one topic's values, several
-//! subscriptions at once, and a topic unsubscribed and subscribed again ([`served`]).
+//! subscriptions at once, and a topic unsubscribed and subscribed again ([`served`]). And
+//! the server's subscribers counted on the board, as one subscriber of the topic a board
+//! sends, while a robot program subscribes to it in each of those ways ([`wanted`]).
 //!
 //! A dashboard's own NT4 client against the gateway in server form ([`dashboard`]):
 //!
@@ -45,6 +47,8 @@ mod latency;
 mod served;
 #[cfg(target_os = "linux")]
 mod server;
+#[cfg(target_os = "linux")]
+mod wanted;
 
 #[cfg(target_os = "linux")]
 fn main() {

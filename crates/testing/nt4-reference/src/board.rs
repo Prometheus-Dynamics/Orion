@@ -42,7 +42,8 @@ impl Board {
         ))
     }
 
-    fn start_with(nt4: &str) -> Result<Self, String> {
+    /// A comm core with `nt4` for its NT4 settings.
+    pub(crate) fn start_with(nt4: &str) -> Result<Self, String> {
         let dir = Scratch::new("nt4-reference");
         let text = format!(
             "node.name = board\nsocket = {0}/orion.sock\nstate.dir = {0}/state\n{nt4}",

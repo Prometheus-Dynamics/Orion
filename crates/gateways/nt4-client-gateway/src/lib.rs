@@ -10,10 +10,17 @@
 //! - **The link comes and goes.** The client reconnects on its own. What this board
 //!   publishes is sent again when it is back, each topic's last value with it, and the
 //!   accepted topics are subscribed to again and their values sent by the server.
-//! - **A value that expires is withdrawn** as in the server form: the gateway stops
-//!   publishing the NT4 topic, and publishes it again with the next sample.
+//! - **A value that expires is withdrawn** as in the server form: the gateway publishes the
+//!   NT4 topic anew, with no value, until the next sample.
+//! - **The server's subscribers count here.** While a client of the server subscribes to an
+//!   NT4 topic this board sends, for its values, the topic here it comes from has one more
+//!   subscriber, which its publisher sees in its count: see [`wanted`]. Each NT4 topic is
+//!   announced as soon as the server is there, before its first value, so that the server
+//!   can say who subscribes to it.
 
 #![cfg(target_os = "linux")]
+
+mod wanted;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -103,6 +110,20 @@ impl Nt4ClientConfig {
     }
 }
 
+/// Publishes `entry` in `slot` if it is not, or not as `entry` says. `first`: the gateway
+/// takes the topic as not announced, so one there is checked against `entry`.
+fn publish_in(handle: &ClientHandle, slot: &mut Option<Publisher>, entry: &Entry, first: bool) {
+    let stale = slot.as_ref().is_some_and(|publisher| {
+        first && (publisher.name() != entry.nt_name || publisher.type_name() != entry.nt_type)
+    });
+    if stale && let Some(old) = slot.take() {
+        let _ = old.unpublish();
+    }
+    if slot.is_none() {
+        *slot = handle.publish(&entry.nt_name, &entry.nt_type).ok();
+    }
+}
+
 /// The NT4 side of the client form: this client's publications on the server.
 struct Publications {
     handle: ClientHandle,
@@ -110,6 +131,15 @@ struct Publications {
     published: Vec<Option<Publisher>>,
     /// The server's clock less this board's sample clock, in microseconds, while it is known.
     base_us: Rc<Cell<Option<i64>>>,
+}
+
+impl Publications {
+    /// Announces each field of `publish` that is not, with no value yet.
+    fn announce(&mut self, publish: &[Entry]) {
+        for (slot, entry) in self.published.iter_mut().zip(publish) {
+            publish_in(&self.handle, slot, entry, false);
+        }
+    }
 }
 
 /// The server's clock compared with this board's, while the server is there.
@@ -145,9 +175,7 @@ impl Far for Publications {
         let Some(slot) = self.published.get_mut(at) else {
             return false;
         };
-        if first || slot.is_none() {
-            *slot = self.handle.publish(&entry.nt_name, &entry.nt_type).ok();
-        }
+        publish_in(&self.handle, slot, entry, first);
         // On the server's clock, when the sample was measured, not when it is sent on. A
         // sample whose time is not on this board's clock (ahead of now, or long before: a
         // program that counts its own) is stamped as sent.
@@ -174,9 +202,7 @@ impl Far for Publications {
         let Some(slot) = self.published.get_mut(at) else {
             return false;
         };
-        if first || slot.is_none() {
-            *slot = self.handle.publish(&entry.nt_name, &entry.nt_type).ok();
-        }
+        publish_in(&self.handle, slot, entry, first);
         let (at_us, now_us) = ((at_ns / 1_000) as i64, sample_clock_us());
         let at_us = if (0..STAMP_WITHIN_US).contains(&(now_us - at_us)) {
             at_us
@@ -188,10 +214,16 @@ impl Far for Publications {
             .is_some_and(|publisher| publisher.set_at_kept(value, stamp).is_ok())
     }
 
-    fn withdraw(&mut self, at: usize, _entry: &Entry) {
-        if let Some(publisher) = self.published.get_mut(at).and_then(Option::take) {
+    // Withdrawn and announced again, with no value: the server says who subscribes to a
+    // topic only while it is announced.
+    fn withdraw(&mut self, at: usize, entry: &Entry) {
+        let Some(slot) = self.published.get_mut(at) else {
+            return;
+        };
+        if let Some(publisher) = slot.take() {
             let _ = publisher.unpublish();
         }
+        publish_in(&self.handle, slot, entry, false);
     }
 }
 
@@ -212,6 +244,8 @@ struct Live {
     connected: Rc<Cell<bool>>,
     far: Rc<RefCell<Publications>>,
     pending_sub: Rc<RefCell<Option<Option<Subscription>>>>,
+    /// The fields sent, when they changed: whose subscribers to watch.
+    pending_watch: Rc<RefCell<Option<Vec<Entry>>>>,
     period: Rc<Cell<Duration>>,
     wake: Rc<Notify>,
     task: JoinHandle<()>,
@@ -262,12 +296,17 @@ fn spawn_live(
     };
     let connected = Rc::new(Cell::new(false));
     let base_us = Rc::new(Cell::new(None));
+    let mut wanted = wanted::Wanted::new(mapped.borrow().topics(), comm.clone());
+    wanted.watch(&handle, &config.mapping.publish);
     let far = Rc::new(RefCell::new(Publications {
         handle,
         published: (0..fields).map(|_| None).collect(),
         base_us: base_us.clone(),
     }));
+    far.borrow_mut().announce(&config.mapping.publish);
     let pending_sub: Rc<RefCell<Option<Option<Subscription>>>> = Rc::new(RefCell::new(None));
+    let pending_watch: Rc<RefCell<Option<Vec<Entry>>>> = Rc::new(RefCell::new(None));
+    let task_pending_watch = pending_watch.clone();
     let period = Rc::new(Cell::new(config.mapping.period));
     let wake = Rc::new(Notify::new());
 
@@ -285,6 +324,7 @@ fn spawn_live(
         loop {
             let poll_out = task_mapped.borrow().has_outgoing();
             waking.tell(&task_mapped.borrow());
+            wanted.tell();
             tokio::select! {
                 _ = interval.tick(), if poll_out => {
                     task_mapped.borrow_mut().turn(&mut *task_far.borrow_mut());
@@ -295,6 +335,9 @@ fn spawn_live(
                 _ = task_wake.notified() => {
                     if let Some(next_sub) = task_pending_sub.borrow_mut().take() {
                         accepted = next_sub;
+                    }
+                    if let Some(publish) = task_pending_watch.borrow_mut().take() {
+                        wanted.watch(&task_far.borrow().handle, &publish);
                     }
                     interval = tokio::time::interval(task_period.get());
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -318,6 +361,7 @@ fn spawn_live(
                     Some(_) => {}
                     None => break,
                 },
+                Some(event) = wanted.next() => wanted.take(&event),
                 event = client.next_event() => match event {
                     Some(ClientEvent::Connected) => {
                         info!("nt4: joined the server at {host}:{port}");
@@ -331,6 +375,7 @@ fn spawn_live(
                         told(Some(FarClock { offset_us, rtt_us }));
                     }
                     Some(ClientEvent::Disconnected { reason }) => {
+                        wanted.lost();
                         if base_us.take().is_some() {
                             told(None);
                         }
@@ -351,6 +396,7 @@ fn spawn_live(
         connected,
         far,
         pending_sub,
+        pending_watch,
         period,
         wake,
         task,
@@ -450,12 +496,17 @@ impl ClientGateway {
                 &mut *far,
                 sessions,
             )?;
-            // A field that carried on keeps its publication, at its new place.
+            // A field that carried on keeps its publication, at its new place; the rest are
+            // withdrawn, and the new ones announced.
             let mut old = std::mem::take(&mut far.published);
             far.published = origins
                 .iter()
                 .map(|from| from.and_then(|from| old.get_mut(from).and_then(Option::take)))
                 .collect();
+            for publisher in old.into_iter().flatten() {
+                let _ = publisher.unpublish();
+            }
+            far.announce(&config.mapping.publish);
             let names: Vec<&str> = config
                 .mapping
                 .accept
@@ -473,6 +524,7 @@ impl ClientGateway {
             };
             drop(far);
             *live.pending_sub.borrow_mut() = Some(next_sub);
+            *live.pending_watch.borrow_mut() = Some(config.mapping.publish.clone());
             live.period.set(config.mapping.period);
             live.config = config;
             live.wake.notify_one();

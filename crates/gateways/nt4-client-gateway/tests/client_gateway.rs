@@ -267,7 +267,8 @@ fn a_board_joins_a_server_and_the_mapping_works_both_ways() {
         on_board.has((1, b"teleop")).await;
 
         // A value that expires: on the server while it stands, gone when it has stood
-        // longer than its expiry, back with the next sample.
+        // longer than its expiry, back with the next sample. The topic stays announced,
+        // with no value: the server says who subscribes only to a topic that is.
         for round in 0..2 {
             told.alarms.fetch_add(1, Ordering::Relaxed);
             until("the alarm on the server", || {
@@ -276,7 +277,8 @@ fn a_board_joins_a_server_and_the_mapping_works_both_ways() {
             .await;
             let raised = Instant::now();
             until("the alarm withdrawn", || {
-                host.topic("/Tank/alarm").is_none()
+                host.topic("/Tank/alarm")
+                    .is_some_and(|topic| topic.value.is_none())
             })
             .await;
             let stood = raised.elapsed();

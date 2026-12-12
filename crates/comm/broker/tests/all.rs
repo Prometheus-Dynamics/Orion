@@ -8,6 +8,8 @@ mod common;
 mod apps;
 #[path = "broker.rs"]
 mod broker;
+#[path = "holds.rs"]
+mod holds;
 #[path = "names.rs"]
 mod names;
 #[path = "processes.rs"]

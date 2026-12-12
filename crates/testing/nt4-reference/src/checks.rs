@@ -76,6 +76,9 @@ pub(crate) fn run(binary: &str) -> usize {
     for (name, outcome) in crate::served::run(binary) {
         report(name, outcome);
     }
+    for (name, outcome) in crate::wanted::run(binary) {
+        report(name, outcome);
+    }
     failed
 }
 
