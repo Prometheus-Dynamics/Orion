@@ -3005,7 +3005,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "shm-fdpass"
 version = "2.0.0"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=f616add7a8efb4beb31ceb1b0b88575d966a0be7#f616add7a8efb4beb31ceb1b0b88575d966a0be7"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=abcf8070f403a0b7e1bf459f432043cfea5c9844#abcf8070f403a0b7e1bf459f432043cfea5c9844"
 dependencies = [
  "libc",
 ]
@@ -3013,7 +3013,7 @@ dependencies = [
 [[package]]
 name = "shm-ring"
 version = "2.0.0"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=f616add7a8efb4beb31ceb1b0b88575d966a0be7#f616add7a8efb4beb31ceb1b0b88575d966a0be7"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=abcf8070f403a0b7e1bf459f432043cfea5c9844#abcf8070f403a0b7e1bf459f432043cfea5c9844"
 dependencies = [
  "libc",
  "shm-sample-time",
@@ -3022,7 +3022,7 @@ dependencies = [
 [[package]]
 name = "shm-ring-buffers"
 version = "2.0.0"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=f616add7a8efb4beb31ceb1b0b88575d966a0be7#f616add7a8efb4beb31ceb1b0b88575d966a0be7"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=abcf8070f403a0b7e1bf459f432043cfea5c9844#abcf8070f403a0b7e1bf459f432043cfea5c9844"
 dependencies = [
  "libc",
  "shm-ring",
@@ -3031,7 +3031,7 @@ dependencies = [
 [[package]]
 name = "shm-ring-doorbell"
 version = "2.0.0"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=f616add7a8efb4beb31ceb1b0b88575d966a0be7#f616add7a8efb4beb31ceb1b0b88575d966a0be7"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=abcf8070f403a0b7e1bf459f432043cfea5c9844#abcf8070f403a0b7e1bf459f432043cfea5c9844"
 dependencies = [
  "libc",
  "shm-ring",
@@ -3040,7 +3040,7 @@ dependencies = [
 [[package]]
 name = "shm-ring-holds"
 version = "2.0.0"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=f616add7a8efb4beb31ceb1b0b88575d966a0be7#f616add7a8efb4beb31ceb1b0b88575d966a0be7"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=abcf8070f403a0b7e1bf459f432043cfea5c9844#abcf8070f403a0b7e1bf459f432043cfea5c9844"
 dependencies = [
  "shm-ring",
  "shm-ring-buffers",
@@ -3049,7 +3049,7 @@ dependencies = [
 [[package]]
 name = "shm-ring-time"
 version = "2.0.0"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=f616add7a8efb4beb31ceb1b0b88575d966a0be7#f616add7a8efb4beb31ceb1b0b88575d966a0be7"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=abcf8070f403a0b7e1bf459f432043cfea5c9844#abcf8070f403a0b7e1bf459f432043cfea5c9844"
 dependencies = [
  "shm-ring",
  "shm-ring-doorbell",
@@ -3058,7 +3058,7 @@ dependencies = [
 [[package]]
 name = "shm-sample-time"
 version = "2.0.0"
-source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=f616add7a8efb4beb31ceb1b0b88575d966a0be7#f616add7a8efb4beb31ceb1b0b88575d966a0be7"
+source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=abcf8070f403a0b7e1bf459f432043cfea5c9844#abcf8070f403a0b7e1bf459f432043cfea5c9844"
 dependencies = [
  "libc",
  "serde",

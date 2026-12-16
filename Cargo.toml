@@ -12,13 +12,13 @@ repository = "https://github.com/Prometheus-Dynamics/Orion"
 
 [workspace.dependencies]
 # The shared-memory ring family, hosted with the device library (J2).
-shm-sample-time = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "f616add7a8efb4beb31ceb1b0b88575d966a0be7" }
-shm-ring = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "f616add7a8efb4beb31ceb1b0b88575d966a0be7" }
-shm-ring-time = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "f616add7a8efb4beb31ceb1b0b88575d966a0be7" }
-shm-ring-doorbell = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "f616add7a8efb4beb31ceb1b0b88575d966a0be7" }
-shm-ring-buffers = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "f616add7a8efb4beb31ceb1b0b88575d966a0be7" }
-shm-ring-holds = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "f616add7a8efb4beb31ceb1b0b88575d966a0be7" }
-shm-fdpass = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "f616add7a8efb4beb31ceb1b0b88575d966a0be7" }
+shm-sample-time = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "abcf8070f403a0b7e1bf459f432043cfea5c9844" }
+shm-ring = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "abcf8070f403a0b7e1bf459f432043cfea5c9844" }
+shm-ring-time = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "abcf8070f403a0b7e1bf459f432043cfea5c9844" }
+shm-ring-doorbell = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "abcf8070f403a0b7e1bf459f432043cfea5c9844" }
+shm-ring-buffers = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "abcf8070f403a0b7e1bf459f432043cfea5c9844" }
+shm-ring-holds = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "abcf8070f403a0b7e1bf459f432043cfea5c9844" }
+shm-fdpass = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "abcf8070f403a0b7e1bf459f432043cfea5c9844" }
 libc = "0.2"
 postcard = { version = "1.2.0", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
