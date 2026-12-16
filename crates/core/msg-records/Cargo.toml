@@ -1,0 +1,21 @@
+[package]
+name = "orion-msg-records"
+description = "Record bodies: put, get, watch, changed."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+# +esp toolchain (rustc 1.100) compatibility for bare-metal no_std targets.
+rust-version = "1.100"
+repository.workspace = true
+
+[package.metadata.orion]
+no_std = true
+
+[dependencies]
+orion-types = { path = "../types" }
+orion-wire = { path = "../wire", default-features = false }
+serde.workspace = true
+
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "orion-executors"
+description = "Workloads on the wire: what programs ask for, what executors are told, and what everyone hears."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[dependencies]
+orion-msg-records = { path = "../../core/msg-records" }
+orion-msg-workloads = { path = "../../core/msg-workloads" }
+orion-placement = { path = "../placement" }
+orion-reply = { path = "../reply" }
+orion-store = { path = "../store" }
+orion-types = { path = "../../core/types" }
+orion-wire = { path = "../../core/wire" }
+orion-workloads = { path = "../workloads" }
+tracing.workspace = true
+
+[lints]
+workspace = true

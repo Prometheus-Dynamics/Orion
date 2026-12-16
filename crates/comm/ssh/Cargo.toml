@@ -1,0 +1,46 @@
+[package]
+autotests = false
+name = "orion-ssh"
+description = "The SSH way in: logins through the one check, and a shell as the user who logged in."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Local forwarding: connections from the board, carried on a channel.
+forward = ["dep:orion-ssh-forward"]
+# The login helper: sessions started by a process of their own, so the comm core need not be
+# root (`orion login-helper`), and the comm core's end of it.
+login-helper = ["dep:postcard", "dep:serde", "dep:shm-fdpass"]
+
+[dependencies]
+orion-check = { path = "../../core/check" }
+orion-config = { path = "../../core/config" }
+orion-keys = { path = "../keys" }
+orion-server = { path = "../server" }
+orion-ssh-forward = { path = "../ssh-forward", optional = true }
+orion-tcp = { path = "../tcp" }
+orion-types = { path = "../../core/types" }
+postcard = { workspace = true, features = ["alloc"], optional = true }
+serde = { workspace = true, features = ["alloc", "derive"], optional = true }
+shm-fdpass = { workspace = true, optional = true }
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "kex-mlkem", "cipher-aes-gcm"] }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "process", "thread", "termios", "fs", "stdio", "event", "net", "pipe", "rand", "system"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros", "process", "fs"] }
+tracing.workspace = true
+
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util"] }
+
+# The integration tests, in one binary: one link for the crate, not one for each file
+# (tests/all.rs). A test file that needs features says so on its module there.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

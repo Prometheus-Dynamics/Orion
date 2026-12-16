@@ -1,0 +1,41 @@
+[package]
+autotests = false
+name = "orion-device-tests"
+description = "Microcontrollers end to end: a device built from the device crates, on a link, seen and driven by an ordinary client."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[dev-dependencies]
+embedded-io = { version = "0.7", default-features = false }
+orion = { path = "../../client/orion", features = ["provider", "files"] }
+orion-audit = { path = "../../node/audit" }
+orion-config = { path = "../../core/config" }
+orion-device-actions = { path = "../../device/actions" }
+orion-device-core = { path = "../../device/core", features = ["embedded-io"] }
+orion-device-firmware = { path = "../../device/firmware" }
+orion-device-topics = { path = "../../device/topics" }
+orion-msg-files = { path = "../../core/msg-files" }
+orion-node-app = { path = "../../node/node-app" }
+orion-scratch = { path = "../scratch" }
+orion-stubs = { path = "../stubs" }
+orion-usable = { path = "../usable" }
+orion-wire = { path = "../../core/wire" }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "termios"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+
+# The integration tests, in one binary: one link for the crate, not one for each file
+# (tests/all.rs). A test file that needs features says so on its module there.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

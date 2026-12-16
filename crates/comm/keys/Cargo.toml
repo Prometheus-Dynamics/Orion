@@ -1,0 +1,38 @@
+[package]
+autotests = false
+name = "orion-keys"
+description = "Who is trusted: the node's identity, peer keys, operators and what each may do, and enrollment."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+getrandom = "0.4"
+orion-identity = { path = "../../core/identity" }
+orion-config = { path = "../../core/config" }
+orion-msg-peers = { path = "../../core/msg-peers" }
+orion-server = { path = "../server" }
+orion-types = { path = "../../core/types" }
+orion-wire = { path = "../../core/wire" }
+tracing.workspace = true
+
+[dev-dependencies]
+orion-msg-session = { path = "../../core/msg-session" }
+orion-scratch = { path = "../../testing/scratch" }
+tokio = { workspace = true, features = ["rt", "time", "macros", "test-util"] }
+
+# The integration tests, in one binary: one link for the crate, not one for each file
+# (tests/all.rs). A test file that needs features says so on its module there.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

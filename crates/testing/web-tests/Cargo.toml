@@ -1,0 +1,35 @@
+[package]
+autotests = false
+name = "orion-web-tests"
+description = "The web client and the video example run in a real browser against a comm core."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+# The pages and the web client the browser loads, read from the repository's `web` directory:
+# its tests' keys hold every file there, by content (scripts/lane-reuse.py).
+[package.metadata.orion]
+test-reads = ["web"]
+
+[dependencies]
+orion = { path = "../../client/orion" }
+orion-usable = { path = "../usable" }
+
+[dev-dependencies]
+orion-scratch = { path = "../scratch" }
+orion-stubs = { path = "../stubs" }
+orion-wire = { path = "../../core/wire" }
+sha2 = { version = "0.11.3", default-features = false }
+socket2 = "0.6"
+
+# The integration tests, in one binary: one link for the crate, not one for each file
+# (tests/all.rs). A test file that needs features says so on its module there.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

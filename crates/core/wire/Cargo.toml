@@ -1,0 +1,49 @@
+[package]
+name = "orion-wire"
+description = "The one wire: framing on every carrier, the kind table and the body rules."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+# +esp toolchain (rustc 1.100) compatibility for bare-metal no_std targets.
+rust-version = "1.100"
+repository.workspace = true
+
+[package.metadata.orion]
+no_std = true
+
+[features]
+default = ["std"]
+# Finds the CPU's CRC instructions at run time, and enables word-at-a-time COBS runs.
+std = ["stream-fast"]
+# 256-entry CRC-32C table (1 KiB of flash) instead of the 16-entry nibble table (64 bytes).
+crc-table = []
+# Slicing-by-4 CRC-32C table (4 KiB of flash, zero RAM) for ~3-4x faster software CRC on 32-bit
+# targets without CRC-32C instructions.
+crc-slice4 = []
+# A bare-metal firmware supplies the CRC-32C routine (`orion_wire_crc32c_update`). Only on
+# `target_os = "none"`; on hosted targets it does nothing, so `--all-features` builds link.
+crc-extern = []
+# Word-at-a-time COBS zero-run scan and run copies for high-throughput byte streams (zero extra
+# RAM; opt in on `no_std` for multi-kilobyte frames).
+stream-fast = []
+
+[dependencies]
+orion-types = { path = "../types" }
+postcard.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+orion-measure = { path = "../measure", features = ["alloc-counter"] }
+
+# Only the CRC instructions use `unsafe`, in `src/crc.rs`.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "deny"
+unused_attributes = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

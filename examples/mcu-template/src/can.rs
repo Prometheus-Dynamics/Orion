@@ -1,122 +1,121 @@
-//! Wiring a [`CanDevice`] to any `embedded-can` controller (classic CAN or CAN FD).
+//! A device on any `embedded-can` controller, classic CAN or CAN FD.
+//!
+//! A bus carries many devices. Each has an address, which picks its two identifiers: the
+//! bus's base identifier plus the address, one base for what devices send and one for what
+//! they are sent (`crates/comm/link-can`). Set the controller's acceptance filter to the
+//! identifier the device is sent on.
 
-use embedded_can::Frame;
 use embedded_can::nb::Can;
-use orion_link::device::{CanDevice, DeviceConfig, DeviceEvent, PublishError};
-use orion_link::wire::{ProviderBody, ResourceBody, StatusBody};
-use orion_link::{CanLinkIds, Packet};
+use embedded_can::{Frame, Id};
+use orion_device_core::{CanDevice, DeviceConfig, Event, Link, SegmentMtu};
 
-use crate::{RX, TX};
+use crate::{App, RX, TX};
 
-/// Why [`CanPort::service`] failed.
+/// Why [`CanPort::service`] stopped.
 #[derive(Debug)]
 pub enum CanPortError<E> {
-    /// The controller reported an error.
+    /// The controller's error.
     Can(E),
-    /// The link identifiers do not fit the configured identifier type.
-    InvalidIds,
+    /// The controller's frames cannot carry a segment this long: an FD length on a classic
+    /// controller.
+    TooLong,
 }
 
-/// A device session bound to a CAN controller and one pair of link identifiers.
-///
-/// Configure the controller's acceptance filter for `ids.host_to_device` if it has one.
+/// A device session on a CAN controller.
 ///
 /// ```ignore
-/// let ids = CanLinkIds::for_address(CanLinkIds::new(0x100, 0x180, false), 5).unwrap();
-/// let mut port = CanPort::new(can, ids, Packet::CLASSIC, "imu-board");
+/// let to_host = Id::Standard(StandardId::new(0x100 + 5).unwrap());
+/// let from_host = Id::Standard(StandardId::new(0x180 + 5).unwrap());
+/// let mut port = CanPort::new(can, to_host, from_host, SegmentMtu::CLASSIC, "imu-board");
 /// loop {
-///     port.service(millis())?;
-///     while let Some(event) = port.next_event() { /* ... */ }
+///     port.service(millis(), &mut app)?;
 /// }
 /// ```
 pub struct CanPort<C> {
     can: C,
-    ids: CanLinkIds,
-    session: CanDevice<RX, TX>,
+    to_host: Id,
+    from_host: Id,
+    device: CanDevice<RX, TX>,
+    /// A segment the controller had no room for, and its length.
+    pending: ([u8; 64], usize),
 }
 
 impl<C: Can> CanPort<C> {
-    /// Binds `can` to a new session for `device_name` on the link `ids`. Use [`Packet::FD`] (or a
-    /// custom MTU) only with a CAN FD controller whose frame type accepts FD lengths.
-    pub fn new(can: C, ids: CanLinkIds, transport: Packet, device_name: &'static str) -> Self {
+    /// A session for the device `name`, sending on `to_host` and taking frames on
+    /// `from_host`. [`SegmentMtu::CLASSIC`] for classic CAN; a longer one only with a CAN FD
+    /// controller.
+    pub const fn new(
+        can: C,
+        to_host: Id,
+        from_host: Id,
+        mtu: SegmentMtu,
+        name: &'static str,
+    ) -> Self {
         Self {
             can,
-            ids,
-            session: CanDevice::new(DeviceConfig::provider(device_name), transport),
+            to_host,
+            from_host,
+            device: CanDevice::new(DeviceConfig::new(name), mtu),
+            pending: ([0; 64], 0),
         }
     }
 
-    /// One main-loop iteration: drains received frames, advances the session clock, and queues
-    /// segments until the controller's transmit mailboxes are full (the rest go next time).
+    /// One pass of the main loop: takes the frames the controller has for this device,
+    /// moves the session and `app` on to `now_ms`, and queues segments until the controller's
+    /// mailboxes are full. What did not fit goes next time.
     ///
     /// # Errors
     ///
-    /// The controller's error, or [`CanPortError::InvalidIds`].
-    pub fn service(&mut self, now_ms: u64) -> Result<(), CanPortError<C::Error>> {
+    /// The controller's, or [`CanPortError::TooLong`].
+    pub fn service(
+        &mut self,
+        now_ms: u32,
+        app: &mut impl App<TX>,
+    ) -> Result<(), CanPortError<C::Error>> {
         loop {
             match self.can.receive() {
-                Ok(frame) => {
-                    let _ = self.session.receive_can_frame(&self.ids, &frame);
+                Ok(frame) if frame.id() == self.from_host && !frame.is_remote_frame() => {
+                    self.device.receive_segment(frame.data(), |link, frame| {
+                        app.handle(link, frame);
+                    });
                 }
+                Ok(_) => {}
                 Err(nb::Error::WouldBlock) => break,
-                Err(nb::Error::Other(err)) => return Err(CanPortError::Can(err)),
+                Err(nb::Error::Other(error)) => return Err(CanPortError::Can(error)),
             }
         }
-        self.session.poll(now_ms);
-        let id = self
-            .ids
-            .device_to_host_id()
-            .ok_or(CanPortError::InvalidIds)?;
-        while let Some(segment) = self.session.peek_segment() {
-            let Some(frame) = C::Frame::new(id, segment.as_bytes()) else {
-                // The frame type cannot carry this length (FD MTU on a classic controller).
-                return Err(CanPortError::InvalidIds);
-            };
+        self.device.link.poll(now_ms);
+        app.poll(&mut self.device.link, now_ms);
+        loop {
+            if self.pending.1 == 0 {
+                match self.device.next_segment(&mut self.pending.0) {
+                    Some(len) => self.pending.1 = len,
+                    None => return Ok(()),
+                }
+            }
+            let data = self.pending.0.get(..self.pending.1).unwrap_or_default();
+            let frame = C::Frame::new(self.to_host, data).ok_or(CanPortError::TooLong)?;
             match self.can.transmit(&frame) {
-                // `Ok(Some(_))` means a lower-priority pending frame was displaced; the session
-                // repairs anything lost through retransmission.
-                Ok(_) => self.session.commit_segment(),
-                Err(nb::Error::WouldBlock) => break,
-                Err(nb::Error::Other(err)) => return Err(CanPortError::Can(err)),
+                // A frame of lower priority may have been put back: the host's session
+                // repairs what is lost.
+                Ok(_) => self.pending.1 = 0,
+                Err(nb::Error::WouldBlock) => return Ok(()),
+                Err(nb::Error::Other(error)) => return Err(CanPortError::Can(error)),
             }
         }
-        Ok(())
     }
 
-    /// Replaces the provider snapshot: `wire` views, or the full records with the `alloc`
-    /// feature.
-    ///
-    /// # Errors
-    ///
-    /// [`PublishError::TooLarge`] if it does not fit [`TX`].
-    pub fn publish<P, R>(&mut self, provider: &P, resources: &[R]) -> Result<(), PublishError>
-    where
-        P: ProviderBody + ?Sized,
-        R: ResourceBody,
-    {
-        self.session.publish_provider_state(provider, resources)
+    /// The next thing the firmware should know of.
+    pub fn next_event(&mut self) -> Option<Event> {
+        self.device.link.next_event()
     }
 
-    /// Publishes volatile status values (fire-and-forget, newest batch wins).
-    ///
-    /// # Errors
-    ///
-    /// [`PublishError::TooLarge`] if the batch does not fit [`TX`].
-    pub fn publish_status<S: StatusBody>(&mut self, entries: &[S]) -> Result<(), PublishError> {
-        self.session.publish_status(entries)
+    /// The session, to send on outside [`CanPort::service`].
+    pub fn link(&mut self) -> &mut Link<TX> {
+        &mut self.device.link
     }
 
-    /// The next session event.
-    pub fn next_event(&mut self) -> Option<DeviceEvent> {
-        self.session.next_event()
-    }
-
-    /// The session, for state queries and stats.
-    pub fn session(&self) -> &CanDevice<RX, TX> {
-        &self.session
-    }
-
-    /// The controller, for example to adjust its filters.
+    /// The controller, to change its filters.
     pub fn can_mut(&mut self) -> &mut C {
         &mut self.can
     }

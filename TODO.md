@@ -1,294 +1,432 @@
 # TODO
 
-Tracks Orion's integration with its first consumers and appliance hardening work. See
-[CHANGELOG.md](CHANGELOG.md) for the user-facing summary of what landed.
+Every planned PR into `next`. `python3 scripts/pr-status.py` shows the live state: a merged PR is one whose `pr/<id>` branch merged. Briefs are in [`docs/prs/`](docs/prs/). The design is [`docs/design.md`](docs/design.md).
 
-## Done
+## A. Foundation
 
-### Integration
+Types, the wire, the check and the tools everyone builds on. A1 to A5 go one at a time, then the group fans out.
 
-- [x] IPC-only node profile: `ORION_NODE_HTTP_ADDR=off`, `ORION_NODE_RUNTIME_WORKER_THREADS`,
-      `ORION_NODE_RUNTIME_MAX_BLOCKING_THREADS` ([docs/node-env.md](docs/node-env.md), "Single-node appliance profile").
-- [x] `transport-http` is an optional (default-on) node feature; `--no-default-features` builds an
-      IPC-only node (~2.5 MB vs ~5.6 MB, 74 vs 166 crates, no axum/hyper/rustls/quinn).
-- [x] Latest-value fd channel: `UnixFdLatestServer` / `UnixFdLatestClient` in `orion-transport-ipc`.
-- [x] Custom resource endpoint schemes: `ResourceEndpoint::Custom` + `CustomEndpointScheme`.
-- [x] Consumer client API: `orion_client::prelude`, `AssignedWorkload`, `BoundResource`,
-      `watch_assigned_workloads`.
-- [x] Memory/backlog diagnostics: `resource_usage` observability section, `orionctl get memory`,
-      Prometheus families.
-- [x] Appliance memory soak (`crates/node/tests/appliance_memory_soak.rs`, nightly in `ci-soak.yml`).
-- [x] Slim `orionctl`: `orion-transport-http` split into `client` / `server` features; `orionctl`
-      features `http`, `yaml`, `toml` (default on). IPC + JSON build is 1.80 MiB / 57 crates vs
-      4.38 MiB / 139 crates default (2.65 MiB with YAML + TOML).
+- [x] [A1](docs/prs/A1.md) Clean slate and skeleton (wave 1; needs nothing)
+- [x] [A2](docs/prs/A2.md) Boundary checks in the gate (wave 2; needs A1)
+- [x] [A3](docs/prs/A3.md) orion-types: names, ids, time (wave 2; needs A1)
+- [x] [A4](docs/prs/A4.md) Wire framing and the kind table (wave 3; needs A3)
+- [x] [A5](docs/prs/A5.md) Session kinds: hello, roles, refusal (wave 4; needs A4)
+- [x] [A6](docs/prs/A6.md) Bodies: records (wave 5; needs A5)
+- [x] [A7](docs/prs/A7.md) Bodies: topics (wave 5; needs A5)
+- [x] [A8](docs/prs/A8.md) Bodies: actions (wave 5; needs A5)
+- [x] [A9](docs/prs/A9.md) Bodies: workloads and executors (wave 5; needs A5)
+- [x] [A10](docs/prs/A10.md) Bodies: files (wave 5; needs A5)
+- [x] [A11](docs/prs/A11.md) Bodies: peers, trust, time (wave 5; needs A5)
+- [x] [A12](docs/prs/A12.md) Recorded bytes and fuzzing (wave 6; needs A6, A7, A8, A9, A10, A11)
+- [x] [A13](docs/prs/A13.md) The one check (wave 3; needs A3)
+- [x] [A14](docs/prs/A14.md) Failure rule helper (wave 3; needs A3)
+- [x] [A15](docs/prs/A15.md) Allocation and cost counters (wave 2; needs A1)
+- [x] [A16](docs/prs/A16.md) File-descriptor passing (wave 2; needs A1)
+- [x] [A17](docs/prs/A17.md) Config and the security switch (wave 3; needs A3)
+- [x] [A18](docs/prs/A18.md) Profile dev's memory (wave 1; needs nothing; board run)
 
-### Efficiency
+## B. Rings
 
-- [x] Event-driven reconcile loop with `ORION_NODE_RECONCILE_BACKSTOP_MS` (default 5000); soak CPU
-      17.8% → 8.9% of a core at equal throughput.
-- [x] Successful reconciles log at debug and only record an event when something changed.
-- [x] Opt-in `alloc-jemalloc` / `alloc-mimalloc` features (measured; glibc + `MALLOC_ARENA_MAX=2` stays
-      the recommendation).
+The shared-memory ring that values and frames travel through. The riskiest code in the rebuild, so it is proven alone first.
 
-### Packaging (owned by Orion)
+- [x] [B1](docs/prs/B1.md) Ring format, writer and reader (wave 3; needs A3, A15)
+- [x] [B2](docs/prs/B2.md) Ring concurrency proof (wave 4; needs B1)
+- [x] [B3](docs/prs/B3.md) Doorbells (wave 4; needs B1, A16)
+- [x] [B4](docs/prs/B4.md) Latest values and expiry (wave 4; needs B1)
+- [x] [B5](docs/prs/B5.md) Lookup by frame time (wave 5; needs B1, B3)
+- [x] [B6](docs/prs/B6.md) Typed and structured values (wave 6; needs A7)
+- [x] [B7](docs/prs/B7.md) Buffer topics: pool and entries (wave 4; needs B1, A16)
+- [x] [B8](docs/prs/B8.md) Hold marks and limits (wave 5; needs B7, B3)
+- [x] [B9](docs/prs/B9.md) Ring costs on the test board (wave 6; needs B3, B5, B8, A15; board run)
 
-- [x] `systemd-notify` node feature: `READY=1` after every listener, `STATUS=`, `STOPPING=1`, and a
-      watchdog tied to reconcile-loop progress; no libsystemd. `orion-node` handles `SIGTERM`.
-- [x] `packaging/`: systemd unit, environment file (appliance profile), sysusers entry, Buildroot
-      users table, preset, and the importable Gaia layer `packaging/gaia/orion-node.toml`
-      ([packaging/README.md](packaging/README.md)). Images import the layer instead of carrying their
-      own orion-node artifact, unit and env file.
-- [x] aarch64 release link verified locally (Fedora aarch64 glibc sysroot, LLVM libunwind standing
-      in for `libgcc_s`): 3.07 MiB stripped appliance build, runs under qemu-user, 64 KiB `PT_LOAD`
-      alignment pinned by `.cargo/config.toml` for 16 KiB page kernels. CI cross-links it and checks
-      the alignment (`appliance-aarch64` job).
+## C. Comm core
 
-### Compatibility and CI
+The always-up program: connections, the broker, hello, discovery, time and links.
 
-- [x] Control-protocol version preamble on IPC and HTTP (`CONTROL_PROTOCOL_VERSION = 2`) with clear
-      mismatch errors and a layout-fingerprint guard test ([docs/protocol-compatibility.md](docs/protocol-compatibility.md)).
-- [x] CI pinned to toolchain 1.94.0; node feature matrix and allocator-feature jobs added.
-- [x] Oversized files split; `scripts/check-file-sizes.sh` is clean.
+- [x] [C1](docs/prs/C1.md) Comm server: sessions and dispatch (wave 5; needs A5, A13, A14, A17)
+- [x] [C2](docs/prs/C2.md) Same-board carrier (wave 6; needs C1, A16)
+- [x] [C3](docs/prs/C3.md) Topic broker (wave 6; needs C1, A7, B3, B4)
+- [x] [C4](docs/prs/C4.md) Publishing on behalf, and demand (wave 7; needs C3)
+- [x] [C5](docs/prs/C5.md) Buffer topics in the broker (wave 7; needs C3, B8)
+- [x] [C6](docs/prs/C6.md) Network carrier: orion+tcp (wave 7; needs C1, C7)
+- [x] [C7](docs/prs/C7.md) Keys, enrollment, operators (wave 6; needs A11, A13)
+- [x] [C8](docs/prs/C8.md) Hello document (wave 7; needs C1, C7)
+- [x] [C9](docs/prs/C9.md) Discovery (wave 8; needs C6, C7)
+- [x] [C10](docs/prs/C10.md) Time sync (wave 7; needs C1, C3)
+- [x] [C11](docs/prs/C11.md) Serial link (wave 6; needs C1)
+- [x] [C12](docs/prs/C12.md) CAN link (wave 7; needs C11)
+- [x] [C13](docs/prs/C13.md) USB link (wave 7; needs C11; board run)
+- [x] [C14](docs/prs/C14.md) Host facts and Orion's own state as topics (wave 7; needs C3)
+- [x] [C15](docs/prs/C15.md) Comm assembly (wave 8; needs C2, C3, C4, C5, C6, C8, C10, C14)
+- [x] [C16](docs/prs/C16.md) Adopting a publisher's own ring and pool (wave 18; needs J2)
+- [x] [C17](docs/prs/C17.md) Withdrawing one topic (wave 18; needs C16)
+- [x] [C18](docs/prs/C18.md) The caller in a claim (wave 18)
+- [x] [C20](docs/prs/C20.md) Adopted topics, as their first consumer found them (wave 18; needs C16)
+- [x] [C21](docs/prs/C21.md) Orion's reader slots in an adopted table (wave 18; needs C16)
+- [x] [C22](docs/prs/C22.md) How long a session may go quiet, settable (wave 18)
+- [x] [C24](docs/prs/C24.md) SSH on one interface (wave 18)
+- [x] [C19](docs/prs/C19.md) What the board is doing, and Orion's protocol in recovery (wave 18)
+- [x] [C25](docs/prs/C25.md) State directories made and tried before the start (wave 18)
+- [x] [C27](docs/prs/C27.md) A shell on the board over the session (wave 18)
+- [x] [C26](docs/prs/C26.md) A USB link outlives the host going away (wave 18)
+- [x] [C23](docs/prs/C23.md) A resource is said again only once its actions are back (wave 18)
+- [x] [C28](docs/prs/C28.md) A cancel says why (wave 18)
+- [x] [C29](docs/prs/C29.md) A subscriber across the network can start from the newest values (wave 18)
+- [x] [D15](docs/prs/D15.md) A push with a known digest, a pushed file checked for change, a stepped push (wave 18)
+- [x] [C33](docs/prs/C33.md) A program hears that a caller's session ended (wave 18)
+- [x] [C34](docs/prs/C34.md) A caller's session and its end follow a run to another node (wave 18; needs C33)
+- [x] [F12a](docs/prs/F12a.md) The client on Windows and macOS (wave 18)
+- [x] [C35](docs/prs/C35.md) One wire revision checked at hello, an additive level, and no silent answers (wave 18)
+- [x] [C35a](docs/prs/C35a.md) Every feature set builds, and the gate checks it (wave 18)
+- [x] [C36](docs/prs/C36.md) After a restart, what was served is restoring, not ready and not missing (wave 18)
+- [x] [C37](docs/prs/C37.md) Why a session ended is said, and a program on the board is not dropped for being quiet (wave 18)
+- [x] [C38](docs/prs/C38.md) A lease held by a program that stopped answering can be taken, and it is told by whom (wave 18)
+- [x] [C39](docs/prs/C39.md) A network way in that cannot open tries again, and can be kept to one interface (wave 18)
+- [x] [C40](docs/prs/C40.md) Every way in that cannot open tries again (wave 18)
+- [x] [C41](docs/prs/C41.md) Where the bytes went since I6, what was cut, and limits held tight (wave 18)
+- [x] [C32a](docs/prs/C32a.md) The security switch is the board's record, and trust follows it (wave 18)
+- [x] [C42](docs/prs/C42.md) Recovery's switch is the board's record too (wave 18)
+- [x] [C43](docs/prs/C43.md) The hello document says the board's security switch (wave 18)
+- [x] [C44](docs/prs/C44.md) A run's end carries the action's own status code (wave 18)
+- [x] [C45](docs/prs/C45.md) Only what the gate passed is pushed (wave 18)
+- [x] [C46](docs/prs/C46.md) A whole board in a consumer's test, real comm core and node logic (wave 18)
+- [x] [C48](docs/prs/C48.md) next on the test board after wave 18 (wave 18; board run)
+- [x] [C47](docs/prs/C47.md) A run's code from a microcontroller and in a web page (wave 18; needs C44)
+- [x] [C49](docs/prs/C49.md) A session dropped for its writes says whether they stalled or failed, and on what (wave 18; needs C48)
+- [x] [C50](docs/prs/C50.md) A program killed with frames unread is a peer closing, not a broken connection (wave 18; needs C49)
+- [x] [C51](docs/prs/C51.md) What the code grew by from I6, measured on the board, and whether it is needed (wave 18; needs C50)
+- [x] [C52](docs/prs/C52.md) The login helper, so the comm core is never root (wave 18; needs C51)
+- [x] [C53](docs/prs/C53.md) Replies bounded by the node's liveness, and a run named by its handle (wave 18; needs C52)
+- [x] [C53b](docs/prs/C53b.md) A reply bound of its own, and every run takes its number (wave 18; needs C53)
 
-### no_std / MCU
+## D. Client
 
-- [x] `orion-core`, `orion-data-plane`, `orion-control-plane`, `orion-auth`, `orion-runtime`,
-      `orion-cluster` build `no_std` + `alloc` (default `std` feature; `#![cfg_attr(not(feature =
-      "std"), no_std)]`, `core::`/`alloc::` paths). The `orion` facade's model features work with
-      `default-features = false`.
-- [x] Only host-only bits are gated behind `std`: Prometheus metrics export (env-driven config) and
-      the filesystem helpers on `SharedMemoryEndpoint`/`UnixEndpoint`. Typed config decoding keeps
-      `serde_path_to_error` field paths without `std`.
-- [x] Workspace deps use `default-features = false` (model crates, serde, serde_json, thiserror,
-      rkyv, ed25519-dalek); std crates opt into `std` explicitly. rkyv raised to 0.8.16 for 32-bit
-      `pointer_width_64` support; wire layout and `CONTROL_PROTOCOL_VERSION` unchanged.
-- [x] Canonical-encoding fixture test (`crates/auth/tests/canonical_encoding.rs`) runs in std and
-      no_std builds and checks byte-identical archives (also covers the field-reorder gap of the
-      layout fingerprint for the messages it encodes).
-- [x] `scripts/check-no-std.sh` + CI `no-std` job (thumbv7em-none-eabihf, riscv32imac-unknown-none-elf;
-      thumbv8m.main-none-eabihf locally).
-- [x] `orion-link` framing layers: CRC-32C frames, COBS streams, CAN / CAN FD segmentation; no
-      allocator, panic-free.
-- [x] `orion-link` `alloc`: postcard link messages with stable kind numbers and a wire fingerprint
-      fixture (`crates/link/tests/link_encoding.rs`); sans-IO `DeviceSession<T, RX, TX>` over
-      `Stream` or `Packet` with fixed buffers (handshake, reliable newest-snapshot publishing,
-      heartbeat, host-loss detection, leases).
-- [x] `orion-link` `std`: sans-IO `HostSession` / `HostBus` (allowlist, acks, lease piggyback,
-      device-loss detection, multi-device CAN demux).
-- [x] Example MCU firmware crate outside the workspace (`examples/mcu-template`): links the device
-      session into a bare-metal staticlib (CI builds it for thumbv6m, thumbv7em, riscv32imc, and
-      riscv32imac; `scripts/mcu-size.sh` reports flash/RAM).
-- [x] `orion-link` minimal device path (`device`): hand-written postcard-compatible codec with
-      borrowed views (byte-identical to the records, checked against the fixture and by property
-      tests), no allocator, no `core::fmt`, no atomics; the template's UART device is about 8 KB
-      flash and 0.9 KB RAM on Cortex-M0+, with a CI size budget.
-- [ ] Go smaller: drop the `memcpy` the CAN reassembler pulls in (1 KB of compiler-builtins on
-      Cortex-M0+), make the status buffer optional for devices that never publish status (`TX`
-      bytes of RAM), and put `DeviceStats` behind a feature (56 bytes of RAM, about 100 bytes of
-      flash).
-- [x] Node gateway (`orion-node` `link-gateway` feature): `ORION_NODE_LINKS` serial and SocketCAN
-      links (termios / `PF_CAN` over `libc` + `AsyncFd`), `HostSession` / `HostBus` driven per link,
-      `ProviderState` applied through the IPC provider path (gateway-owned `node_id`, provider and
-      resource ownership checks), resources unavailable on `DeviceLost` and restored on reconnect,
-      leases refreshed on desired commits, `NodeApp::link_status()` counters, pty and in-memory CAN
-      tests, `link_device_sim` example.
-- [x] `link_status` over the control protocol (control protocol v4): `NodeObservabilitySnapshot::links`
-      (`LinkStatusSnapshot`), `orionctl get links`, `orion_link_*` Prometheus families.
-- [ ] Gateway follow-ups: persist which providers belong to link devices, so a node that crashed
-      (no graceful shutdown) can mark them unavailable at startup instead of waiting for the device;
-      run the `vcan0` test in CI.
-- [ ] Executor role on the link (`ExecutorState` / `Workloads`, kinds reserved) and the volatile
-      `Status` lane.
-- [ ] Real hardware bring-up: run the template and the gateway on real hardware (one Cortex-M and
-      one RISC-V board, a USB-serial port and a SocketCAN adapter) and record round-trip timing at
-      115200 baud and on classic CAN.
+One client with the same calls on any address, plus the C surface and orionctl.
 
-### Control plane (control protocol v4)
+- [x] [D1](docs/prs/D1.md) Client: connect to any address (wave 7; needs A5, C2)
+- [x] [D2](docs/prs/D2.md) Client: topics (wave 8; needs D1, B3, B4, B5, B6, C3)
+- [x] [D3](docs/prs/D3.md) Client: buffer topics (wave 9; needs D2, B8, C5)
+- [x] [D4](docs/prs/D4.md) Client: records (wave 8; needs D1, A6)
+- [x] [D5](docs/prs/D5.md) Client: actions (wave 8; needs D1, A8)
+- [x] [D6](docs/prs/D6.md) Client: files (wave 8; needs D1, A10)
+- [x] [D7](docs/prs/D7.md) Client: executor role (wave 8; needs D1, A9)
+- [x] [D8](docs/prs/D8.md) Client: provider role (wave 9; needs D4, D5)
+- [x] [D9](docs/prs/D9.md) The orion facade (wave 10; needs D2, D3, D4, D5, D6, D7, D8)
+- [x] [D10](docs/prs/D10.md) C surface (wave 11; needs D9)
+- [x] [D11](docs/prs/D11.md) orionctl (wave 11; needs D9)
+- [x] [D13](docs/prs/D13.md) The first connection: enrolling an operator (wave 18)
+- [x] [D14](docs/prs/D14.md) Which key answered, when it is not the one pinned (wave 18)
 
-- [x] Host facts ([docs/host-facts.md](docs/host-facts.md)): injectable `HostFactsSource` (default
-      `LinuxHostFactsSource`; `NodeAppBuilder::with_host_facts_source` / `with_host_facts_overlay`
-      for hardware-abstraction crates); identity facts (incl. board serial/model, machine id) in the
-      observed `NodeRecord::host`, volatile metrics in the status lane under `node/<id>`;
-      `ORION_NODE_HOST_FACTS_REFRESH_MS`, `ORION_NODE_IMAGE_VERSION_FILE`; `orionctl get nodes` /
-      `describe node` host section; `orion_node_host_*` metrics. Snapshot format 4 -> 5 migration.
-- [x] Generic actions ([docs/actions.md](docs/actions.md)): `RunAction` / `QueryActions` /
-      `WatchActions` / `WatchActionRequests` / `ClaimNodeActions` / `ReportActionResult`; in-process
-      node handlers (`NodeAppBuilder::with_action_handler`), out-of-process node action claims,
-      provider/executor/resource handlers over IPC, one-hop forwarding over the signed peer
-      transport, deadlines and a bounded in-memory registry; `orionctl action run`,
-      `orionctl get actions`; well-known names (`reboot`, `restart-unit`, `locate`, `self-test`,
-      `update`) and the `action.<id>.*` status-lane convention.
-- [x] Operator access: `same-user-or-group-or-root`, `ORION_NODE_LOCAL_AUTH_ALLOW`, supplementary
-      groups via `SO_PEERGROUPS`; optional `packaging/gaia/orionctl.toml` layer.
-- [x] Device-agent contract ([docs/device-agent.md](docs/device-agent.md)): claim-scoped
-      `<name>.*` node status keys, `update_action` names, `ActionReporter`, example agent with a
-      fake updater and contract tests.
-- [x] CPU utilisation and temperatures in `HostMetricsSnapshot` / `HostMetricsSample`,
-      `ControlPlaneEventStream::subscribe_status` (consumers can drop their `/proc` polling).
-- [ ] Actions: an `ActionWatch` for peers (today a forwarding node polls the owner); action counters
-      in `resource_usage`; link devices as action handlers (needs a link message kind).
-- [ ] Host facts: replicate selected volatile host metrics to peers (the status lane is node-local).
+## E. Node logic
 
-### Bugs fixed (each with a regression test)
+Records, peer sync, the workload tracker, actions and files.
 
-- [x] `send_unix_fd_frame_async` / `recv_unix_fd_frame_async` busy-spun on idle connections.
-- [x] Background loops busy-spun when their `ReconcileLoopHandle` was dropped.
-- [x] Executor/provider subscriptions dropped all but the first event of a batched frame.
-- [x] Provider subscription desynced when its lease and state streams raced (non-cancel-safe reads).
-- [x] Node IPC stream server desynced when a heartbeat tick interrupted a partial frame.
-- [x] IPC server ignored shutdown while the connection limit was saturated.
-- [x] Persistence failed when a mutation raced the desired-snapshot capture.
-- [x] Lock-order deadlock between peer-sync responses and desired-state commits.
-- [x] Order-dependent rustls provider panic in HTTP tests; peer-sync timing race in `process_http`.
+- [x] [E1](docs/prs/E1.md) Record store (wave 6; needs A6)
+- [x] [E2](docs/prs/E2.md) Persistence (wave 7; needs E1)
+- [x] [E3](docs/prs/E3.md) Node as the comm core's first client (wave 8; needs E2, D1)
+- [x] [E4](docs/prs/E4.md) Workload tracker (wave 7; needs E1, A9)
+- [x] [E5](docs/prs/E5.md) Executors: start, stop, adopt (wave 10; needs E4, D7, I3)
+- [x] [E6](docs/prs/E6.md) Stopping and force remove (wave 11; needs E5)
+- [x] [E7](docs/prs/E7.md) Files before start (wave 11; needs E5, E13)
+- [x] [E8](docs/prs/E8.md) Peer sync (wave 8; needs E1, A11, C6)
+- [x] [E9](docs/prs/E9.md) Placement and leases (wave 9; needs E8, E4)
+- [x] [E10](docs/prs/E10.md) Actions: the open list (wave 9; needs E3, A8, A13)
+- [x] [E11](docs/prs/E11.md) Forwarded actions (wave 10; needs E10, E8)
+- [x] [E12](docs/prs/E12.md) Detached actions (wave 10; needs E10)
+- [x] [E13](docs/prs/E13.md) Files: store and receive (wave 9; needs E3, A10)
+- [x] [E14](docs/prs/E14.md) Files: pull by URL (wave 10; needs E13)
+- [x] [E15](docs/prs/E15.md) Files: straight to the destination (wave 10; needs E13)
+- [x] [E16](docs/prs/E16.md) Resources (wave 10; needs E1, D8)
+- [x] [E17](docs/prs/E17.md) Audit log (wave 9; needs E3)
+- [x] [E18](docs/prs/E18.md) Node assembly (wave 12; needs E5, E6, E7, E9, E11, E12, E14, E15, E16, E17)
+- [x] [E19](docs/prs/E19.md) Peer sync on connections (wave 13; needs E8, E11, E18)
+- [x] [E20](docs/prs/E20.md) Placement on connections (wave 14; needs E9, E19)
+- [x] [E21](docs/prs/E21.md) Forgiving a stale peer (wave 14; needs E19)
+
+## F. Leaving the board
+
+Other boards, browsers and NT4.
+
+- [x] [F1](docs/prs/F1.md) Topics across boards (wave 8; needs C3, C6)
+- [x] [F2](docs/prs/F2.md) Outbound limits and the drop rule (wave 7; needs C3)
+- [x] [F3](docs/prs/F3.md) WebSocket carrier (wave 8; needs C1, F2)
+- [x] [F4](docs/prs/F4.md) TypeScript client (wave 9; needs F3)
+- [x] [F5](docs/prs/F5.md) Browser video example (wave 10; needs F4)
+- [x] [F6](docs/prs/F6.md) NT4 protocol crate (wave 2; needs A1)
+- [x] [F7](docs/prs/F7.md) NT4 gateway (wave 9; needs F6, C3, F3)
+- [x] [F8](docs/prs/F8.md) NT4 gateway: client form (wave 10; needs F7; board run)
+- [x] [F9](docs/prs/F9.md) NT4 on the WebSocket listener (wave 10; needs F7, F3)
+- [x] [F10a](docs/prs/F10a.md) A signed session on a link (wave 18)
+
+## G. Access and recovery
+
+SSH served by Orion, the recovery shell and the recovery build.
+
+- [x] [G1](docs/prs/G1.md) SSH server (wave 7; needs C1, C7)
+- [x] [G2](docs/prs/G2.md) sftp and scp (wave 8; needs G1)
+- [x] [G3](docs/prs/G3.md) Port forwarding (wave 8; needs G1)
+- [x] [G4](docs/prs/G4.md) Pre-auth sandbox (wave 8; needs G1)
+- [x] [G5](docs/prs/G5.md) Recovery shell (wave 8; needs G1)
+- [x] [G6](docs/prs/G6.md) Recovery build (wave 9; needs G5, C15, C13; board run)
+
+## H. Microcontrollers
+
+The device side on the same wire, with its size gate.
+
+- [x] [H1](docs/prs/H1.md) Device core (wave 5; needs A5)
+- [x] [H2](docs/prs/H2.md) Device topics (wave 6; needs H1, A7)
+- [x] [H3](docs/prs/H3.md) Device actions (wave 6; needs H1, A8)
+- [x] [H4](docs/prs/H4.md) Device firmware receive (wave 6; needs H1, A10)
+- [x] [H5](docs/prs/H5.md) Host side of devices (wave 10; needs C11, C3, D8)
+- [x] [H6](docs/prs/H6.md) Firmware send (wave 11; needs H5, H4, E13)
+- [x] [H7](docs/prs/H7.md) MCU template (wave 7; needs H2, H3, H4)
+- [x] [H8](docs/prs/H8.md) STM32G4 and the size gate (wave 11; needs H7, H5; board run)
+
+## I. Finish
+
+One binary, packaging, the graph bridge (dropped), failure drills and the hardware proof.
+
+- [x] [I1](docs/prs/I1.md) One binary (wave 13; needs C15, E18, D11)
+- [x] [I2](docs/prs/I2.md) Graph bridge: dropped, its history in git (wave 10; needs D2, D3)
+- [x] [I3](docs/prs/I3.md) Sample executor (wave 9; needs D7)
+- [x] [I4](docs/prs/I4.md) Packaging (wave 14; needs I1)
+- [x] [I5](docs/prs/I5.md) Failure drills (wave 14; needs I1, I3)
+- [x] [I6](docs/prs/I6.md) Memory and size gates (wave 14; needs I1; board run)
+- [x] [I7](docs/prs/I7.md) End-to-end proof on the test board (wave 15; needs I1, I2, I4, F1, F5, F7, G6; board run)
+- [x] [I8](docs/prs/I8.md) User documentation (wave 14; needs I1)
+- [x] [I9](docs/prs/I9.md) Clean up the plan (wave 16; needs I5, I6, I7, I8)
+- [x] [I10](docs/prs/I10.md) The board files are built with zig 0.15.2 only (wave 18; needs J6)
+- [x] [I11](docs/prs/I11.md) The gate runs its slow steps side by side (wave 19; needs C71)
+- [x] [I12](docs/prs/I12.md) The gate's own steps run beside each other (wave 19; needs I11)
+- [x] [I13](docs/prs/I13.md) Debug builds are incremental, and test browsers leave the GPU alone (wave 19; needs I12)
+- [x] [I14](docs/prs/I14.md) A scoped check for the inner loop, and a prune for the target directory (wave 19; needs I13)
+- [x] [I15](docs/prs/I15.md) A new worktree's target directory starts as a copy of another's (wave 19; needs I14)
+- [x] [I16](docs/prs/I16.md) A test that checks nothing listens on a port holds that port (wave 19; needs I15)
+- [x] [I17](docs/prs/I17.md) CI green again: the sandbox test gets capabilities, and the tests run with nextest (wave 19; needs I16)
+- [x] [I18](docs/prs/I18.md) The longest tests start first, and SHA-256 is optimized in test builds (wave 19; needs I17)
+- [x] [I19](docs/prs/I19.md) A push tried again reads its file again, in the node files test (wave 19; needs I18)
+- [x] [I20](docs/prs/I20.md) CI runs the gate in five parts at once, with caches keyed on the root manifest (wave 19; needs I19)
+- [x] [I21](docs/prs/I21.md) The lanes with time to spare run at a lower priority than the size gate (wave 19; needs I20)
+- [x] [I22](docs/prs/I22.md) A worker proves its change, and the landing gate proves the tree (wave 19; needs I21)
+- [x] [I23](docs/prs/I23.md) A test board's port comes from below the ephemeral range, so it is free when the board starts again (wave 19; needs I22)
+- [x] [I24](docs/prs/I24.md) A size build whose inputs were measured before is not built again (wave 19; needs I23)
+- [x] [I25](docs/prs/I25.md) A crate's integration tests are one binary (wave 19; needs I24)
+- [x] [I26](docs/prs/I26.md) The size key works on a machine that has not fetched the dependencies yet (wave 19; needs I25)
+- [x] [I27](docs/prs/I27.md) Every gate step has a bound, and leaves nothing running (wave 19; needs I26)
+- [x] [I28](docs/prs/I28.md) The size gate's path check reads the build it made, on CI as here (wave 19; needs I27)
+- [x] [I29](docs/prs/I29.md) armv7 and riscv64 size builds run before a release only (wave 19; needs I28)
+- [x] [I30](docs/prs/I30.md) A run node logic stops ends as its program says, or Indeterminate (wave 19; needs I29)
+- [x] [I31](docs/prs/I31.md) A program that stops giving a file ends the fetch at once, saying why (wave 19; needs I30)
+- [x] [I32](docs/prs/I32.md) A fetch says when its program is quiet, and waits, unless told to give up (wave 19; needs I31)
+- [x] [I33](docs/prs/I33.md) The step bounds self-test waits for what it checks, not for the clock (wave 19; needs I32)
+- [x] [I34](docs/prs/I34.md) A program's own pause is never its client's silence (wave 19; needs I33)
+- [x] [I35](docs/prs/I35.md) Every test removes the files it made, passed or panicked (wave 19; needs I34)
+- [x] [I36](docs/prs/I36.md) Each gate step has a TMPDIR of its own, and fails if it leaves anything there (wave 19; needs I35)
+- [x] [I37](docs/prs/I37.md) A pull test waits for the fetch it started last before its directory goes (wave 19; needs I36)
+- [x] [I38](docs/prs/I38.md) The doctests run beside the other tests, not after them (wave 19; needs I37)
+- [x] [I39](docs/prs/I39.md) The no_std crates are checked in groups that build each as it builds alone (wave 19; needs I38)
+- [x] [I40](docs/prs/I40.md) The shared-memory ring crates come from the device library at f8652608 (wave 19; needs I39)
+- [x] [I41](docs/prs/I41.md) The feature comparison reads cargo tree the same with colour on or off (wave 19; needs I40)
+- [x] [I42](docs/prs/I42.md) Each comm core keeps its own window on the log (wave 19; needs I41)
+- [x] [I43](docs/prs/I43.md) A gift whose file cannot be read ends the fetch at once, saying so (wave 19; needs I42)
+- [x] [I46](docs/prs/I46.md) The shared-memory ring crates come from the device library at c8f1b3d2 (wave 19; needs I43)
+- [x] [I47](docs/prs/I47.md) The shared-memory ring crates come from the device library at 5ee2f64a (wave 19; needs I46)
+- [x] [I44](docs/prs/I44.md) The comm core's tests run as each shipped binary builds it (wave 19; needs I47)
+- [x] [I45](docs/prs/I45.md) A build lane item that passed on exactly these inputs is not run again (wave 19; needs I44)
+- [x] [I48](docs/prs/I48.md) The shared-memory ring crates come from the device library at c65d234f (wave 19; needs I45)
+- [x] [I49](docs/prs/I49.md) A selection that matches nothing fails, and the size key holds the size gate's script (wave 19; needs I48)
+- [x] [I51](docs/prs/I51.md) The shared-memory ring crates come from the device library at 0d37cc55 (wave 19; needs I49)
+- [x] [I53](docs/prs/I53.md) What a program said before it closed is handled, though a write to it failed first (wave 19; needs I51)
+- [x] [I54](docs/prs/I54.md) A child killed on purpose for a system call leaves no core dump (wave 19; needs I53)
+- [x] [I50](docs/prs/I50.md) A detached run is kept while its program reconnects, and given back to it (wave 19; needs I54)
+- [x] [I52](docs/prs/I52.md) A fetch whose giver or comm core goes ends within a second, by test (wave 19; needs I50)
+- [x] [I56](docs/prs/I56.md) A provider's or the facade's action may be kept, and a new session of the same program is handed its runs (wave 19; needs I52)
+- [x] [I57](docs/prs/I57.md) A run's deadline and its program's bound are never short on a clock of whole milliseconds (wave 19; needs I56)
+- [x] [I55](docs/prs/I55.md) A gate step that stops using CPU is ended as stalled within a minute, and each step says its CPU seconds (wave 19; needs I57)
+- [x] [I55b](docs/prs/I55b.md) Each gate step is bounded by three times its slowest green CPU seconds, measured here and in CI (wave 19; needs I55)
+- [x] [I58](docs/prs/I58.md) The shared-memory ring crates come from the device library at 7b4fdb25 (wave 19; needs I55b)
+- [x] [I59](docs/prs/I59.md) A hello fact may be up to 1024 bytes, and one that is longer is logged once (wave 19; needs I58)
+- [x] [I60](docs/prs/I60.md) A hello too large for a link is refused, saying its size and the limit (wave 19; needs I59)
+- [x] [I61](docs/prs/I61.md) The sample executor's command takes its shell's children with it (wave 19; needs I60)
+- [x] [I62](docs/prs/I62.md) A hello too large for a CAN bus is refused, saying its size and the limit (wave 19; needs I61)
+- [x] [I63](docs/prs/I63.md) The last ports found free and let go are held until they are listened on (wave 19; needs I62)
+- [x] [I64](docs/prs/I64.md) Tidy: I2 reads as dropped, and the vcan test is said to go untested in the gate (wave 19; needs I63)
+- [x] [I65](docs/prs/I65.md) The PR list reads every brief again, and the gate keeps it so (wave 19; needs I64)
+- [x] [I66](docs/prs/I66.md) The shared-memory ring crates come from the device library at a6251ecf (wave 19; needs I65)
+- [x] [I67](docs/prs/I67.md) The client docs say how long a push waits for the board, and what a long commit needs (wave 19; needs I66)
+- [x] [I68](docs/prs/I68.md) The test board has a receiver that answers a commit late (wave 19; needs I67)
+- [x] [I69](docs/prs/I69.md) A push's window fits in a session's outbox, and the test board can leave an action unanswered (wave 19; needs I68)
+- [x] [I70](docs/prs/I70.md) A full outbox turns a request away as busy instead of dropping node logic, and a push goes back and sends again (wave 19; needs I69)
+- [x] [I71](docs/prs/I71.md) A provider's publish or withdraw that fails gives its description or resource back to try again (wave 19; needs I70)
+- [x] [I73](docs/prs/I73.md) The shared-memory ring crates come from the device library at bbb3c420 (wave 19; needs I71)
+- [x] [I72](docs/prs/I72.md) The network and SSH ways in take a list of interfaces, and follow each when it is made again (wave 19; needs I73)
+- [x] [I74](docs/prs/I74.md) A test of a quiet program lets it go on once the client has said it is quiet (wave 19; needs I72)
+- [x] [I75](docs/prs/I75.md) Node logic can be left deaf to some record gets, for a test of a caller's bound (wave 19; needs I74)
+- [x] [I76](docs/prs/I76.md) The image's roots, fetched, pushed, listed and changed over the Orion session (wave 19; needs I75)
+- [x] [I77](docs/prs/I77.md) The board announced by name on the local network, over mDNS (wave 19; needs I76)
+- [x] [I78](docs/prs/I78.md) Several receivers of files on one session, each handed its own (wave 19; needs I77)
+- [x] [I79](docs/prs/I79.md) Any file's name carried, escaped, and names up to 255 bytes (wave 19; needs I78)
+- [x] [I80](docs/prs/I80.md) A computer gives the board its clock, and the board names whose it took (wave 19; needs I79)
+- [x] [I99](docs/prs/I99.md) A publisher is told of a listener on the network and on another node, and the sandbox test must run under the gate (wave 19; needs I98)
+- [x] [I101](docs/prs/I101.md) The USB link's allocation test counts only the link, its owner going quiet in the window (wave 19; needs I99)
+- [x] [I100](docs/prs/I100.md) The boards a board hears on its network, for a client: gap 6 (wave 19; needs I101)
+- [x] [I102](docs/prs/I102.md) The shared-memory ring crates come from the device library at 214c0ca7 (wave 19; needs I100)
+- [x] [I104](docs/prs/I104.md) A lease is never taken before its holder was quiet long enough (wave 19; needs I102)
+- [x] [I109](docs/prs/I109.md) Nothing known runs again; clippy and the shipped builds beside the tests; the gate's tools in git (wave 19; needs I104)
+- [x] [I110](docs/prs/I110.md) Only what changed is tested; no lane runs in full for being behind (wave 19; needs I109)
+- [x] [I111](docs/prs/I111.md) Build targets in subvolumes of their own; no library compiled to run no tests (wave 19; needs I110)
+- [x] [I112](docs/prs/I112.md) A microcontroller's size builds run beside the others' (wave 19; needs I111)
+- [x] [I113](docs/prs/I113.md) The lanes start with the gate; a self-test of a tool runs when the tool changes (wave 19; needs I112)
+- [x] [I114](docs/prs/I114.md) One nice level for all heavy work (wave 19; needs I113)
+- [x] [I115](docs/prs/I115.md) A script changed runs again only the tests that may read it (wave 19; needs I114)
+- [x] [I116](docs/prs/I116.md) A red command fails its step and its lane, wherever the gate calls it (wave 19; needs I115)
+- [x] [I117](docs/prs/I117.md) A core change's size builds run on CI; heavy work at CPU weight 100 (wave 19; needs I116)
+- [x] [I118](docs/prs/I118.md) The size gate's self-test in seconds; the feature matrix measured (wave 19; needs I117)
+- [x] [I119](docs/prs/I119.md) The lane keys' self-test runs beside the tests (wave 19; needs I118): dropped, taken back by I120
+- [x] [I120](docs/prs/I120.md) I119 taken back: no gain on CI (wave 19; needs I119)
+- [x] [I121](docs/prs/I121.md) Tests and fuzz keyed by what their binaries run (wave 19; needs I120)
+- [x] [I122](docs/prs/I122.md) measure-change.sh measures more than a comment (wave 19; needs I121)
+- [x] [I123](docs/prs/I123.md) The lane keys' self-test within CI's CPU bound (wave 19; needs I122)
+- [x] [I124](docs/prs/I124.md) Each program read once per process, and the video test says where a stream stopped (wave 19; needs I123)
+- [x] [I125](docs/prs/I125.md) Tests reused by their binaries keep their test listing (wave 19; needs I124)
+- [x] [I126](docs/prs/I126.md) A package with no test executable is keyed over none (wave 19; needs I125)
+- [x] [I127](docs/prs/I127.md) measure-change.sh measures a batch of files (wave 19; needs I126)
+- [x] [I128](docs/prs/I128.md) A module by #[path] from a crate is not a read outside the crates (wave 19; needs I127)
+- [x] [I129](docs/prs/I129.md) A test that starts its own binary again is not a read outside the crates (wave 19; needs I128)
+- [x] [I130](docs/prs/I130.md) GATE_LANE_SCHEDULE, to measure how the lanes share the machine (wave 19; needs I129)
+- [x] [I131](docs/prs/I131.md) Cargo's jobserver is not in a lane's key (wave 19; needs I130)
+- [x] [I132](docs/prs/I132.md) A board away keeps its port from the boards that choose one meanwhile (wave 19; needs I131)
+- [x] [I133](docs/prs/I133.md) The feature matrix builds each feature set once (wave 19; needs I132)
+- [x] [I134](docs/prs/I134.md) The tests run on the very binaries their keys were taken from (wave 19; needs I133)
+- [x] [I135](docs/prs/I135.md) Every string of a source is read as the compiler reads it (wave 19; needs I134)
+- [x] [I136](docs/prs/I136.md) The browser tests declare what they read outside the crates (wave 19; needs I135)
+- [x] [I138](docs/prs/I138.md) A program that dies inside a frame is seen gone, and the comm core goes on serving (wave 19; needs I136)
+- [x] [I137](docs/prs/I137.md) The browser tests' key holds the browser behind its launcher (wave 19; needs I136)
+- [x] [I139](docs/prs/I139.md) The gate reads its crates from a Cargo home of the repo's own, offline (wave 19; needs I137)
+- [x] [I140](docs/prs/I140.md) shm-fdpass at 98fbe0c2: a frame cut short is the peer closing, and said (wave 19; needs I139)
+- [x] [I141](docs/prs/I141.md) CI builds with the pinned toolchain only, and the carrier's close is asserted in the log (wave 19; needs I140)
+- [x] [I142](docs/prs/I142.md) the gate's lanes say when they ran, fuzzing has a budget of runs, and a killed copy cleans up (wave 19; needs I141)
+- [x] [I143](docs/prs/I143.md) shipped binaries hold no Cargo home path, and the size key drops it (wave 19; needs I142)
+- [x] [I144](docs/prs/I144.md) the shm crates at 1a89c101 (wave 19; needs I143)
+- [x] [I145](docs/prs/I145.md) the shm crates at f84a02fc (wave 19; needs I144)
+- [x] [I146](docs/prs/I146.md) the shm crates at 4142842c (wave 19; needs I145)
+- [x] [I147](docs/prs/I147.md) the shm crates at cef3018e (wave 19; needs I146)
+- [x] [I103](docs/prs/I103.md) Each network listener says what it is doing; a root set wrong is refused alone; a shell with security off over the network; the `mut` warning (wave 19; needs I104)
+- [x] [I148](docs/prs/I148.md) The gate refuses at once a tree whose deletions are not staged (wave 19; needs I103)
+- [x] [I105a](docs/prs/I105a.md) V6-LINK-LOCAL-WAY-IN: a board is announced and found over link-local IPv6 (wave 19; needs I148)
+- [x] [I149](docs/prs/I149.md) A link-local address's zone never leaves its board (wave 19; needs I105a)
+- [x] [I105b](docs/prs/I105b.md) V6-LINK-LOCAL-WAY-IN: a board is reached over link-local IPv6 (wave 19; needs I149)
+- [x] [I150](docs/prs/I150.md) SIZE-FIX: I105b's size break, cut back, and the size lane run before a push (wave 19; needs I105b)
+- [x] [I95](docs/prs/I95.md) HANDLER-INDEXING: indexing and slicing on what a peer sends, read through (wave 19; needs I105b)
+- [x] [I106](docs/prs/I106.md) Gap 4: history for a remote subscriber, and a cursor to carry on from (wave 19; needs I95)
+- [x] [I151](docs/prs/I151.md) `#[inline(never)]` on the facade's subscribe calls: `orion` 2,816 bytes smaller (wave 19; needs I106)
+- [x] [I107](docs/prs/I107.md) Gap 5: more of the board's vital signs (wave 19; needs I106)
+- [x] [I108](docs/prs/I108.md) The browser tests bounded by usable time, not wall time (wave 19; needs I107)
+- [x] [I152](docs/prs/I152.md) History for a subscriber from C: `orion_subscribe_back`, `orion_flags`, `orion_cursor` (wave 19; needs I106)
+- [x] [I153](docs/prs/I153.md) On the board's socket, history the same as across the network: `count` and the marks (wave 19; needs I152)
+- [x] [I154](docs/prs/I154.md) History for a subscriber from the browser client (wave 19; needs I153)
+- [x] [I155](docs/prs/I155.md) The shm crates at 75c8d529, and one revision of them checked (wave 19; needs I154)
+- [x] [I156](docs/prs/I156.md) One number for "something changed": the board's records revision (wave 19; needs I155)
+- [x] [I158](docs/prs/I158.md) A dropped subscriber ends its subscription (wave 19; needs I156)
+- [x] [I157](docs/prs/I157.md) A subscription to every topic under a prefix (wave 19; needs I158)
+- [x] [I159](docs/prs/I159.md) The browser client counts its subscriptions of a topic; the test board starts a put made before its executor offered (wave 19; needs I157)
+- [x] [I160](docs/prs/I160.md) The test board's workloads are node logic's (wave 19; needs I159)
+- [x] [I161](docs/prs/I161.md) A workload kept but stopped (wave 19; needs I160)
+- [x] [I164](docs/prs/I164.md) The shm crates at 07d6f06b (wave 19; needs I161)
+- [x] [I163](docs/prs/I163.md) Names and services the image declares (wave 19; needs I164)
+- [x] [I165](docs/prs/I165.md) The stub board offers a shell when a test asks (wave 19; needs I163)
+- [x] [I166](docs/prs/I166.md) What a file receiver keeps is its own to bound: "no room" is a rejection in words (wave 19; needs I165)
+- [x] [I162](docs/prs/I162.md) The board's host name, set over a session; the name from its image still answered (wave 19; needs I166)
+- [x] [I167](docs/prs/I167.md) The source revision a build says, stamped by its builder; gate step bounds in fair-share seconds (wave 19; needs I162)
+- [x] [I168](docs/prs/I168.md) A red gate keeps what its lanes said, until the change lands green (wave 19; needs I167)
+- [x] [I169](docs/prs/I169.md) The comm core's lib.rs split along its seams: access, program, links (wave 19; needs I168)
+- [x] [I170](docs/prs/I170.md) The host name asked, and set from C and a browser page (wave 19; needs I169)
+- [x] [I171](docs/prs/I171.md) The shm crates at 87e4f04b; a test page waits with no bound of its own; a step on the disk is not stalled (wave 19; needs I170)
+- [x] [I174](docs/prs/I174.md) The browser tests wait on usable time or a state, never on the clock (wave 19; needs I171)
+- [x] [I173](docs/prs/I173.md) A board too old for a C call is ORION_E_VERSION, whichever the call (wave 19; needs I174)
+- [x] [I98](docs/prs/I98.md) Files in a root work under node logic's unit: it no longer has openat2 refused, and a sandbox that refuses it is named (wave 19; needs I97)
+- [x] [I97](docs/prs/I97.md) A write may say which version it is based on, and is refused if the record was written since (wave 19; needs I96)
+- [x] [I96](docs/prs/I96.md) A note for porting a program from dev to next (wave 19; needs I94)
+- [x] [I94](docs/prs/I94.md) No unwrap in the comm core or node logic, by lint (wave 19; needs I93)
+- [x] [I93](docs/prs/I93.md) orion-recovery's size for a board is checked before a release, not on every change (wave 19; needs I92)
+- [x] [I92](docs/prs/I92.md) A board says how many panics it has contained, and the size questions are written down (wave 19; needs I91)
+- [x] [I91](docs/prs/I91.md) Settings nothing reads are said on the board, a lease that cannot be read is held in words, and a target directory is one worktree's (wave 19; needs I84)
+- [x] [I84](docs/prs/I84.md) The NT4 server's clock is a shared base: its offset is said, and values carry the time of their sample (wave 19; needs I90)
+- [x] [I90](docs/prs/I90.md) The shared-memory ring crates come from the device library at e199fcb9 (wave 19; needs I89)
+- [x] [I89](docs/prs/I89.md) The shared-memory ring crates come from the device library at 16a5c7d1 (wave 19; needs I83)
+- [x] [I83](docs/prs/I83.md) The gateway and the NT4 server are time sources, and the clock is served on the interfaces named (wave 19; needs I82)
+- [x] [I82](docs/prs/I82.md) A clock step moves what is kept on the wall clock, and a far step once synchronized needs a second source (wave 19; needs I87)
+- [x] [I87](docs/prs/I87.md) A file for a receiver that is not there yet waits for it, and is never stored by the node (wave 19; needs I88)
+- [x] [I88](docs/prs/I88.md) The shared-memory ring crates come from the device library at 6c8568d0 (wave 19; needs I86)
+- [x] [I86](docs/prs/I86.md) Directories made as files are, busy told from held, and a way in listening before its interface has an address (wave 19; needs I85)
+- [x] [I85](docs/prs/I85.md) The hello limit test counts only its own log lines (wave 19; needs I81)
+- [x] [I81](docs/prs/I81.md) The board says whether its clock is set, takes the hardware clock as a floor, and tells the kernel only what it knows (wave 19; needs I80)
+
+## J. The stack around Orion
+
+Agreed with the libraries around Orion on 2026-11-11.
+
+- [x] [J1](docs/prs/J1.md) Opaque data: sample times and buffer topics (wave 17)
+- [x] [J2](docs/prs/J2.md) The shared ring crates (wave 18; needs J1; waits on the device library)
+- [x] [J3](docs/prs/J3.md) Name the clock (wave 17; needs J1)
+- [x] [J4](docs/prs/J4.md) Board management is the device library's (wave 17)
+- [x] [J5](docs/prs/J5.md) The gate fails on a stale lockfile (wave 18)
+- [x] [J6](docs/prs/J6.md) Small boards: three targets, BusyBox init, a flasher's recovery (wave 18)
+- [x] [J7](docs/prs/J7.md) The shm-* pins at the revision everyone holds (wave 18)
+- [x] [J8](docs/prs/J8.md) The shm-* pins at the device library's d6b9361d (wave 18)
+- [x] [J8b](docs/prs/J8b.md) The shm-* pins at the device library's bded77a0 (wave 18)
+- [x] [J9](docs/prs/J9.md) The lock revision's words: refusals, the node's key, layout, hello facts, leases (wave 18)
+- [x] [J10](docs/prs/J10.md) The lock revision declared (wave 18)
+- [x] [J11](docs/prs/J11.md) A layout that is not this client's keeps its words (wave 18)
+- [x] [J12](docs/prs/J12.md) The shm-* pins at the device library's e9224a53: jobs that end with nothing, cut-offs by hand, checked reads (wave 19; needs C60)
 
 ## Open
 
-### Needs the device (arm64 board)
-
-- [ ] Run the appliance soak with a release aarch64 build on the board. x86 release builds plateau at
-      3–5 MiB PSS, so the observed ~42 MiB is not reproduced off-device.
-- [ ] Check transparent huge pages on the device (prime suspect for the anonymous-memory gap):
-      `/sys/kernel/mm/transparent_hugepage/enabled`, `getconf PAGESIZE`, and `AnonHugePages` in
-      `/proc/$(pidof orion-node)/smaps_rollup`. If large, set THP to `madvise` in the Gaia image.
-- [ ] Install the packaged service on the board image (16 KiB pages) and confirm `READY=1`, watchdog
-      pings and a watchdog restart (`kill -STOP $(pidof orion-node)`) under the real systemd.
-
-### CI
-
-- [ ] Watch the first GitHub run of the new jobs: node feature matrix, IPC-only tests, allocator
-      features with the aarch64 cross-build, appliance soak, `appliance-aarch64` (cross-link,
-      alignment check, `systemd-analyze verify`).
-- [ ] Build the Gaia layer's docker image (`packaging/gaia/docker/aarch64-cross.Dockerfile`) once in
-      a real Gaia run; it was only validated with `gaia validate` / `gaia plan`, not built.
-- [ ] Timing-sensitive tests (`control_queries_remain_fast_*`,
-      `concurrent_peer_sync_*_remains_responsive`, `audit_log_drops_newest_when_queue_is_full`) can
-      fail on heavily loaded machines; relax or restructure if they flake in CI.
-
-### Release
-
-- [ ] Tag a release so downstreams can pin by tag instead of `rev` (version stays 1.0.0 until first ship).
-
-### Decided model, not yet implemented
-
-Decisions from 2026-10-03, prompted by multi-camera design questions. Orion stays generic;
-none of these are app-specific features.
-
-- [ ] **Durable vs volatile observed state.** Records hold durable facts only (existence,
-      health/availability, workload phase).
-  - [x] Observed-state persistence is coalesced: at most one write per configurable interval
-        (`ORION_NODE_OBSERVED_PERSIST_INTERVAL_MS`), flushed on shutdown and carried by every
-        desired-state commit.
-  - [x] New volatile status lane: latest value per (subject, key), in memory only, never persisted,
-        with a TTL, watchable over client streams and queryable via `orionctl get status`; link
-        devices publish with the `Status` kind. Not replicated to peers yet.
-  - [ ] Bulk and high-rate data (frames, detections) stays out of Orion and uses resource endpoints.
-- [x] **Cross-node binding.** A workload may bind another node's resource. Orion resolves,
-      authorizes and leases it; bytes flow over the resource's own endpoint. Orion's generic data
-      plane (`RemoteBinding`, TCP/QUIC frames) is not on the main path. (Leases with per-holder
-      entries in the HLC-merged desired state, owner-side capacity arbitration, `RemoteBinding`
-      endpoints/availability on `ResourceBinding`, unavailable on owner loss, re-resolved after
-      the grace period. See `docs/placement.md`.)
-  - [ ] Replicate node liveness or relay observed slices so nodes that are not directly peered can
-        judge each other (today placement and binding need direct peering).
-  - [ ] Fencing for failover: a partitioned former assignee keeps running until it hears of the
-        new assignment.
-- [x] **Discovery.** mDNS for discovery only. Trust stays enrollment-based (ed25519 peer keys or a
-      shared enrollment key); discovered peers are never trusted automatically. (Feature
-      `discovery-mdns`: `_orion._tcp` with node id, public key, ports, protocol version and cluster
-      in TXT; `orionctl get discovered-peers`, `orionctl peers enroll <node-id>` with fingerprint
-      confirmation, `orionctl peers remove`; shared-key HMAC + ed25519 handshake over `orion+tcp`;
-      see [docs/discovery.md](docs/discovery.md).)
-  - [ ] Initiate the shared-key handshake over `https://` peers too (served on both transports,
-        initiated over `orion+tcp` only).
-- [x] **Placement.** Node labels plus workload constraints (node selector, co-locate with resource X,
-      any eligible node), with a deterministic leaderless choice, owned by `orion-cluster`
-      (`ClusterCoordinator`: rendezvous hashing over eligible nodes, chosen node writes its own
-      assignment, grace-period hysteresis, explicit assignments authoritative;
-      `ORION_NODE_LABELS`, `ORION_NODE_LIVENESS_TIMEOUT_MS`, `ORION_NODE_PLACEMENT_GRACE_MS`. See
-      `docs/placement.md`.)
-  - [ ] Capacity-aware placement (resource counts, load) instead of hash spreading only.
-- [x] **Timebase.** Nodes publish their clock source and sync state (PTP/chrony, offset estimate) as an
-      observed node fact. Orion does not discipline clocks; producers timestamp in a declared
-      timebase. (`NodeRecord::clock` / `NodeClockFacts` from read-only `adjtimex`, declared with
-      `ORION_NODE_CLOCK_SOURCE` and `ORION_NODE_TIMEBASE`; each node now pushes its own observed
-      node record to its peers at the end of every sync round, see `docs/peer-sync.md`.)
-- [x] **Lighter peer sync.** Peer sync over a transport lighter than full HTTP so IPC-only builds
-      can cluster: the `peer-tcp` feature (`orion+tcp://` peers, `ORION_NODE_PEER_ADDR`) with
-      signed requests and responses; the sync engine is transport-independent
-      (`PeerSyncTransport`). See `docs/peer-sync.md`.
-- [x] **Per-object conflict resolution** for desired state using a hybrid logical clock (HLC):
-      per-object stamps and tombstones, last writer wins, bounded drift, tombstone retention, and
-      migration of older state directories. See `docs/peer-sync.md`.
-  - [ ] Tombstone retention is time-based only; a node offline longer than
-        `ORION_NODE_TOMBSTONE_RETENTION_MS` can resurrect deleted objects. Consider refusing to
-        sync stale nodes (last successful sync older than the retention) until they are reset.
-- [x] **Remove `ResourceOwnershipMode::ExclusiveOwnerPublishesDerived`.** It is enforced exactly
-      like `Exclusive` and only appears in two client examples.
-
-### Decisions (2026-10-05)
-
-- Frame leases stay in the producer (its frame socket and lease codec). Orion carries
-  only discovery and typed endpoint records (`ResourceEndpoint::Custom`); `UnixFdLatest*` stays a
-  generic latest-value fd channel without hold/release, because buffer-pool reuse and back-pressure
-  are producer-specific.
-- Orion owns the generic systemd unit and an importable Gaia fragment (`packaging/`); images import
-  it rather than each packaging `orion-node` separately.
-
-### Update / recovery
-
-Design only so far: [docs/update-recovery.md](docs/update-recovery.md). Orion carries update
-intents and progress; the writer (A/B slots, verification, bootloader) is an external device
-manager, which keeps out-of-band paths that never depend on Orion. Milestones in order:
-
-- [ ] **U0 Prerequisites** (parallel work): generic action mechanism (`ActionRequest` /
-      `ActionResult`); host facts with OS / image version on the observed `NodeRecord`.
-- [ ] **U1 Supervision**: feature `systemd` with `READY=1`, `WATCHDOG=1` from the reconcile loop and
-      `STATUS=`; example unit (watchdog, restart limits, `OnFailure=` safe mode); wedged-loop test.
-- [ ] **U2 Safe mode**: `ORION_NODE_SAFE_MODE`; quarantine undecodable or newer-format state instead
-      of failing startup; no workloads, receive-only sync, health reason, `orion_safe_mode` metric.
-- [ ] **U3 Data model** (scoped against the device-agent contract in
-      [docs/device-agent.md](docs/device-agent.md), "From here to durable update records"): `UpdateIntentRecord` desired section and `UpdateStatusRecord` in the
-      observed slice (protocol bump, batched with other layout changes); `orionctl get updates`;
-      requester authorization (`ORION_NODE_UPDATE_REQUESTERS`); audit records.
-- [ ] **U4 Delivery and resume**: deliver intents as actions keyed by
-      `(intent, version, generation)`, re-delivery with backoff, immediate persistence of phase
-      transitions, status-lane progress keys, drain integration, fake device manager example and
-      kill-at-every-phase tests.
-- [ ] **U5 External rollout controller**: `RolloutRecord` with waves, `max_unavailable`, health
-      gates and monotonic halt; `orionctl rollout`.
-- [ ] **U6 Cross-version rollouts**: frozen rollout beacon readable across one protocol bump; keep
-      the legacy state-dir copy until commit and use it on downgrade; N / N+1 rollout test.
-- [ ] **U7 Leaderless rollouts** in `orion-cluster`: rendezvous wave order, own-intent writes,
-      convergent halt, property tests.
-- [ ] **U8 MCU firmware over the link**: reserve link kinds `0x20`–`0x2F`; `DeviceInfo`, chunked
-      transfer with CRC and resume (`xfer` feature), A/B trial + confirm or bootloader handoff,
-      `link.release` / `link.attach` actions, simulator test, size budget.
-- [ ] **U9 Hardware validation**: real A/B writer with power-cut and watchdog fault injection; an
-      MCU with an A/B bootloader over UART and CAN.
-
-### Remote operator client (next, after protocol v4)
-
-- [x] Embeddable remote operator client (`orion-client` `remote` feature or `orion-remote` crate)
-      for desktop/fleet tools: ed25519 operator identity, enrollment (operator approval or shared
-      key), signed `orion+tcp` requests; list/watch node records and host facts, query/watch status
-      lanes, send `ActionRequest` / watch `ActionResult`, optional mDNS discovery. Nodes treat it as
-      an operator principal (no desired-state replica, no placement/liveness role), with
-      per-identity action authorization. First consumer: a fleet tool.
-      Done: `docs/remote-operator.md`; status queries are forwarded to the owning node.
-- [x] The remote operator client builds on Windows and macOS (`orion-transport-ipc`'s frame code
-      and `ControlTcpClient` are cross-platform, the Unix socket parts `#[cfg(unix)]`; CI checks
-      the Windows and macOS targets and runs the client unit tests on `windows-latest`).
-- [ ] Remote operator follow-ups: push-based watches over `orion+tcp` instead of polling; action
-      policies scoped to targets; optional cluster-wide operator trust (today per node).
-
-### Nice to have
-
-- [ ] Optional blocking client for the fd latest-value channel.
-- [ ] Single multiplexed local IPC socket instead of separate unary and stream sockets.
-- [ ] Default `orionctl` is still 4.38 MiB, almost all reqwest + rustls + hyper client for `--http`.
-      A smaller HTTP/1.1 client (hyper-util client or a hand-rolled one over tokio-rustls) could
-      replace reqwest if the CLI size matters; trimming clap's `color` / `suggestions` would also
-      save a little but changes help/error output.
-- [ ] Field-reorder/same-size type changes are not caught by the protocol layout fingerprint; consider
-      hashing archived fixture bytes as well. (Partly covered: `crates/auth/tests/canonical_encoding.rs`
-      pins the bytes of representative control/auth messages; extend it to the remaining types.)
+- What wakes a graph. Every topic gives a subscriber something it can sleep on, so any answer works.
+- Pinning a graph to a core. A workload's placement has room for a CPU set (A9).
+- [x] **The fleet soaks on a clock the test steps.** All 35 five-board `fleet_*.rs` soaks in
+  `crates/testing/device-tests` now run on the shared `SteppedClock` + `UsableTimer` in
+  `tests/common/clock.rs` (`46581e39..3b25edff`, verified by `stepped_clock.rs` and 56/56
+  `orion-device-tests` passing).
+- **For a release: macOS.** CI's client tests stopped at `orion-tcp`'s
+  `listen::the_way_in_listens_on_one_interface_when_told_and_none_that_is_not_there`, which
+  bound `lo`, Linux's alone. The test now runs on Linux only (2026-12-04, not run on macOS: no
+  runner here). The run stopped at that binary, so the crates after it have not run there yet.
+- **For a release: Windows.** Six `orion-keys` store tests failed with "Access is denied": a
+  save synced its directory by opening it as a file, which Windows refuses. Left out on Windows
+  (2026-12-04, linted for `x86_64-pc-windows-gnu`, not run there: no runner here).
+- **For a release: `orion-local-server` on Windows and macOS.** It is linted there and not
+  tested: add it to the client test list in `.github/workflows/dev.yml` once the two above
+  are green.
+- **Devices on USB ports: Windows and macOS untested on a machine.** `orion-serial-ports`'
+  listing and `orion-link-serial`'s Windows port (`port_windows.rs`, `ThreadedStream`) are
+  linted for both and tested on Linux over pseudo-terminals only (2026-12-05). Not yet read on
+  the bench either: its ESP32 ports were held open by another program, and the STM32 board was
+  not plugged in.
+- **H8: CAN FD on a board.** `examples/stm32g4-device` over CAN FD is untested on a board;
+  it waits for one with a CAN FD transceiver.
+- I172 (the shm pins at the device library's unified toolchain revision) landed as `b1f3f9e2`
+  and is superseded by the pins since, now `79ad3f3c`. I175 is dropped: nothing on `dev` asks
+  for it.
+- [x] [C52b](docs/prs/C52b.md) A root login is all of root again; a connection's child holds nothing (wave 18; needs C52)
+- [x] [I6b](docs/prs/I6b.md) The board limits, tightened to what a board runs (wave 18; needs C52b)
+- [x] [C54](docs/prs/C54.md) A program is told a run is detached, and a deadline's end says so (wave 18; needs C53b)
+- [x] [C55](docs/prs/C55.md) A socket path too long is said, and never tried again (wave 18; needs C54)
+- [x] [C56](docs/prs/C56.md) The microcontroller side hears what a host program hears (wave 18; needs C54)
+- [x] [C57](docs/prs/C57.md) A hello on a link always begins a session (wave 19; needs C54)
+- [x] [C58](docs/prs/C58.md) A USB reader that is let go hands on what it reads (wave 19; needs C57)
+- [x] [C59](docs/prs/C59.md) A client over a link says hello again until it is welcomed (wave 19; needs C57)
+- [x] [C60](docs/prs/C60.md) The stub and the node share the action list (wave 19; needs C53b)
+- [x] [C61](docs/prs/C61.md) The obvious connect keeps trying until it is answered (wave 19; needs C59)
+- [x] [C62](docs/prs/C62.md) Roles started before Orion wait for it, and two flakes fixed by their cause (wave 19; needs C61)
+- [x] [C63](docs/prs/C63.md) A resource's topic may give a late subscriber its newest values (wave 19; needs C29)
+- [x] [D16](docs/prs/D16.md) Files from a board: a program offers a prefix, a client fetches by name (wave 19; needs D15)
+- [x] [D16b](docs/prs/D16b.md) The index convention, a fetch held to its bound, and `orion file offers`/`fetch` (wave 19; needs D16)
+- [x] [C30](docs/prs/C30.md) The comm core's own files, `orion/`, running and in recovery (wave 19; needs D16b)
+- [x] [C31](docs/prs/C31.md) Files the settings name, paths and commands, served while no program offers their prefix (wave 19; needs C30)
+- [x] [C64](docs/prs/C64.md) A buffer pool of another layout is said as one, with both layouts (wave 19; needs the device library's M34 pin)
+- [x] [C65](docs/prs/C65.md) The shell test's flake fixed by its cause: a refusal is matched to its request (wave 19; needs C52)
+- [x] [C32b](docs/prs/C32b.md) Orion's precheck of the security switch, running and in recovery (wave 19; needs C32a)
+- [x] [J13](docs/prs/J13.md) The shm-* pins at the device library's d4942290, its FL1 merge (wave 19; needs J12)
+- [x] [C68](docs/prs/C68.md) An ended detached run is given back every time it is asked for, until it expires (wave 19; needs J13)
+- [x] [C71](docs/prs/C71.md) Two flakes under load fixed by cause: a sealed leftover on a link, a command killed as it exits (wave 19; needs C68)

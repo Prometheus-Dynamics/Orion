@@ -1,0 +1,28 @@
+[package]
+name = "orion-files-pull"
+description = "A node fetches a file itself from a URL, going on where it was if the server allows."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[features]
+default = ["https"]
+# Fetching over TLS. This is the one place in Orion that uses rustls.
+https = ["ureq/rustls-no-provider", "ureq/rustls-webpki-roots", "dep:rustls"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"], optional = true }
+tracing.workspace = true
+ureq = { version = "3", default-features = false }
+
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+
+[lints]
+workspace = true

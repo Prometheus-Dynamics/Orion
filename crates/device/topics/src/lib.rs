@@ -1,0 +1,703 @@
+//! Topics from a microcontroller.
+//!
+//! A firmware describes its topics once, as constants, and [`Topics`] does the rest: it
+//! declares each one when a session starts, says it again if the answer does not come,
+//! and from the answer on lets the firmware publish samples. Whether anyone listens comes
+//! back as a demand, so a device can stop measuring what nobody reads.
+//!
+//! The declarations stay in flash: nothing about a topic is copied into RAM but where it
+//! stands in this session. Samples go out one frame at a time, as the link takes them;
+//! a sample the link has no room for is refused, never queued, so a device always sends
+//! its newest value rather than a backlog.
+//!
+//! Payloads are the same bytes every other publisher writes: a number is 8 bytes little
+//! endian, a bool 1 byte, text and bytes the whole payload. [`Topics::publish_f64`] and its
+//! siblings write the fixed ones.
+//!
+//! ```
+//! use orion_device_core::{DeviceConfig, StreamDevice};
+//! use orion_device_topics::{Field, FieldType, Heard, TopicSpec, Topics};
+//!
+//! static TOPICS: [TopicSpec; 1] = [TopicSpec::latest(
+//!     "imu",
+//!     &[Field::new("yaw", FieldType::Float, "deg"), Field::new("ok", FieldType::Bool, "")],
+//! )];
+//!
+//! let mut device = StreamDevice::<128, 128>::new(DeviceConfig::new("imu-board"));
+//! let mut topics = Topics::new(&TOPICS);
+//! # let bytes: &[u8] = &[];
+//! device.receive(bytes, |link, frame| match topics.handle(frame) {
+//!     Heard::Demand { subscribers, .. } => { /* start or stop measuring */ }
+//!     _ => {}
+//! });
+//! device.link.poll(0);
+//! topics.poll(&mut device.link, 0);
+//! let _ = topics.publish_f64(&mut device.link, 0, 0, 0, 12.5);
+//! ```
+
+#![cfg_attr(not(test), no_std)]
+
+mod batch;
+pub mod calib;
+pub mod calibration;
+mod clock;
+pub mod diag_alert;
+pub mod diag_snapshot;
+pub mod election;
+mod events;
+pub mod exposure_sync;
+pub mod fault;
+pub mod fleet_ctrl;
+pub mod fused_pose;
+mod health;
+mod identity;
+mod latest;
+pub mod mesh;
+pub mod motion;
+mod ota_delta;
+pub mod ota_rollout;
+pub mod ota_staging;
+pub mod pacing;
+mod param;
+pub mod perception;
+pub mod power;
+pub mod preview;
+pub mod relay_mux;
+pub mod robotics;
+pub mod sector_ota;
+mod spec;
+mod stream;
+mod subscriptions;
+pub mod trigger_sync;
+pub mod vision;
+pub mod vision_health;
+pub mod vision_sync;
+mod wire_exports;
+
+pub use batch::{BatchStats, SampleBatch};
+pub use calib::{
+    CalibPubStats, CalibPublisher, CalibReceiver, CalibRxStats, CalibSyncManager, CalibSyncState,
+    CalibSyncStats,
+};
+pub use calibration::{
+    CalibrationPubStats, CalibrationPublisher, CalibrationRxOutcome, CalibrationSubStats,
+    CalibrationSubscriber,
+};
+pub use clock::{ClockConfig, ClockHeard, ClockStats, ClockSync};
+pub use diag_alert::{
+    AlertAckOutcome, AlertAggStats, AlertReporter, AlertReporterStats, FleetAlertAggregator,
+    FleetAlertSummary,
+};
+pub use diag_snapshot::{
+    DiagNodeResponder, DiagQueryOutcome, DiagReplyIngestOutcome, DiagResponderStats,
+    DiagRouterConfig, DiagRouterError, DiagRouterStats, DiagSweepReceipt, DiagSweepSummary,
+    FleetDiagRouter, FleetDiagSnapshotRouter,
+};
+pub use election::{
+    CoordinatorRole, ElectorConfig, ElectorEvent, ElectorStats, FleetCoordinatorElector,
+};
+pub use events::{EventEmitConfig, EventEmitter, EventEmitterStats};
+pub use exposure_sync::{
+    AppliedExposureState, ExposureCycleSummary, ExposurePubStats, ExposureRxOutcome,
+    ExposureSubStats, ExposureSyncPublisher, ExposureSyncSettings, ExposureSyncSubscriber,
+    SensorExposureCaps,
+};
+pub use fault::{FleetFaultSubscriber, McuFaultPubStats, McuFaultPublisher};
+pub use fleet_ctrl::{
+    FleetControlAgent, FleetControlAgentStats, FleetControlMaster, FleetControlMasterStats,
+    TimeSyncClient, TimeSyncClientConfig, TimeSyncClientStats, TimeSyncMaster, TimeSyncMasterStats,
+};
+pub use fused_pose::{
+    ConsensusPose, FleetPoseAggregator, FleetPoseConfig, FleetPoseStats, FusedPosePubStats,
+    FusedPosePublisher,
+};
+pub use health::{HealthReportConfig, HealthReporter, HealthReporterStats};
+pub use identity::{IdentityAnnounceConfig, IdentityAnnouncer, IdentityAnnouncerStats};
+pub use latest::{LatestQueue, LatestStats};
+pub use mesh::{
+    DenseTagPubStats, DenseTagPublisher, DenseTagSubStats, DenseTagSubscriber, MeshBeaconConfig,
+    MeshBeaconPubStats, MeshBeaconPublisher, MeshBeaconSubStats, MeshBeaconSubscriber,
+};
+pub use motion::{
+    EffectiveTwist, ImuPublisher, ImuSubscriber, MotionPubStats, MotionSubStats, SCALE_Q8_FULL,
+    SafetyGatedTwistMux, TwistGateReason, TwistMuxConfig, TwistMuxStats, TwistPublisher,
+    TwistSubscriber,
+};
+pub use orion_device_core::{RETRY_MS, Request, SendError};
+pub use orion_msg_topics::{FieldType, SampleFlags, TopicStatus};
+pub use ota_delta::{DeltaRxError, DeltaRxEvent, DeltaRxStats, OtaDeltaReceiver, delta_reject};
+pub use ota_rollout::{
+    FleetOtaRolloutCoordinator, OtaRolloutSubscriber, RolloutCoordStats, RolloutPhaseEvent,
+    RolloutPlan, RolloutRxOutcome, RolloutSubStats,
+};
+pub use ota_staging::{
+    FleetOtaStagingCoordinator, OtaAckIngestOutcome, OtaChunkIngestOutcome, OtaCoordStats,
+    OtaCoordinatorConfig, OtaManifestIngestOutcome, OtaNodeSnapshot, OtaNodeStager,
+    OtaRolloutState, OtaRolloutSummary, OtaStagerState, OtaStagerStats, OtaStagingCoordError,
+};
+pub use pacing::{
+    FleetPacingCoordinator, PacingAckOutcome, PacingActiveState, PacingCmdOutcome,
+    PacingCoordError, PacingCoordStats, PacingCoordinatorConfig, PacingHardwareCaps,
+    PacingNodeResponder, PacingNodeSnapshot, PacingResponderStats,
+};
+pub use param::{ParamBounds, ParamPolicy, ParamSpec, ParamTable, ParamTableStats};
+pub use perception::{
+    ColorBlobPublisher, ColorBlobSubscriber, DeadReckoningConfig, DeadReckoningIntegrator,
+    DeadReckoningMode, DeadReckoningStats, PerceptionPubStats, PerceptionSubStats,
+    VisualOdometryPublisher, VisualOdometrySubscriber,
+};
+pub use power::{
+    BrownoutConfig, BrownoutGovernor, BrownoutStats, PowerBudgetPublisher, PowerBudgetSubscriber,
+    PowerPubStats, PowerPublisher, PowerSubStats, PowerSubscriber,
+};
+pub use preview::{PreviewPubStats, PreviewPublisher, PreviewSubscriber};
+pub use relay_mux::{
+    FleetRelayMux, RelayAckOutcome, RelayMuxConfig, RelayMuxStats, RelaySinkEndpoint,
+    RelaySinkEndpointStats, RelaySinkSnapshot, RelaySinkState,
+};
+pub use robotics::{
+    FieldPosePublisher, FieldPoseSubscriber, ObstacleRadarPublisher, ObstacleRadarSubscriber,
+    RoboticsPubStats, RoboticsSubStats, SafetyConfig, SafetyReason, SafetyState,
+    SafetyStopWatchdog, SafetyWatchdogStats, safety_fault,
+};
+pub use sector_ota::{
+    SectorOtaPubStats, SectorOtaPublisher, SectorOtaSubStats, SectorOtaSubscriber,
+};
+pub use spec::{Field, TopicSpec};
+pub use stream::{FrameStreamRx, FrameStreamTx, FrameStreamTxStats};
+pub use subscriptions::{
+    Sample, SubscribeSpec, SubscriptionHeard, SubscriptionState, Subscriptions,
+};
+pub use trigger_sync::{
+    FleetTriggerScheduler, TriggerCaptureEvent, TriggerCycleSummary, TriggerRxOutcome,
+    TriggerSchedStats, TriggerScheduleConfig, TriggerSubStats, TriggerSyncSubscriber,
+};
+pub use vision::{
+    FusedSnapshot, FusionConfig, FusionReject, FusionStats, MultiCamFusionBuffer, StoredCamFrame,
+    VisionPubStats, VisionPublisher, VisionSubStats, VisionSubscriber,
+};
+pub use vision_health::{
+    FleetVisionHealthAggregator, TrackedVisionHealthNode, VH_CAUSE_BUS_MISMATCH, VH_CAUSE_CRC_ERR,
+    VH_CAUSE_LOOP_BREACH, VH_CAUSE_LOOP_WARN, VH_CAUSE_THERMAL_FAULT, VH_CAUSE_THERMAL_WARN,
+    VH_CAUSE_VSYNC_SLIP, VisionHealthAggStats, VisionHealthClass, VisionHealthIngestOutcome,
+    VisionHealthPolicy, VisionHealthReporter, VisionHealthReporterStats, VisionHealthSample,
+};
+pub use vision_sync::{
+    FleetVisionSummary, FleetVisionSync, FleetVisionTracker, TrackedVisionNode,
+    VisionSyncAckOutcome, VisionSyncClientStats, VisionTelemetry, VisionTrackerStats,
+};
+pub use wire_exports::*;
+
+use orion_device_core::codec::{Reader, Writer};
+use orion_device_core::{Link, Requests};
+use orion_wire::{FrameView, kind};
+
+/// Room for a payload's length: three varint bytes cover any frame a device sends.
+const LEN_ROOM: usize = 3;
+
+/// Where one topic stands in this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopicState {
+    /// Not declared in this session, or declared with no answer yet.
+    Declaring(Request),
+    /// The host took it: samples may be published.
+    Open {
+        /// The host's number for it, which samples carry.
+        handle: u32,
+        /// How many listen.
+        subscribers: u32,
+    },
+    /// The host said no, with an error code. It is not asked again in this session.
+    Refused {
+        /// The error's code.
+        code: u16,
+    },
+}
+
+/// What a frame from the host meant to the topics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard<'a> {
+    /// Not about a topic of this device: for another layer.
+    Other,
+    /// About one, and nothing for the firmware to do.
+    Quiet,
+    /// The host took topic `topic`: it can be published from now.
+    Open {
+        /// Its index in the declarations.
+        topic: usize,
+    },
+    /// The host refused topic `topic`.
+    Refused {
+        /// Its index in the declarations.
+        topic: usize,
+        /// The error's code.
+        code: u16,
+    },
+    /// How many listen to topic `topic` changed, or one asked for something.
+    Demand {
+        /// Its index in the declarations.
+        topic: usize,
+        /// How many listen now.
+        subscribers: u32,
+        /// A subscriber's request, unread by Orion. Empty when unchanged.
+        request: &'a [u8],
+    },
+}
+
+/// Why a sample was not published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishError {
+    /// There is no topic with that index.
+    NoSuchTopic,
+    /// The host has not taken the topic in this session.
+    NotOpen,
+    /// The link did not take the frame.
+    Link(SendError),
+}
+
+/// The topics of a device, `N` of them.
+#[derive(Debug)]
+pub struct Topics<const N: usize> {
+    specs: &'static [TopicSpec],
+    declared: Requests<N>,
+    /// For each open topic: its handle and how many listen.
+    open: [Option<(u32, u32)>; N],
+}
+
+impl<const N: usize> Topics<N> {
+    /// Topics that are not declared yet.
+    #[must_use]
+    pub const fn new(specs: &'static [TopicSpec; N]) -> Self {
+        Self::from_slice(specs)
+    }
+
+    /// Topics from a table filled in at run time, as a C API does: up to `N` of them, and
+    /// any after the `N`th are left out.
+    #[must_use]
+    pub const fn from_slice(specs: &'static [TopicSpec]) -> Self {
+        Self {
+            specs,
+            declared: Requests::new(),
+            open: [None; N],
+        }
+    }
+
+    /// Where topic `topic` stands.
+    #[must_use]
+    pub fn state(&self, topic: usize) -> Option<TopicState> {
+        let request = self.declared.get(topic)?;
+        Some(match (request, self.open.get(topic).copied().flatten()) {
+            (Request::Answered, Some((handle, subscribers))) => TopicState::Open {
+                handle,
+                subscribers,
+            },
+            (Request::Refused { code }, _) => TopicState::Refused { code },
+            (request, _) => TopicState::Declaring(request),
+        })
+    }
+
+    /// Declares what is not declared in this session, and again what was not answered in
+    /// [`RETRY_MS`], one frame a call while the link has room. A new session starts every
+    /// topic over. Call it after [`Link::poll`], with the same counter.
+    pub fn poll<const TX: usize>(&mut self, link: &mut Link<TX>, now_ms: u32) {
+        let specs = self.specs;
+        let new_session = self
+            .declared
+            .poll(link, now_ms, kind::TOPIC_DECLARE, |topic, out| {
+                specs.get(topic)?.write_declare(out)
+            });
+        if new_session {
+            self.open = [None; N];
+        }
+    }
+
+    /// Reads a frame the session did not take: the answer to a declaration, a refusal of
+    /// one, or a demand.
+    pub fn handle<'a>(&mut self, frame: &FrameView<'a>) -> Heard<'a> {
+        let mut r = Reader::new(frame.payload());
+        match frame.kind() {
+            kind::TOPIC_OPENED => {
+                let (Some(seq), Some(handle)) = (r.u16(), r.u32()) else {
+                    return Heard::Other;
+                };
+                let Some(topic) = self.declared.answer(seq) else {
+                    return Heard::Other;
+                };
+                if let Some(open) = self.open.get_mut(topic) {
+                    *open = Some((handle, 0));
+                }
+                Heard::Open { topic }
+            }
+            kind::REFUSAL => {
+                let (Some(seq), Some(code)) = (r.u16(), r.u16()) else {
+                    return Heard::Other;
+                };
+                match self.declared.refuse(seq, code) {
+                    Some(topic) => Heard::Refused { topic, code },
+                    None => Heard::Other,
+                }
+            }
+            kind::TOPIC_DEMAND => {
+                let (Some(handle), Some(count)) = (r.u32(), r.u32()) else {
+                    return Heard::Other;
+                };
+                let request = r.bytes().unwrap_or_default();
+                for (topic, open) in self.open.iter_mut().enumerate() {
+                    if let Some((open, subscribers)) = open
+                        && *open == handle
+                    {
+                        *subscribers = count;
+                        return Heard::Demand {
+                            topic,
+                            subscribers: count,
+                            request,
+                        };
+                    }
+                }
+                Heard::Quiet
+            }
+            _ => Heard::Other,
+        }
+    }
+
+    /// Whether topic `topic` has been accepted by the host in this session.
+    #[must_use]
+    pub fn is_open(&self, topic: usize) -> bool {
+        matches!(self.open.get(topic), Some(Some(_)))
+    }
+
+    /// How many listen to topic `topic`. Zero before the host takes it.
+    #[must_use]
+    pub fn subscribers(&self, topic: usize) -> u32 {
+        self.open
+            .get(topic)
+            .copied()
+            .flatten()
+            .map_or(0, |(_, subscribers)| subscribers)
+    }
+
+    /// Publishes one sample of field `field` of topic `topic`, at `time_ns` on the host's
+    /// clock, whose payload `write` writes.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_with<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        flags: SampleFlags,
+        write: impl FnOnce(&mut Writer<'_>),
+    ) -> Result<u16, PublishError> {
+        let handle = match self.open.get(topic) {
+            None => return Err(PublishError::NoSuchTopic),
+            Some(Some((handle, _))) => *handle,
+            Some(None) => return Err(PublishError::NotOpen),
+        };
+        link.send_with(kind::TOPIC_SAMPLE, |out| {
+            let head = Writer::new(out)
+                .varint(u64::from(handle))
+                .varint(u64::from(field))
+                .varint(time_ns)
+                .u8(flags.0)
+                .finish()?;
+            // The payload's length goes before it and is known only once it is written, so
+            // the payload is written after room for the longest length a frame can have
+            // and moved down to meet it.
+            let at = head + LEN_ROOM;
+            let len = {
+                let mut w = Writer::new(out.get_mut(at..)?);
+                write(&mut w);
+                w.finish()?
+            };
+            let len_len = Writer::new(out.get_mut(head..at)?)
+                .varint(len as u64)
+                .finish()?;
+            let start = head + len_len;
+            if start != at {
+                out.copy_within(at..at + len, start);
+            }
+            Some(start + len)
+        })
+        .map_err(PublishError::Link)
+    }
+
+    /// Publishes a sample of known byte length `len`, letting `write` fill the exact `len`-byte
+    /// payload slice straight inside the link's send buffer with no scratch buffer and no
+    /// second copy.
+    ///
+    /// Return `Some(())` once the payload has been written, or `None` to abort without sending.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_bytes_with<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<()>,
+    ) -> Result<u16, PublishError> {
+        self.publish_bytes_flagged_with(
+            link,
+            topic,
+            field,
+            (time_ns, SampleFlags::NONE),
+            len,
+            write,
+        )
+    }
+
+    /// As [`Topics::publish_bytes_with`], with [`SampleFlags`].
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_bytes_flagged_with<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        (time_ns, flags): (u64, SampleFlags),
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<()>,
+    ) -> Result<u16, PublishError> {
+        let handle = match self.open.get(topic) {
+            None => return Err(PublishError::NoSuchTopic),
+            Some(Some((handle, _))) => *handle,
+            Some(None) => return Err(PublishError::NotOpen),
+        };
+        link.send_with(kind::TOPIC_SAMPLE, |out| {
+            let head = Writer::new(out)
+                .varint(u64::from(handle))
+                .varint(u64::from(field))
+                .varint(time_ns)
+                .u8(flags.0)
+                .varint(len as u64)
+                .finish()?;
+            let end = head.checked_add(len)?;
+            let payload = out.get_mut(head..end)?;
+            write(payload)?;
+            Some(end)
+        })
+        .map_err(PublishError::Link)
+    }
+
+    /// Publishes a sample of known total payload length `total_len` whose bytes come from the
+    /// iterator `slices`, copied straight into the link's send buffer in one pass with no
+    /// scratch buffer and no intermediate copy.
+    ///
+    /// Fails with [`SendError::TooLarge`] without sending anything if `total_len` exceeds the
+    /// link's frame capacity or if the bytes yielded by `slices` do not total exactly
+    /// `total_len`.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_iter_len<'a, const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        (time_ns, flags): (u64, SampleFlags),
+        total_len: usize,
+        slices: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<u16, PublishError> {
+        self.publish_bytes_flagged_with(link, topic, field, (time_ns, flags), total_len, |dst| {
+            let mut at = 0_usize;
+            for part in slices {
+                let end = at.checked_add(part.len())?;
+                // Same length by construction; zip avoids slice_len_mismatch panic formatting.
+                for (to, from) in dst.get_mut(at..end)?.iter_mut().zip(part) {
+                    *to = *from;
+                }
+                at = end;
+            }
+            (at == total_len).then_some(())
+        })
+    }
+
+    /// Publishes a sample whose payload is `header` followed by the byte slices yielded by
+    /// `slices`, copied straight into the link's send buffer with no scratch buffer and no
+    /// intermediate copy.
+    ///
+    /// Ideal for non-contiguous or strided data slices yielded by an iterator without
+    /// materializing a contiguous staging buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_slices<'a, const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        header: &[u8],
+        slices: impl IntoIterator<Item = &'a [u8]> + Clone,
+    ) -> Result<u16, PublishError> {
+        self.publish_slices_flagged(
+            link,
+            topic,
+            field,
+            (time_ns, SampleFlags::NONE),
+            header,
+            slices,
+        )
+    }
+
+    /// As [`Topics::publish_slices`], with [`SampleFlags`].
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_slices_flagged<'a, const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        (time_ns, flags): (u64, SampleFlags),
+        header: &[u8],
+        slices: impl IntoIterator<Item = &'a [u8]> + Clone,
+    ) -> Result<u16, PublishError> {
+        let mut total = header.len();
+        for part in slices.clone() {
+            total = total
+                .checked_add(part.len())
+                .ok_or(PublishError::Link(SendError::TooLarge))?;
+        }
+        self.publish_bytes_flagged_with(link, topic, field, (time_ns, flags), total, |dst| {
+            let mut at = header.len();
+            for (to, from) in dst.get_mut(..at)?.iter_mut().zip(header) {
+                *to = *from;
+            }
+            for part in slices {
+                let end = at.checked_add(part.len())?;
+                for (to, from) in dst.get_mut(at..end)?.iter_mut().zip(part) {
+                    *to = *from;
+                }
+                at = end;
+            }
+            (at == total).then_some(())
+        })
+    }
+
+    /// Publishes a sample whose payload is the concatenation of `parts`, copied directly into
+    /// the link's send buffer in one pass with no scratch buffer and no bounce copy.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_parts<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        parts: &[&[u8]],
+    ) -> Result<u16, PublishError> {
+        self.publish_parts_flagged(link, topic, field, time_ns, SampleFlags::NONE, parts)
+    }
+
+    /// As [`Topics::publish_parts`], with [`SampleFlags`].
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_parts_flagged<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        flags: SampleFlags,
+        parts: &[&[u8]],
+    ) -> Result<u16, PublishError> {
+        let mut total = 0_usize;
+        for part in parts {
+            total = total
+                .checked_add(part.len())
+                .ok_or(PublishError::Link(SendError::TooLarge))?;
+        }
+        self.publish_bytes_flagged_with(link, topic, field, (time_ns, flags), total, |dst| {
+            let mut at = 0;
+            for part in parts {
+                let end = at + part.len();
+                // Same length by construction; zip avoids slice_len_mismatch panic formatting.
+                for (to, from) in dst.get_mut(at..end)?.iter_mut().zip(*part) {
+                    *to = *from;
+                }
+                at = end;
+            }
+            Some(())
+        })
+    }
+
+    /// Publishes `payload` as it is, copied directly into the link's send buffer in one pass.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        payload: &[u8],
+    ) -> Result<u16, PublishError> {
+        self.publish_parts(link, topic, field, time_ns, &[payload])
+    }
+
+    /// Publishes a `Float` field.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_f64<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        value: f64,
+    ) -> Result<u16, PublishError> {
+        self.publish(link, topic, field, time_ns, &value.to_le_bytes())
+    }
+
+    /// Publishes an `Int` field.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_i64<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        value: i64,
+    ) -> Result<u16, PublishError> {
+        self.publish(link, topic, field, time_ns, &value.to_le_bytes())
+    }
+
+    /// Publishes a `Bool` field.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError`]. Nothing was sent.
+    pub fn publish_bool<const TX: usize>(
+        &mut self,
+        link: &mut Link<TX>,
+        topic: usize,
+        field: u16,
+        time_ns: u64,
+        value: bool,
+    ) -> Result<u16, PublishError> {
+        self.publish(link, topic, field, time_ns, &[u8::from(value)])
+    }
+}

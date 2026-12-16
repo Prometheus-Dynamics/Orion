@@ -1,0 +1,12 @@
+[package]
+name = "orion-usable"
+description = "A test's time bound counted in time it could use: wall time less the time its threads waited, ready to run."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true

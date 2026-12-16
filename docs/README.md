@@ -1,31 +1,39 @@
 # Documentation
 
-This directory holds repository-level documentation for the Orion workspace.
+## Using Orion
 
-## Guides
+- [getting-started.md](getting-started.md): build `orion`, run it, and talk to it from the
+  command line and from a program.
+- [client.md](client.md): the client, `orion`, and every role a program can have: topics,
+  frames, records, actions, files, executors, providers, workloads; from a web page, from C,
+  and the command line.
+- [from-dev.md](from-dev.md): porting a program built against the `dev` branch: what became
+  of each thing it used, and what `next` has nothing for yet.
+- [settings.md](settings.md): every setting of both services.
+- [testing.md](testing.md): testing a program against a whole board in the test's own
+  process, `orion-test-board`.
+- [operating.md](operating.md): running a board: systemd, getting in, what to watch, what
+  happens when something dies.
+- [`../packaging/README.md`](../packaging/README.md): the systemd units and where each file
+  installs.
 
-- [development.md](development.md): repository layout, validation commands, and CI expectations
-- [architecture-crate-map.md](architecture-crate-map.md): explains how the workspace crates fit together
-- [testing.md](testing.md): default, Docker, perf, and soak validation surfaces
-- [node-env.md](node-env.md): runtime environment contract, including running under systemd
-- [../packaging/README.md](../packaging/README.md): systemd unit, environment file, and Gaia layer for running `orion-node` on Linux images
-- [release-validation.md](release-validation.md): default and release-time validation expectations
-- [observability.md](observability.md): health, readiness, observability, and audit surfaces
-- [logging.md](logging.md): structured tracing behavior and operator guidance
-- [public-api.md](public-api.md): preferred constructors and compatibility shims
-- [protocol-compatibility.md](protocol-compatibility.md): control-protocol wire version, IPC preamble / HTTP header handshake, and how to bump it
-- [placement.md](placement.md): node labels, leaderless workload placement, and cross-node binding (leases)
-- [host-facts.md](host-facts.md): host identity facts and volatile host metrics, the replaceable host-facts source
-- [actions.md](actions.md): generic actions on nodes, providers, resources, and executors (routing, authorization, handlers)
-- [device-agent.md](device-agent.md): the device-agent contract: claiming node actions (`update`, `reboot`, `locate`) over local IPC, progress, `update.*` status keys that survive reboots, result semantics, disconnects
-- [remote-operator.md](remote-operator.md): the embeddable remote operator client (`orion-client` feature `remote`), operator enrollment, per-operator authorization, threat model
-- [update-recovery.md](update-recovery.md): design (not implemented) for software update intents, progress, staged rollouts, rollback, and recovery paths that never depend on Orion
-- [link-protocol.md](link-protocol.md): MCU link protocol (UART/CAN framing, link messages, device bring-up) for no_std devices
+## How it works
 
-## Where To Start
+- [comm.md](comm.md): the comm core, every way into the board: the server, the topic broker,
+  the carriers, SSH, recovery, links and devices.
+- [node.md](node.md): node logic: records, workloads, actions, files and resources.
+- [wire.md](wire.md): the one wire every carrier speaks.
+- [ring.md](ring.md): the topic ring in shared memory.
+- [lock.md](lock.md): the lock revision: what changed since the last one everyone held, the
+  levels, and the known limits. Every change since is listed there, the newest last.
+- [flakes.md](flakes.md): each test that failed for a reason other than the change under it,
+  with its cause and its fix.
 
-- Using Orion: start with the root [README.md](../README.md) and [`crates/orion/README.md`](../crates/orion/README.md)
-- Operating a node: read [`crates/node/README.md`](../crates/node/README.md), [node-env.md](node-env.md), [observability.md](observability.md), and [`packaging/README.md`](../packaging/README.md) for systemd-managed devices
-- Client and control surfaces: read [`crates/client/README.md`](../crates/client/README.md), [`crates/orionctl/README.md`](../crates/orionctl/README.md), and [`crates/control-plane/README.md`](../crates/control-plane/README.md)
-- Transport layers: read [`architecture-crate-map.md`](architecture-crate-map.md) and the `crates/transport-*` crate READMEs
-- Running validation: read [testing.md](testing.md) and [`../testing/README.md`](../testing/README.md)
+## Why it is this way
+
+- [design.md](design.md): the design, and [architecture.html](architecture.html), the same
+  with drawings. Its "Microcontrollers" section has the fleet of boards; "Two programs, five
+  forms" has Windows, macOS and the local server a desktop app runs.
+- [prs/](prs/): what each PR built, what proved it, and where it differs from its brief.
+- [release.md](release.md): what a release passes beyond the gate.
+- [measured.md](measured.md): figures worth quoting, each with how it was measured.

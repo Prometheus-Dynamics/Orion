@@ -1,0 +1,20 @@
+[package]
+name = "orion-backfill"
+description = "What of a ring's history a subscriber is sent and how it is marked: one rule, on the board and across the network."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+# Its tests are the history tests of orion-outbound and orion, which run it both ways.
+test = false
+
+[dependencies]
+orion-msg-topics = { path = "../msg-topics" }
+shm-ring = { workspace = true }
+
+[lints]
+workspace = true

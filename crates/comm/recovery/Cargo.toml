@@ -1,0 +1,30 @@
+[package]
+name = "orion-recovery"
+description = "The way in that is left when the board is broken: a shell with a full disk, a broken config or a broken state directory."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Sessions started by the login helper, when the comm core is not root.
+login-helper = ["orion-ssh/login-helper"]
+
+[dependencies]
+orion-check = { path = "../../core/check" }
+orion-keys = { path = "../keys" }
+orion-ssh = { path = "../ssh", features = ["forward"] }
+orion-types = { path = "../../core/types" }
+russh = { version = "=0.66.1", default-features = false, features = ["ring"] }
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "net", "sync"] }
+
+[lints]
+workspace = true

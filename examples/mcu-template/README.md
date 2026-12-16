@@ -1,142 +1,164 @@
 # Orion MCU template
 
-A starting point for connecting **any** microcontroller to an `orion-node` over UART, RS-485,
-USB-CDC, classic CAN, or CAN FD, using the [link protocol](../../docs/link-protocol.md) from
-[`orion-link`](../../crates/link). Nothing here names a chip, HAL, RTOS, or async runtime: the
-device session is sans-IO, so a port only moves bytes and reads a millisecond counter.
+A starting point for a microcontroller on Orion's wire, over a UART, RS-485, USB serial,
+classic CAN or CAN FD. Nothing here names a chip, a HAL, an RTOS or an async runtime: the
+session moves bytes and reads a millisecond counter, and a port supplies both.
 
-The default build uses the **minimal device path**: no allocator, no heap, no serde. The session
-has fixed buffers, and the provider snapshot is described with borrowed `orion_link::wire` views
-that encode to exactly the bytes of the full Orion records. It fits Cortex-M0+ class parts with
-16 KiB of flash and 4 KiB of RAM (about 8 KB of flash and 0.9 KB of static RAM with 128-byte
-buffers; see `crates/link/README.md` for the per-target table).
+The device is a program like any other on the board it connects to. It says hello with the
+`device` role, declares topics, registers actions and asks for its firmware, and on the board it
+is a resource: any client finds it, reads its topics and runs its actions (`docs/comm.md`,
+"Devices as resources"). The layers are the crates in `crates/device`; this crate wires them to
+hardware, and gives C firmware an API.
 
-This crate is standalone (not a workspace member) so you can copy the directory into your firmware
+This crate is not a member of the Orion workspace: copy the directory into the firmware's
 repository and edit it.
 
-| File | What it shows |
+| File | What it is |
 | --- | --- |
-| `src/uart.rs` | `UartPort<U>`: a `StreamDevice` wired to any `embedded_io::{Read, ReadReady, Write}` byte stream. |
-| `src/can.rs` | `CanPort<C>`: a `CanDevice` wired to any `embedded_can::nb::Can` controller. |
-| `src/ffi.rs` | C entry points (`orion_init`, `orion_rx`/`orion_tx` or `orion_can_rx`/`orion_can_tx`, `orion_poll`, `orion_publish`, `orion_lease_count`) for C firmware, over one zero-initialized static. |
-| `src/lib.rs` | Buffer sizes, `provider_view` / `resource_view` helpers (and `provider_record` / `resource_record` with `alloc`), and the `#[panic_handler]` / `#[global_allocator]` used only by the standalone staticlib. |
-| `src/heap.rs` | `FreeListHeap<N>` (feature `heap`): a tiny first-fit `GlobalAlloc` for the `alloc` variant. Replaceable. |
-| `tests/` | Host tests: both ports and the C API against the real `orion-link` host session and CAN bus. |
+| `src/uart.rs` | `UartPort<U>`: a device on any `embedded-io` byte stream. |
+| `src/can.rs` | `CanPort<C>`: a device on any `embedded-can` controller. |
+| `src/lib.rs` | `RX` and `TX`, the buffer sizes, and the `App` trait a Rust firmware's layers implement. |
+| `src/ffi.rs` | The C API, over one static: no allocator. Declared in `include/orion_mcu.h`. |
+| `tests/` | The ports and the C API against a host played by the test, the header against the library, firmware into slots over C flash hooks. |
 
 ## Features
 
-| Feature | Effect |
+| Feature | What it does |
 | --- | --- |
-| `standalone` *(default)* | `#[panic_handler]` on bare-metal targets (a staticlib needs one). |
-| `ffi-uart` *(default)* / `ffi-can` | C entry points over a byte stream / over CAN. |
-| `alloc` | The full-record variant: the ports also accept `ProviderRecord` / `ResourceRecord` / `StatusEntry`, the C API publishes records, `provider_record` / `resource_record` exist. Needs a global allocator. |
-| `heap` / `global-heap` | The example heap / install an 8 KiB one (implies `alloc`). Uses compare-and-swap, so not for Cortex-M0/M0+ or RV32 without `A`. |
+| `standalone` *(default)* | A `#[panic_handler]` on bare-metal targets, which a static library needs. |
+| `ffi-uart` *(default)* | The C API over a byte stream. |
+| `ffi-can` | The C API over CAN instead. |
+| `ffi-slots` | The C API also takes new firmware into two slots, over flash hooks the port defines, and gives the bootloader `orion_boot`. |
 
-## Port Orion to a new MCU in 6 steps
+## Rust firmware
 
-1. **Pick the transport.** A UART-like byte stream (UART, RS-485 with one device per link,
-   USB-CDC) uses `UartPort`; a CAN controller uses `CanPort` with `Packet::CLASSIC`, `Packet::FD`,
-   or a custom `SegmentMtu`.
+Put the layers in something that implements `App`, and call `service` from the main loop:
 
-2. **Provide the byte or frame driver.** If your HAL implements `embedded-io` 0.7
-   (`Read + ReadReady + Write`) or `embedded-can` 0.4 (`nb::Can`), you are done. Otherwise write a
-   ten-line adapter around your driver's "bytes available / read / write" or "receive / transmit
-   frame" calls. Interrupt-driven receive works too: push bytes into a ring buffer in the ISR and
-   implement `Read` over it, or call the session's clock-free `receive` directly.
+```rust
+static TOPICS: [TopicSpec; 1] = [TopicSpec::latest(
+    "imu-board.yaw",
+    &[Field::new("yaw", FieldType::Float, "deg")],
+)];
+static ACTIONS: [ActionSpec; 1] = [ActionSpec::on_resource("zero", "imu-board", "Sets yaw to zero")];
 
-3. **Provide a millisecond clock.** Any monotonic `u64` millisecond counter (SysTick, a hardware
-   timer, an RTOS tick) passed to `service(now_ms)`. Only differences matter; it may start at any
-   value and may wrap.
+struct Imu { topics: Topics<1>, actions: Actions<1> }
 
-4. **Size the buffers.** `RX` and `TX` in `src/lib.rs` (default 128 bytes each) bound the largest
-   lease set and provider snapshot (header + body + CRC; a provider with one simple resource is
-   about 100 bytes, one lease about 40). The session needs `2 * RX` (decoder, lease set) +
-   `2 * TX` (snapshot, status batch) + about 350 bytes. No allocator is needed.
+impl App<TX> for Imu {
+    fn handle(&mut self, link: &mut Link<TX>, frame: &FrameView<'_>) {
+        self.topics.handle(frame);
+        if let Heard::Run { call, .. } = self.actions.handle(frame) {
+            let _ = self.actions.finish(link, call, Outcome::Succeeded, &[], "");
+        }
+    }
+    fn poll(&mut self, link: &mut Link<TX>, now_ms: u32) {
+        self.topics.poll(link, now_ms);
+        self.actions.poll(link, now_ms);
+        if self.topics.subscribers(0) > 0 {
+            let _ = self.topics.publish_f64(link, 0, 0, time_ns(), read_yaw());
+        }
+    }
+}
 
-5. **Describe what the device provides.** Build a `ProviderView` and its `ResourceView`s; they are
-   `const`, so a fixed snapshot can live in flash:
+let mut port = UartPort::new(uart, "imu-board");
+let mut imu = Imu { topics: Topics::new(&TOPICS), actions: Actions::new(&ACTIONS) };
+loop {
+    port.service(millis(), &mut imu)?;
+}
+```
 
-   ```rust
-   use orion_link::wire::{Health, ProviderView, ResourceView};
+On CAN, `CanPort::new(can, to_host, from_host, SegmentMtu::CLASSIC, "imu-board")`, where the two
+identifiers are the bus's two base identifiers plus the device's address, as the board's CAN link
+is set up (`crates/comm/link-can`). Set the controller's acceptance filter to `from_host`.
 
-   const PROVIDER: ProviderView<'static> =
-       ProviderView::new("provider.imu-board", "unassigned").with_resource_types(&["imu.sample_source"]);
-   const RESOURCES: [ResourceView<'static>; 1] =
-       [ResourceView::new("imu-board.imu-0", "imu.sample_source", "provider.imu-board")
-           .with_health(Health::Healthy)];
-   ```
+Rust firmware with its own panic handler depends on this crate with `default-features = false`
+and drops `staticlib` from `crate-type`.
 
-   Call `publish(&PROVIDER, &RESOURCES)` whenever they change (views built at run time work the
-   same; they are encoded at once and may be dropped afterwards). The session sends the newest
-   snapshot, retransmits it until the host acknowledges it, and re-sends it automatically after
-   every reconnect.
+## C firmware
 
-6. **Run the loop.**
+Link `liborion_mcu_template.a`, define `ORION_MCU_UART` or `ORION_MCU_CAN` (and `ORION_MCU_SLOTS`
+for `ffi-slots`) to match it, and include `include/orion_mcu.h`:
 
-   ```rust
-   let mut port = UartPort::new(uart, "imu-board");
-   port.publish(&PROVIDER, &RESOURCES)?;
-   loop {
-       port.service(millis())?;
-       while let Some(event) = port.next_event() {
-           match event {
-               DeviceEvent::LeasesChanged => {
-                   for lease in port.session().leases() {
-                       apply(lease.resource_id, lease.holder_workload_id); // start/stop work
-                   }
-               }
-               DeviceEvent::Disconnected => stop_all(), // the lease set is cleared
-               _ => {}
-           }
-       }
-       // ... your application ...
-   }
-   ```
+```c
+orion_init("imu-board");
+int32_t yaw = orion_topic("imu-board.yaw", ORION_FIELD_FLOAT, "deg");
+int32_t zero = orion_action("zero", "Sets yaw to zero", ORION_ADMITS_LOCAL | ORION_ADMITS_OPERATOR);
+for (;;) {
+    orion_rx(rx_bytes, rx_len);                  /* what the UART received */
+    uint32_t events = orion_poll(millis());
+    if (events & ORION_EVENT_RUN) {
+        uint64_t call; uint8_t args[64]; size_t len;
+        if (orion_run(&call, args, sizeof args, &len) == zero) {
+            yaw_offset = read_yaw();
+            orion_finish(call, ORION_OUTCOME_SUCCEEDED, NULL, 0, NULL);
+        }
+    }
+    if (orion_subscribers(yaw) > 0) {
+        orion_publish(yaw, time_ns(), read_yaw() - yaw_offset);
+    }
+    uint8_t out[64];
+    size_t n;
+    while ((n = orion_tx(out, sizeof out)) > 0) {
+        uart_write(out, n);
+    }
+}
+```
 
-   For CAN, pick the link identifiers (`CanLinkIds::for_address(base, address)`, the same base and
-   address range as the gateway's bus configuration) and set your controller's acceptance filter to
-   the host→device identifier.
+- `orion_finish_code(call, outcome, code, output, len, detail)` ends a run with the action's own
+  status code as well, which the caller reads as `Finished.code`. `orion_finish` gives none
+  (zero).
+- The first `orion_poll` fixes the tables: up to 8 topics and 8 actions, added before it.
+- Every string the tables are given stays where it is for as long as the firmware runs: a string
+  literal. Nothing is copied.
+- Call from one main loop, not from an interrupt. A call made while another is under way does
+  nothing and returns its error value; there is no lock, so the API builds for cores without
+  compare-and-swap (Cortex-M0+, RV32 without `A`).
+- A sample the link has no room for is refused (`ORION_ERR_BUSY`), never queued: the next one is
+  the newest.
+- One run waits at a time. Another that comes while one waits is rejected at once.
+- `orion_api_version()` against the header's `ORION_MCU_API_MAJOR` and `ORION_MCU_API_MINOR` at
+  start-up; `orion_interface_revision()` is the wire revision the device says it speaks.
 
-C firmware skips steps 2, 5, and 6: link `liborion_mcu_template.a` and call `orion_init(name)`,
-`orion_publish(resource_id, resource_type, healthy)`, then `orion_rx(bytes)` for received bytes,
-`orion_poll(now_ms)` every loop (it returns `ORION_EVENT_*` bits), and `orion_tx(buf, cap)` until
-it returns 0, writing the bytes to the UART (`orion_can_rx` / `orion_can_tx` with `ffi-can`).
+On CAN, `orion_can_rx` takes the data of each frame with the device's `from_host` identifier and
+`orion_can_tx` gives the data of the next frame to send with its `to_host` identifier.
+
+### New firmware (`ffi-slots`)
+
+The port defines six hooks over its flash (`orion_port_*` in the header): a slot's capacity, and
+erase, write and read of two slots and of two copies of a 96-byte boot record. Then
+`orion_firmware("devices/imu-board/firmware/")` before the first `orion_poll`, and the board
+hands the device every file sent under that prefix: put an image on the board once and run its
+`files.send` action (`docs/node.md`), or push it straight to the destination.
+
+The image goes to the slot that is not running, in chunks the device's receive buffer holds,
+one at a time. A commit reads it back and checks its SHA-256; only an image that checks out is
+put on trial, and `ORION_EVENT_FIRMWARE` says so. Reset when ready. The bootloader calls
+`orion_boot(fault)` after every reset for the slot to start; the trial runs once, and
+`orion_firmware_confirm()` keeps it, or the next reset goes back.
 
 ## Building
 
 ```sh
-# Standalone staticlib (default features: panic handler + UART C API, no allocator).
 rustup target add thumbv6m-none-eabi thumbv7em-none-eabihf riscv32imc-unknown-none-elf
-cargo build --release --target thumbv6m-none-eabi
-cargo build --release --target riscv32imc-unknown-none-elf --no-default-features --features standalone,ffi-can
+cargo build --release --target thumbv7em-none-eabihf
+cargo build --release --target thumbv6m-none-eabi --no-default-features --features standalone,ffi-can
+cargo build --release --target riscv32imc-unknown-none-elf --features ffi-slots
 
-# The full-record variant with the example heap (cores with compare-and-swap).
-cargo build --release --target thumbv7em-none-eabihf --features global-heap
-
-# Host tests (ports and the C API against the real host session).
 cargo test
+cargo test --no-default-features --features standalone,ffi-can
+cargo test --features ffi-slots --test slots
 ```
 
-Any target with a Rust `core` works the same way; CI builds the four targets above plus
-`riscv32imac-unknown-none-elf`. When the code becomes part of a Rust firmware that has its own
-`#[panic_handler]`, disable the default features and drop `staticlib` from `crate-type` (a
-staticlib is a final artifact and needs one).
+`scripts/mcu-template.sh` runs all of it, and the gate runs that.
 
-`../../scripts/mcu-size.sh` links the staticlib with `--gc-sections` and reports flash/RAM per
-target and transport (CI fails if the minimal UART build outgrows its budget); see
-`crates/link/README.md` for current numbers.
+What the C API costs, linked with `--gc-sections` and every entry point kept, with 256-byte
+buffers and room for 8 topics and 8 actions (bytes):
 
-## Notes
+| Target | UART flash / RAM | CAN flash / RAM | UART with slots flash / RAM |
+| --- | --- | --- | --- |
+| thumbv6m-none-eabi | 17,510 / 2,048 | 17,798 / 2,080 | 24,142 / 2,256 |
+| thumbv7em-none-eabihf | 16,576 / 2,048 | 16,872 / 2,080 | 22,660 / 2,256 |
+| riscv32imc-unknown-none-elf | 18,826 / 2,048 | 19,090 / 2,080 | 26,944 / 2,256 |
 
-- Nothing here needs atomic compare-and-swap: the C API's global uses only atomic loads and stores
-  as a re-entry guard, so it builds for Cortex-M0/M0+ and RV32 without `A`. It is not a lock: call
-  the C API from one main loop, not from interrupt handlers.
-- The session never allocates, never panics, and links no formatting code (`core::fmt`); keep it
-  that way in your glue (avoid `format!`, `unwrap`, and slice indexing that can panic) to stay
-  small.
-- `DeviceSession::new` is always inlined, so `slot.write(DeviceSession::new(..))` into a static
-  `MaybeUninit` (as `src/ffi.rs` does) builds the session in place instead of on the stack.
-- The device announces `min(RX, TX)` as its maximum frame; the host never sends anything larger.
-- Timing defaults (`DeviceConfig::provider`) suit links from 9600 baud to CAN FD; raise
-  `state_retry_min_ms` on very slow links so retransmissions do not start before the first
-  attempt could have been acknowledged.
+No formatting code is linked. Smaller buffers or tables take RAM down; a Rust firmware that
+uses the crates directly links only what it calls (`scripts/device-size.sh` for the layers one
+at a time).

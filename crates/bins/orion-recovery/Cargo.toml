@@ -1,0 +1,38 @@
+[package]
+name = "orion-recovery-bin"
+description = "The comm core alone, as one static file: for an initramfs, a flasher image, or any board that needs only the way in."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "orion-recovery"
+path = "src/main.rs"
+
+[dependencies]
+orion-comm-app = { path = "../../comm/comm-app", default-features = false, features = [
+    "tcp",
+    "ssh",
+    "ssh-sftp",
+    "ssh-forward",
+    "ssh-sandbox",
+    "recovery",
+    "shell",
+    "systemd",
+    # A flasher image is reached over a USB gadget.
+    "link-usb",
+    # The comm core's own files: its log, settings and state, fetched without a login.
+    "offers",
+] }
+orion-config = { path = "../../core/config" }
+orion-log = { path = "../../core/log" }
+tracing.workspace = true
+
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+
+[lints]
+workspace = true

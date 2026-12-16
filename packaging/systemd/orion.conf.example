@@ -1,0 +1,26 @@
+# /etc/orion/orion.conf: the settings both services read. The environment overrides a key:
+# `node.name` is ORION_NODE_NAME. A key neither service reads is logged by both at start.
+
+# This board's name.
+node.name = board
+
+# Node logic runs as the orion user (uid 901, from orion.sysusers): let it in as node logic.
+socket.node_uids = 901
+
+# The login helper, which starts each login as the account let in. orion-comm.service sets
+# login.helper (ORION_LOGIN_HELPER), so the comm core can run as orion-comm and never as root;
+# a comm core started otherwise, as root, starts logins itself. The helper answers the comm
+# core's user alone:
+# login.comm_user = orion-comm
+# login.idle_ms = 10000
+
+# The way in over SSH, with logins as the board's own users.
+# ssh.listen = 0.0.0.0:22
+
+# Other nodes.
+# peer.listen = 0.0.0.0:9200
+# peer.connect = 192.168.1.20:9200
+
+# Who may do what is not set here: the switch is the board's record, /etc/board/security
+# (docs/settings.md, "The security switch"). With no record, security is off: anyone who can
+# reach the socket may do anything.

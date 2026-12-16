@@ -1,0 +1,35 @@
+[package]
+autotests = false
+name = "orion-mdns"
+description = "The board on the local network by name: an mDNS responder announcing the node's services."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[dependencies]
+# link-local: a link with IPv6 alone has only its fe80 address to announce.
+if-addrs = { version = "0.16.0", default-features = false, features = ["link-local"] }
+orion-identity = { path = "../../core/identity" }
+rustix = { version = "1", default-features = false, features = ["std", "net"] }
+tokio = { workspace = true, features = ["net", "time", "sync", "rt", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# The layout-2 reader of released nodes: what it reads of this TXT record.
+orion-discovery = { path = "../discovery" }
+orion-identity = { path = "../../core/identity" }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+
+# The integration tests, in one binary (tests/all.rs).
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

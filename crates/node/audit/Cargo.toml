@@ -1,0 +1,21 @@
+[package]
+name = "orion-audit"
+description = "The audit log: who did what, as lines in a file that never grows past its cap."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[dependencies]
+tracing.workspace = true
+
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+
+[lints]
+workspace = true

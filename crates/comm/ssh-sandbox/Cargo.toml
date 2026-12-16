@@ -1,0 +1,44 @@
+[package]
+autotests = false
+name = "orion-ssh-sandbox"
+description = "The SSH way in with everything a client sends read in a child process that has no rights."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[features]
+# Local forwarding, as in orion-ssh.
+forward = ["orion-ssh/forward"]
+# Children and sessions started by the login helper (`login.helper`).
+login-helper = ["orion-ssh/login-helper"]
+
+[dependencies]
+orion-check = { path = "../../core/check" }
+shm-fdpass = { workspace = true }
+orion-keys = { path = "../keys" }
+orion-ssh = { path = "../ssh" }
+postcard = { workspace = true, features = ["alloc"] }
+russh = { version = "=0.66.1", default-features = false, features = ["ring"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "thread", "stdio", "net"] }
+serde = { workspace = true, features = ["alloc"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+orion-types = { path = "../../core/types" }
+tokio = { workspace = true, features = ["rt", "macros", "time", "net", "sync"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

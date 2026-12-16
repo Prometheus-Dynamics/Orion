@@ -1,0 +1,67 @@
+[package]
+autotests = false
+name = "orion-stubs"
+description = "A comm core for tests, with small stand-ins for node logic: a record store, an action router, a file receiver and a workload tracker."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+# `one_list.rs` reads every crate's and example's sources: its tests' key holds them
+# (scripts/lane-reuse.py). Examples are outside the crates, in every key already.
+[package.metadata.orion]
+test-reads = ["crates"]
+
+[dependencies]
+orion-broker = { path = "../../comm/broker" }
+orion-broker-buffers = { path = "../../comm/broker-buffers" }
+orion-broker-proxy = { path = "../../comm/broker-proxy" }
+orion-device-gateway = { path = "../../comm/device-gateway" }
+orion-file-offers = { path = "../../comm/file-offers" }
+orion-hello = { path = "../../comm/hello" }
+orion-keys = { path = "../../comm/keys" }
+orion-link-serial = { path = "../../comm/link-serial" }
+orion-msg-actions = { path = "../../core/msg-actions" }
+orion-msg-files = { path = "../../core/msg-files" }
+orion-msg-peers = { path = "../../core/msg-peers" }
+orion-msg-session = { path = "../../core/msg-session" }
+orion-msg-records = { path = "../../core/msg-records" }
+orion-msg-workloads = { path = "../../core/msg-workloads" }
+orion-action-list = { path = "../../node/action-list" }
+orion-executors = { path = "../../node/executors" }
+orion-store = { path = "../../node/store" }
+orion-outbound = { path = "../../comm/outbound" }
+orion-relay = { path = "../../comm/relay" }
+orion-reply = { path = "../../node/reply" }
+orion-scratch = { path = "../../testing/scratch" }
+orion-server = { path = "../../comm/server" }
+orion-shell = { path = "../../comm/shell" }
+orion-ssh = { path = "../../comm/ssh" }
+orion-tcp = { path = "../../comm/tcp" }
+orion-time = { path = "../../comm/time" }
+orion-types = { path = "../../core/types" }
+orion-unix = { path = "../../comm/unix" }
+orion-ws = { path = "../../comm/ws" }
+orion-wire = { path = "../../core/wire" }
+sha2 = { version = "0.11.3", default-features = false }
+tokio = { workspace = true, features = ["rt", "macros", "net", "time", "sync"] }
+
+[dev-dependencies]
+# A shell on the test board, opened as a tool opens one (tests/shell.rs).
+orion = { path = "../../client/orion", default-features = false, features = ["shell"] }
+
+# The session helper a shell on the test board is started in (`Options::shell`).
+[[bin]]
+name = "orion-stub-shell-helper"
+path = "src/bin/orion-stub-shell-helper.rs"
+
+# The integration tests, in one binary: one link for the crate, not one for each file
+# (tests/all.rs). A test file that needs features says so on its module there.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

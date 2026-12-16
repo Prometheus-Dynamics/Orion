@@ -1,0 +1,25 @@
+[package]
+name = "orion-msg-files"
+description = "File bodies: begin, chunk, commit, status, pull."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+# +esp toolchain (rustc 1.100) compatibility for bare-metal no_std targets.
+rust-version = "1.100"
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[package.metadata.orion]
+no_std = true
+
+[dependencies]
+orion-types = { path = "../types" }
+orion-wire = { path = "../wire", default-features = false }
+serde.workspace = true
+
+
+[lints]
+workspace = true

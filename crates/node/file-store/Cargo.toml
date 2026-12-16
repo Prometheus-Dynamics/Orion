@@ -1,0 +1,28 @@
+[package]
+name = "orion-file-store"
+description = "Files received by a node: in chunks, resumable, checked against their digest, then put where they belong."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[dependencies]
+orion-msg-files = { path = "../../core/msg-files" }
+orion-reply = { path = "../reply" }
+orion-types = { path = "../../core/types" }
+orion-wire = { path = "../../core/wire" }
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+sha2 = { version = "0.11.3", default-features = false }
+tracing.workspace = true
+
+[dev-dependencies]
+orion-scratch = { path = "../../testing/scratch" }
+sha2 = { version = "0.11.3", default-features = false }
+
+[lints]
+workspace = true

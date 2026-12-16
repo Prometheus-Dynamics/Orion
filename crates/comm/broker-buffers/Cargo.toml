@@ -1,0 +1,31 @@
+[package]
+name = "orion-broker-buffers"
+description = "Buffer topics in the broker: a publisher's buffers taken once and handed to each subscriber once."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# No unit tests in the library: not compiled again to run none (scripts/workspace.py lib-tests).
+test = false
+
+[dependencies]
+orion-broker = { path = "../broker" }
+orion-msg-topics = { path = "../../core/msg-topics" }
+orion-server = { path = "../server" }
+orion-wire = { path = "../../core/wire" }
+tracing.workspace = true
+
+[dev-dependencies]
+orion-msg-session = { path = "../../core/msg-session" }
+shm-ring = { workspace = true }
+shm-ring-buffers = { workspace = true }
+shm-ring-doorbell = { workspace = true }
+shm-ring-holds = { workspace = true }
+orion-types = { path = "../../core/types" }
+tokio = { workspace = true, features = ["rt", "time", "macros", "test-util"] }
+
+[lints]
+workspace = true
